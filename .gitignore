@@ -15,6 +15,9 @@ tailcat_key*.json
 docker/config/
 docker/data/
 
+# Local memory & handoff docs
+PROJECT_MEMORY.md
+
 # OS & editor files
 .DS_Store
 Thumbs.db
