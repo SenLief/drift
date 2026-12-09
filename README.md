@@ -40,7 +40,7 @@ Drift 专为多设备开发者、NAS 用户以及 AI 工作区 / 项目记忆同
 
 | 平台 | CLI（命令行 & 服务端） | GUI（原生桌面客户端） |
 | --- | --- | --- |
-| **macOS (x64)** | `drift-darwin-amd64.tar.xz` | `Drift-darwin-amd64.dmg` / `Drift-darwin-amd64.app.tar.xz` |
+| **macOS (x64)** | `drift-darwin-amd64.tar.xz` | `Drift-darwin-amd64.app.zip` / `Drift-darwin-amd64.app.tar.xz` |
 | **Windows (x64)** | `drift-windows-amd64.zip` | `drift-gui-windows-amd64.zip` |
 | **Linux (x64)** | `drift-linux-amd64.tar.xz` | `drift-gui-linux-amd64.tar.xz` |
 

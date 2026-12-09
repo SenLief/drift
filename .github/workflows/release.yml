@@ -19,8 +19,8 @@ env:
   SLIM_TAGS: ts_omit_aws,ts_omit_bird,ts_omit_tap,ts_omit_kube,ts_omit_completion,ts_omit_taildrop,ts_omit_drive,ts_omit_capture,ts_omit_debugportmapper,ts_omit_webclient,ts_omit_syspolicy,ts_omit_sdnotify,ts_omit_wakeonlan,ts_omit_portlist,ts_omit_posture,ts_omit_tpm,ts_omit_ssh,ts_omit_netlog,ts_omit_serve,ts_omit_relayserver,ts_omit_outboundproxy,ts_omit_clientupdate,ts_omit_useproxy
 
 jobs:
-  build-linux-windows:
-    name: Build Linux & Windows (x64)
+  build:
+    name: Build Linux, macOS & Windows (x64)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -56,68 +56,38 @@ jobs:
           (cd staging/windows && zip -9 ../../release-assets/drift-windows-amd64.zip drift.exe)
           (cd staging/windows && zip -9 ../../release-assets/drift-gui-windows-amd64.zip drift-gui.exe)
 
-      - name: Upload Linux & Windows assets
-        uses: actions/upload-artifact@v4
-        with:
-          name: assets-linux-windows
-          path: release-assets/*
-
-  build-macos:
-    name: Build macOS (x64)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Build macOS x64 (CLI & Drift.app DMG)
+      - name: Build macOS x64 (CLI & Drift.app)
         run: |
-          mkdir -p release-assets staging/darwin
+          mkdir -p staging/darwin
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build \
             -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w" \
             -o staging/darwin/drift ./cmd/drift
           tar -C staging/darwin -cJf release-assets/drift-darwin-amd64.tar.xz drift
 
           chmod +x scripts/build-macos-app.sh
-          ./scripts/build-macos-app.sh amd64 --dmg
-          cp dist/Drift-darwin-amd64.dmg release-assets/Drift-darwin-amd64.dmg
+          ./scripts/build-macos-app.sh amd64
+          (cd dist && zip -9 -r ../release-assets/Drift-darwin-amd64.app.zip Drift.app)
           tar -C dist -cJf release-assets/Drift-darwin-amd64.app.tar.xz Drift.app
-
-      - name: Upload macOS assets
-        uses: actions/upload-artifact@v4
-        with:
-          name: assets-macos
-          path: release-assets/*
-
-  release:
-    name: Publish GitHub Release
-    needs: [build-linux-windows, build-macos]
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
 
       - name: Generate SHA256SUMS
         run: |
-          cd artifacts
+          cd release-assets
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: drift-x64-release-assets
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
-          files: artifacts/*
+          files: release-assets/*
 
   docker:
     name: Build & Push GHCR Docker Image (linux/amd64)
