@@ -6,6 +6,9 @@ services:
     restart: unless-stopped
     # 使用 host 网络模式，确保 Tailcat WireGuard UDP / IPv6 P2P 打洞与局域网组播发现直接可达
     network_mode: host
+    # 授予 NET_ADMIN 以便 WireGuard 自动放大 UDP 缓冲区至 7MB，消除警告并提升高带宽吞吐
+    cap_add:
+      - NET_ADMIN
     environment:
       - TZ=Asia/Shanghai
     volumes:

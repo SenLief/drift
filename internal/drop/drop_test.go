@@ -153,16 +153,28 @@ func TestDropPauseResumeAndProgress(t *testing.T) {
 	var recvUpdates atomic.Int32
 	var pausedOnce atomic.Bool
 	pauseCtrl := NewPauseController()
+	senderPausedCh := make(chan struct{})
+	var closeSenderPaused sync.Once
 
 	rec.OnProgress = func(p TransferProgress) {
 		recvUpdates.Add(1)
-		// Pause right after the receiver has persisted at least 64 KiB.
+		// Pause right after the receiver has persisted at least 64 KiB, and hold the
+		// handler briefly until the sender observes Paused=true so fast Linux loopback
+		// socket buffers cannot drain the entire file before the pause takes effect.
 		if p.BytesDone >= 64<<10 && !p.Done && pausedOnce.CompareAndSwap(false, true) {
 			pauseCtrl.Pause()
 			go func() {
-				time.Sleep(150 * time.Millisecond)
+				select {
+				case <-senderPausedCh:
+				case <-time.After(2 * time.Second):
+				}
+				time.Sleep(50 * time.Millisecond)
 				pauseCtrl.Resume()
 			}()
+			select {
+			case <-senderPausedCh:
+			case <-time.After(2 * time.Second):
+			}
 		}
 	}
 	go rec.Serve(ln)
@@ -180,8 +192,20 @@ func TestDropPauseResumeAndProgress(t *testing.T) {
 		Pause:      pauseCtrl,
 		OnProgress: func(p TransferProgress) {
 			sendUpdates.Add(1)
+			if p.BytesDone >= 64<<10 && !p.Done && !p.Paused && pausedOnce.CompareAndSwap(false, true) {
+				pauseCtrl.Pause()
+				go func() {
+					select {
+					case <-senderPausedCh:
+					case <-time.After(2 * time.Second):
+					}
+					time.Sleep(50 * time.Millisecond)
+					pauseCtrl.Resume()
+				}()
+			}
 			if p.Paused {
 				sawPaused.Store(true)
+				closeSenderPaused.Do(func() { close(senderPausedCh) })
 			}
 		},
 	})
