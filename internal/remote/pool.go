@@ -55,6 +55,20 @@ type tailcatLease struct {
 	invalidate  func()
 }
 
+func probeConnSummary(ctx context.Context, cli *tailcat.Client, fallback string) string {
+	dpCtx, dpCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer dpCancel()
+	if dp, err := cli.DiscoPing(dpCtx); err == nil && dp != nil {
+		if dp.Endpoint != "" {
+			return fmt.Sprintf("P2P 直连 %s (%dms)", dp.Endpoint, int(dp.LatencySeconds*1000))
+		}
+		if dp.DERPRegionCode != "" {
+			return fmt.Sprintf("DERP-%s 中继 (%dms)", dp.DERPRegionCode, int(dp.LatencySeconds*1000))
+		}
+	}
+	return fallback
+}
+
 // acquireTailcat returns a shared, pre-warmed tailcat.Client for (keyFile, remoteAddr).
 // Sharing one WireGuard/netstack engine across concurrent Drive watchers, Push/Pull
 // sessions, and Drop sends dramatically cuts RSS, prevents DERP same-key collisions,
@@ -74,6 +88,16 @@ func acquireTailcat(ctx context.Context, keyFile, remoteAddr string) (*tailcatLe
 		ent.refs++
 		cli, summary := ent.cli, ent.connSummary
 		clientPoolMu.Unlock()
+		// Refresh live path on reuse so a tunnel that upgraded from DERP to P2P direct
+		// after initial handshake is immediately reflected in status & logs.
+		if refreshed := probeConnSummary(ctx, cli, summary); refreshed != summary {
+			summary = refreshed
+			clientPoolMu.Lock()
+			if !ent.closed {
+				ent.connSummary = refreshed
+			}
+			clientPoolMu.Unlock()
+		}
 		return &tailcatLease{
 			cli:         cli,
 			connSummary: summary,
@@ -97,16 +121,7 @@ func acquireTailcat(ctx context.Context, keyFile, remoteAddr string) (*tailcatLe
 		return nil, fmt.Errorf("tailcat tunnel connect failed: %w", pingErr)
 	}
 
-	connSummary := fmt.Sprintf("Tailcat %dms", pingRes.Latency.Milliseconds())
-	dpCtx, dpCancel := context.WithTimeout(ctx, 2*time.Second)
-	if dp, err := cli.DiscoPing(dpCtx); err == nil && dp != nil {
-		if dp.Endpoint != "" {
-			connSummary = fmt.Sprintf("P2P 直连 %s (%dms)", dp.Endpoint, int(dp.LatencySeconds*1000))
-		} else if dp.DERPRegionCode != "" {
-			connSummary = fmt.Sprintf("DERP-%s 中继 (%dms)", dp.DERPRegionCode, int(dp.LatencySeconds*1000))
-		}
-	}
-	dpCancel()
+	connSummary := probeConnSummary(ctx, cli, fmt.Sprintf("Tailcat %dms", pingRes.Latency.Milliseconds()))
 
 	clientPoolMu.Lock()
 	if existing, ok := clientPool[key]; ok && !existing.closed && !existing.evicted {
@@ -174,6 +189,13 @@ func runPoolKeepalive(ctx context.Context, key poolKey, ent *pooledClient) {
 				}
 			} else {
 				missed = 0
+				if refreshed := probeConnSummary(ctx, ent.cli, ""); refreshed != "" {
+					clientPoolMu.Lock()
+					if !ent.closed {
+						ent.connSummary = refreshed
+					}
+					clientPoolMu.Unlock()
+				}
 			}
 		}
 	}

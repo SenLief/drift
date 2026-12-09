@@ -20,7 +20,7 @@ env:
 
 jobs:
   build:
-    name: Build Linux, macOS & Windows (x64)
+    name: Build macOS (arm64), Linux (amd64) & Windows (amd64)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -56,18 +56,18 @@ jobs:
           (cd staging/windows && zip -9 ../../release-assets/drift-windows-amd64.zip drift.exe)
           (cd staging/windows && zip -9 ../../release-assets/drift-gui-windows-amd64.zip drift-gui.exe)
 
-      - name: Build macOS x64 (CLI & Drift.app)
+      - name: Build macOS Apple Silicon arm64 (CLI & Drift.app)
         run: |
           mkdir -p staging/darwin
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build \
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build \
             -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w" \
             -o staging/darwin/drift ./cmd/drift
-          tar -C staging/darwin -cJf release-assets/drift-darwin-amd64.tar.xz drift
+          tar -C staging/darwin -cJf release-assets/drift-darwin-arm64.tar.xz drift
 
           chmod +x scripts/build-macos-app.sh
-          ./scripts/build-macos-app.sh amd64
-          (cd dist && zip -9 -r ../release-assets/Drift-darwin-amd64.app.zip Drift.app)
-          tar -C dist -cJf release-assets/Drift-darwin-amd64.app.tar.xz Drift.app
+          ./scripts/build-macos-app.sh arm64
+          (cd dist && zip -9 -r ../release-assets/Drift-darwin-arm64.app.zip Drift.app)
+          tar -C dist -cJf release-assets/Drift-darwin-arm64.app.tar.xz Drift.app
 
       - name: Generate SHA256SUMS
         run: |
@@ -78,7 +78,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: drift-x64-release-assets
+          name: drift-release-assets
           path: release-assets/*
 
       - name: Publish GitHub Release

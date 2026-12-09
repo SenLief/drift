@@ -34,15 +34,15 @@ Drift 专为多设备开发者、NAS 用户以及 AI 工作区 / 项目记忆同
 
 ## 快速安装
 
-### 1. 从 GitHub Releases 下载预编译产物（x64）
+### 1. 从 GitHub Releases 下载预编译产物
 
 前往 [Releases](https://github.com/SenLief/drift/releases) 页面下载对应平台的预编译包：
 
 | 平台 | CLI（命令行 & 服务端） | GUI（原生桌面客户端） |
 | --- | --- | --- |
-| **macOS (x64)** | `drift-darwin-amd64.tar.xz` | `Drift-darwin-amd64.app.zip` / `Drift-darwin-amd64.app.tar.xz` |
-| **Windows (x64)** | `drift-windows-amd64.zip` | `drift-gui-windows-amd64.zip` |
-| **Linux (x64)** | `drift-linux-amd64.tar.xz` | `drift-gui-linux-amd64.tar.xz` |
+| **macOS (Apple Silicon / arm64)** | `drift-darwin-arm64.tar.xz` | `Drift-darwin-arm64.app.zip` / `Drift-darwin-arm64.app.tar.xz` |
+| **Windows (x64 / amd64)** | `drift-windows-amd64.zip` | `drift-gui-windows-amd64.zip` |
+| **Linux (x64 / amd64)** | `drift-linux-amd64.tar.xz` | `drift-gui-linux-amd64.tar.xz` |
 
 > macOS 首次打开未公证的 `.app` 时，如遇系统提示，可在「系统设置 → 隐私与安全性」中点击“仍要打开”，或执行 `xattr -dr com.apple.quarantine /Applications/Drift.app`。
 
@@ -161,7 +161,7 @@ git push origin v1.0.0
 ```
 
 工作流将自动完成：
-1. 编译 **Linux / macOS / Windows 三大平台 x64** 的 CLI 与 GUI 产物（并生成 `SHA256SUMS.txt`）。
+1. 编译 **macOS (arm64) / Linux (amd64) / Windows (amd64)** 的 CLI 与 GUI 产物（并生成 `SHA256SUMS.txt`）。
 2. 自动创建 GitHub Release 并上传所有压缩包与 macOS `.dmg`。
 3. 构建 `linux/amd64` Docker 镜像并推送至 `ghcr.io/<你的用户名>/<仓库名>`（`latest` 与对应版本号标签）。
 
