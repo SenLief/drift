@@ -1,0 +1,23 @@
+# Drift NAS 服务端配置文件示例（放置于 ./config/drift.yaml）
+device_name: nas-drift
+
+server:
+  # Tailcat 节点私钥与预共享密钥（首次启动自动生成并持久化，请勿随意删除）
+  key_file: /config/tailcat_key.json
+  # 所有同步项目及 _snapshots 快照的存放根目录
+  data_dir: /data
+  # 允许接入的客户端公钥白名单（在客户端 GUI「偏好设置 → 复制公钥」获取）
+  # 留空表示任何持有 Tailcat Address (tc...) 的客户端均可接入；建议正式使用后填上白名单
+  allow_peers: []
+  #  - nodekey:替换为客户端1的公钥
+  #  - nodekey:替换为客户端2的公钥
+  ssh_user: drift
+
+drop:
+  enable_lan: true
+  multicast_addr: 239.255.77.77:53318
+  port: 7777
+  # 通过 Tailcat 虚拟端口 7777 跨网快传过来的文件保存目录
+  receive_dir: /data/_drop
+  # NAS 无头部署建议开启自动接收，方便随时远程传文件到 NAS
+  auto_accept: true

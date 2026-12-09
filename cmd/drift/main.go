@@ -1,0 +1,569 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/drift/drift/internal/config"
+	"github.com/drift/drift/internal/drop"
+	"github.com/drift/drift/internal/fsutil"
+	"github.com/drift/drift/internal/mcpserver"
+	"github.com/drift/drift/internal/remote"
+	"github.com/drift/drift/internal/syncer"
+	"github.com/drift/drift/internal/tunnel"
+	"github.com/drift/drift/internal/watcher"
+	"github.com/spf13/cobra"
+)
+
+func signalContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
+func main() {
+	fsutil.TuneMemory(160)
+	defer remote.ClosePool()
+
+	var cfgPath string
+	root := &cobra.Command{
+		Use:   "drift",
+		Short: "Drift - Pure-Go P2P file sync, auto-sync drive & LAN/cross-network drop",
+	}
+	root.PersistentFlags().StringVarP(&cfgPath, "config", "c", config.DefaultConfigPath(), "path to drift.yaml")
+
+	var forceInit bool
+	initCmd := &cobra.Command{
+		Use:   "init",
+		Short: "Create default configuration file",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !forceInit {
+				if _, err := os.Stat(cfgPath); err == nil {
+					return fmt.Errorf("config already exists at %s (use --force to overwrite)", cfgPath)
+				}
+			}
+			cfg := config.DefaultConfig()
+			if err := config.Save(cfgPath, cfg); err != nil {
+				return err
+			}
+			fmt.Println("Initialized config at:", cfgPath)
+			return nil
+		},
+	}
+	initCmd.Flags().BoolVar(&forceInit, "force", false, "overwrite existing config file")
+	root.AddCommand(initCmd)
+
+	var disableDrop bool
+	serveCmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Start NAS / headless Tailcat SFTP & Drop server",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				return err
+			}
+			region, err := tunnel.ParseDERPRegion(cfg.Server.DERPMapJSON)
+			if err != nil {
+				return err
+			}
+			ctx, stop := signalContext()
+			defer stop()
+
+			extraTCP := map[uint16]func(net.Conn){}
+			var dropLn *drop.ChanListener
+			var rec *drop.Receiver
+			if !disableDrop {
+				dropLn = drop.NewChanListener()
+				rec = drop.NewReceiver(cfg.Drop.ReceiveDir, func(o drop.OfferRequest) bool {
+					if o.Text != "" {
+						fmt.Printf("Incoming Tailcat text from %s (%d bytes)\n", o.SenderName, len(o.Text))
+					} else {
+						fmt.Printf("Incoming Tailcat drop from %s (%d files) -> %s\n", o.SenderName, len(o.Files), cfg.Drop.ReceiveDir)
+					}
+					return true
+				})
+				rec.OnReceived = func(savedPath string) {
+					fmt.Println("Received drop file:", savedPath)
+				}
+				rec.OnTextReceived = func(senderName, text string) {
+					fmt.Printf("Received text from %s:\n%s\n", senderName, text)
+				}
+				extraTCP[drop.VirtualPort] = dropLn.Enqueue
+			}
+
+			srv, err := tunnel.StartSFTPServer(ctx, tunnel.SFTPServerOptions{
+				KeyFile:      cfg.Server.KeyFile,
+				DataDir:      cfg.Server.DataDir,
+				AllowPeers:   cfg.Server.AllowPeers,
+				PresharedKey: cfg.Server.Preshared,
+				Region:       region,
+				ExtraTCP:     extraTCP,
+			})
+			if err != nil {
+				if dropLn != nil {
+					_ = dropLn.Close()
+				}
+				return err
+			}
+
+			var wg sync.WaitGroup
+			if rec != nil && dropLn != nil {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					_ = rec.Serve(dropLn)
+				}()
+			}
+
+			fmt.Println("Drift SFTP Server listening.")
+			fmt.Println("Node Public Key:", srv.PubKey.String())
+			fmt.Println("Tailcat Address:", srv.Addr)
+			if !disableDrop {
+				fmt.Println("Tailcat Drop Dir:", cfg.Drop.ReceiveDir)
+			}
+			<-ctx.Done()
+
+			if rec != nil {
+				shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = rec.Shutdown(shutCtx)
+				cancel()
+			}
+			if dropLn != nil {
+				_ = dropLn.Close()
+			}
+			_ = srv.Close()
+			wg.Wait()
+			return nil
+		},
+	}
+	serveCmd.Flags().BoolVar(&disableDrop, "disable-drop", false, "disable incoming Tailcat Drop receiver on virtual port 7777")
+	root.AddCommand(serveCmd)
+
+	var forcePush bool
+	pushCmd := &cobra.Command{
+		Use:   "push <project>",
+		Short: "Manually push a project to remote with revision lock",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runManualSync(cfgPath, args[0], "push", forcePush)
+		},
+	}
+	pushCmd.Flags().BoolVar(&forcePush, "force", false, "override remote revision lock")
+	root.AddCommand(pushCmd)
+
+	var forcePull bool
+	pullCmd := &cobra.Command{
+		Use:   "pull <project>",
+		Short: "Manually pull a project from remote (with local overwrite protection)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runManualSync(cfgPath, args[0], "pull", forcePull)
+		},
+	}
+	pullCmd.Flags().BoolVar(&forcePull, "force", false, "overwrite newer local files without warning")
+	root.AddCommand(pullCmd)
+
+	root.AddCommand(&cobra.Command{
+		Use:   "drive <project>",
+		Short: "Run a single 3-way bidirectional sync drive pass",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runManualSync(cfgPath, args[0], "drive", false)
+		},
+	})
+
+	root.AddCommand(&cobra.Command{
+		Use:   "daemon",
+		Short: "Run continuous Sync Drive daemon for all projects with mode=drive",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				return err
+			}
+			ctx, stop := signalContext()
+			defer stop()
+
+			var driveProjects []config.ProjectConfig
+			for _, p := range cfg.Projects {
+				if p.Mode == config.ModeDrive && !p.Paused {
+					driveProjects = append(driveProjects, p)
+				}
+			}
+			if len(driveProjects) == 0 {
+				fmt.Println("No projects with mode=drive configured.")
+				return nil
+			}
+
+			var wg sync.WaitGroup
+			for _, proj := range driveProjects {
+				wg.Add(1)
+				go func(p config.ProjectConfig) {
+					defer wg.Done()
+					runDriveWorker(ctx, cfg, p)
+				}(proj)
+			}
+			fmt.Printf("Drift Drive daemon running for %d project(s). Press Ctrl+C to stop.\n", len(driveProjects))
+			<-ctx.Done()
+			wg.Wait()
+			return nil
+		},
+	})
+
+	root.AddCommand(&cobra.Command{
+		Use:   "remote-ls",
+		Short: "Discover existing synced projects on the configured central server",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				return err
+			}
+			ctx, stop := signalContext()
+			defer stop()
+			projs, err := remote.DiscoverRemoteProjects(ctx, cfg)
+			if err != nil {
+				return err
+			}
+			if len(projs) == 0 {
+				fmt.Println("No remote projects found.")
+				return nil
+			}
+			for _, p := range projs {
+				if p.Revision > 0 {
+					fmt.Printf("- %s (v%d, last=%s, updated=%s)\n", p.Subpath, p.Revision, p.LastDevice, p.UpdatedAt)
+				} else {
+					fmt.Printf("- %s\n", p.Subpath)
+				}
+			}
+			return nil
+		},
+	})
+
+	dropCmd := &cobra.Command{Use: "drop", Short: "LAN & Tailcat P2P file drop"}
+	var dropServeTailcat bool
+	dropServeCmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Listen for incoming LAN/Tailcat file drops",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				return err
+			}
+			ctx, stop := signalContext()
+			defer stop()
+
+			ln, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.Drop.Port))
+			if err != nil {
+				return err
+			}
+			rec := drop.NewReceiver(cfg.Drop.ReceiveDir, func(o drop.OfferRequest) bool {
+				if o.Text != "" {
+					fmt.Printf("Incoming text from %s (%d bytes)\n", o.SenderName, len(o.Text))
+				} else {
+					fmt.Printf("Incoming drop from %s (%d files)\n", o.SenderName, len(o.Files))
+				}
+				return true
+			})
+			rec.OnReceived = func(savedPath string) {
+				fmt.Println("Saved:", savedPath)
+			}
+			rec.OnTextReceived = func(senderName, text string) {
+				fmt.Printf("Received text from %s:\n%s\n", senderName, text)
+			}
+
+			var wg sync.WaitGroup
+			var tcDropSrv *tunnel.DropServer
+			var tcLn *drop.ChanListener
+			if dropServeTailcat || cfg.Drop.EnableTailcat {
+				region, err := tunnel.ParseDERPRegion(cfg.Server.DERPMapJSON)
+				if err != nil {
+					_ = ln.Close()
+					return err
+				}
+				tcLn = drop.NewChanListener()
+				tcDropSrv, err = tunnel.StartDropServer(ctx, tunnel.DropServerOptions{
+					KeyFile:      tunnel.DropKeyFile(cfg.Server.KeyFile),
+					AllowPeers:   cfg.Server.AllowPeers,
+					PresharedKey: cfg.Server.Preshared,
+					Region:       region,
+					VirtualPort:  drop.VirtualPort,
+					OnConn:       tcLn.Enqueue,
+				})
+				if err != nil {
+					_ = tcLn.Close()
+					_ = ln.Close()
+					return fmt.Errorf("start tailcat drop receiver: %w", err)
+				}
+				fmt.Printf("Drop Tailcat P2P listening on tailcat://%s\n", tcDropSrv.Addr)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if err := rec.Serve(tcLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+						fmt.Fprintf(os.Stderr, "Tailcat drop serve error: %v\n", err)
+					}
+				}()
+			}
+
+			if cfg.Drop.EnableLAN {
+				nodeKey := cfg.DeviceName
+				if pk, err := tunnel.LoadOrCreateKey(cfg.Server.KeyFile); err == nil {
+					nodeKey = pk.NodeKey.Public().String()
+				}
+				disc := drop.NewDiscovery(drop.PeerInfo{
+					DeviceName: cfg.DeviceName,
+					NodeKey:    nodeKey,
+					Port:       cfg.Drop.Port,
+				}, cfg.Drop.MulticastAddr)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if err := disc.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+						fmt.Fprintf(os.Stderr, "LAN discovery error: %v\n", err)
+					}
+				}()
+			}
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-ctx.Done()
+				if tcLn != nil {
+					_ = tcLn.Close()
+				}
+				if tcDropSrv != nil {
+					_ = tcDropSrv.Close()
+				}
+				shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = rec.Shutdown(shutCtx)
+			}()
+
+			fmt.Printf("Drop receiver listening on :%d -> %s\n", cfg.Drop.Port, cfg.Drop.ReceiveDir)
+			err = rec.Serve(ln)
+			wg.Wait()
+			if errors.Is(err, http.ErrServerClosed) {
+				return nil
+			}
+			return err
+		},
+	}
+	dropServeCmd.Flags().BoolVar(&dropServeTailcat, "tailcat", false, "also expose P2P Tailcat receiver (prints tailcat://tc... address)")
+	dropCmd.AddCommand(dropServeCmd)
+
+	var targetURL string
+	sendCmd := &cobra.Command{
+		Use:   "send <path...>",
+		Short: "Send files or folders to a peer (http://host:port or tailcat://<addr>)",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				cfg = config.DefaultConfig()
+			}
+			ctx, stop := signalContext()
+			defer stop()
+			return remote.SendDrop(ctx, cfg, targetURL, args)
+		},
+	}
+	sendCmd.Flags().StringVar(&targetURL, "to", "http://127.0.0.1:7777", "recipient base URL or tailcat://<addr>")
+	dropCmd.AddCommand(sendCmd)
+
+	var textTargetURL string
+	textCmd := &cobra.Command{
+		Use:   "text <message...>",
+		Short: "Send a text snippet to a peer (http://host:port or tailcat://<addr>)",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				cfg = config.DefaultConfig()
+			}
+			ctx, stop := signalContext()
+			defer stop()
+			return remote.SendDropText(ctx, cfg, textTargetURL, strings.Join(args, " "))
+		},
+	}
+	textCmd.Flags().StringVar(&textTargetURL, "to", "http://127.0.0.1:7777", "recipient base URL or tailcat://<addr>")
+	dropCmd.AddCommand(textCmd)
+	root.AddCommand(dropCmd)
+
+	var mcpAPIKey string
+	mcpCmd := &cobra.Command{
+		Use:   "mcp",
+		Short: "Run Drift as a key-authenticated stdio MCP Server for AI agents",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			// Keep stdout strictly reserved for JSON-RPC 2.0 MCP frames.
+			log.SetOutput(os.Stderr)
+			key := strings.TrimSpace(mcpAPIKey)
+			if key == "" {
+				key = os.Getenv(mcpserver.EnvAPIKey)
+			}
+			ctx, stop := signalContext()
+			defer stop()
+			return mcpserver.NewWithKey(cfgPath, key).ServeStdio(ctx, os.Stdin, os.Stdout)
+		},
+	}
+	mcpCmd.Flags().StringVar(&mcpAPIKey, "api-key", "", "MCP secret key (defaults to DRIFT_MCP_KEY env var)")
+	mcpCmd.AddCommand(&cobra.Command{
+		Use:   "config",
+		Short: "Ensure an MCP secret key exists and print ready-to-paste mcpServers JSON",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				cfg = config.DefaultConfig()
+			}
+			key, _, err := config.EnsureMCPKey(cfgPath, cfg)
+			if err != nil {
+				return err
+			}
+			fmt.Println(mcpserver.ConfigSnippetJSON("", key))
+			return nil
+		},
+	})
+	mcpCmd.AddCommand(&cobra.Command{
+		Use:   "keygen",
+		Short: "Generate or rotate the MCP secret key (revokes previous key immediately)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.Load(cfgPath)
+			if err != nil {
+				cfg = config.DefaultConfig()
+			}
+			key, err := config.GenerateMCPKey()
+			if err != nil {
+				return err
+			}
+			cfg.MCP.APIKey = key
+			if err := config.Save(cfgPath, cfg); err != nil {
+				return err
+			}
+			fmt.Println("Generated new MCP API key in", cfgPath)
+			fmt.Println(mcpserver.ConfigSnippetJSON("", key))
+			return nil
+		},
+	})
+	root.AddCommand(mcpCmd)
+
+	if err := root.Execute(); err != nil {
+		os.Exit(1)
+	}
+}
+
+func runDriveWorker(ctx context.Context, cfg *config.Config, proj config.ProjectConfig) {
+	backoff := 2 * time.Second
+	for {
+		sess, err := remote.OpenProject(ctx, cfg, proj, false)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			fmt.Fprintf(os.Stderr, "[%s] remote connect error: %v (retrying in %s)\n", proj.Name, err, backoff)
+			t := time.NewTimer(backoff)
+			select {
+			case <-t.C:
+				backoff = min(backoff*2, 60*time.Second)
+				continue
+			case <-ctx.Done():
+				t.Stop()
+				return
+			}
+		}
+
+		backoff = 2 * time.Second
+		w := watcher.New(watcher.Options{
+			SyncOpts: syncer.SyncOptions{
+				ProjectName:        proj.Name,
+				DeviceName:         cfg.DeviceName,
+				LocalDir:           proj.LocalPath,
+				RemoteFs:           sess.RemoteFs,
+				IgnoreGit:          proj.IgnoreGit,
+				ExtraIgnores:       proj.ExtraIgnores,
+				Transfers:          cfg.Drive.Transfers,
+				Checkers:           cfg.Drive.Checkers,
+				MultiThreadStreams: cfg.Drive.MultiThreadStreams,
+			},
+			Debounce:     time.Duration(cfg.Drive.DebounceMs) * time.Millisecond,
+			PollInterval: time.Duration(cfg.Drive.PollIntervalSec) * time.Second,
+			OnEvent:      func(msg string) { fmt.Printf("[%s] %s\n", proj.Name, msg) },
+		})
+		runErr := w.Run(ctx)
+		sess.Cleanup()
+		if ctx.Err() != nil {
+			return
+		}
+		if runErr != nil {
+			fmt.Fprintf(os.Stderr, "[%s] watcher stopped: %v (restarting in %s)\n", proj.Name, runErr, backoff)
+			t := time.NewTimer(backoff)
+			select {
+			case <-t.C:
+				backoff = min(backoff*2, 60*time.Second)
+			case <-ctx.Done():
+				t.Stop()
+				return
+			}
+		}
+	}
+}
+
+func runManualSync(cfgPath, project, action string, force bool) error {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
+	proj, err := cfg.FindProject(project)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signalContext()
+	defer stop()
+
+	sess, err := remote.OpenProject(ctx, cfg, *proj, action == "push")
+	if err != nil {
+		return err
+	}
+	defer sess.Cleanup()
+
+	opts := syncer.SyncOptions{
+		ProjectName:        proj.Name,
+		DeviceName:         cfg.DeviceName,
+		LocalDir:           proj.LocalPath,
+		RemoteFs:           sess.RemoteFs,
+		SnapshotRoot:       sess.SnapFs,
+		IgnoreGit:          proj.IgnoreGit,
+		ExtraIgnores:       proj.ExtraIgnores,
+		Force:              force,
+		Transfers:          cfg.Drive.Transfers,
+		Checkers:           cfg.Drive.Checkers,
+		MultiThreadStreams: cfg.Drive.MultiThreadStreams,
+	}
+	switch action {
+	case "push":
+		m, err := syncer.Push(ctx, opts)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Pushed %s -> rev %d\n", proj.Name, m.Revision)
+	case "pull":
+		m, err := syncer.Pull(ctx, opts)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Pulled %s <- rev %d\n", proj.Name, m.Revision)
+	case "drive":
+		s, err := syncer.DriveSync(ctx, opts)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("DriveSync %s: up=%d down=%d delLoc=%d delRem=%d conflicts=%d\n",
+			proj.Name, s.Uploaded, s.Downloaded, s.DeletedLoc, s.DeletedRem, len(s.Conflicts))
+	default:
+		return fmt.Errorf("unknown sync action %q", action)
+	}
+	return nil
+}

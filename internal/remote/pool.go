@@ -1,0 +1,333 @@
+package remote
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/drift/drift/internal/tunnel"
+	"github.com/tailscale/tailcat"
+)
+
+const (
+	// Keep warm Tailcat tunnels alive for 10 minutes of inactivity so Drive polls,
+	// consecutive Push/Pull actions, and Drop transfers never trigger frequent
+	// DERP/P2P re-handshakes, while still releasing idle memory eventually.
+	poolIdleGrace = 10 * time.Minute
+
+	// Periodic lightweight keepalive keeps NAT/DERP mappings warm and detects
+	// dead tunnels (e.g. after sleep/wake or Wi-Fi switches) proactively.
+	poolKeepaliveInterval = 45 * time.Second
+	poolKeepaliveTimeout  = 8 * time.Second
+	poolMaxMissedPings    = 2
+)
+
+type poolKey struct {
+	keyFile    string
+	remoteAddr string
+}
+
+type pooledClient struct {
+	cli           *tailcat.Client
+	connSummary   string
+	refs          int
+	closed        bool
+	evicted       bool
+	idleTimer     *time.Timer
+	keepaliveStop context.CancelFunc
+	keepaliveDone chan struct{}
+}
+
+var (
+	clientPoolMu sync.Mutex
+	clientPool   = make(map[poolKey]*pooledClient)
+)
+
+type tailcatLease struct {
+	cli         *tailcat.Client
+	connSummary string
+	reused      bool
+	release     func()
+	invalidate  func()
+}
+
+// acquireTailcat returns a shared, pre-warmed tailcat.Client for (keyFile, remoteAddr).
+// Sharing one WireGuard/netstack engine across concurrent Drive watchers, Push/Pull
+// sessions, and Drop sends dramatically cuts RSS, prevents DERP same-key collisions,
+// and keeps P2P connections warm without frequent disconnects.
+func acquireTailcat(ctx context.Context, keyFile, remoteAddr string) (*tailcatLease, error) {
+	key := poolKey{
+		keyFile:    filepath.Clean(strings.TrimSpace(keyFile)),
+		remoteAddr: strings.TrimSpace(remoteAddr),
+	}
+
+	clientPoolMu.Lock()
+	if ent, ok := clientPool[key]; ok && !ent.closed && !ent.evicted {
+		if ent.idleTimer != nil {
+			ent.idleTimer.Stop()
+			ent.idleTimer = nil
+		}
+		ent.refs++
+		cli, summary := ent.cli, ent.connSummary
+		clientPoolMu.Unlock()
+		return &tailcatLease{
+			cli:         cli,
+			connSummary: summary,
+			reused:      true,
+			release:     makeRelease(key, ent),
+			invalidate:  makeInvalidate(key, ent),
+		}, nil
+	}
+	clientPoolMu.Unlock()
+
+	cli, err := tunnel.NewClient(key.keyFile, key.remoteAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	pingCtx, pingCancel := context.WithTimeout(ctx, 15*time.Second)
+	pingRes, pingErr := cli.Ping(pingCtx)
+	pingCancel()
+	if pingErr != nil {
+		_ = cli.Close()
+		return nil, fmt.Errorf("tailcat tunnel connect failed: %w", pingErr)
+	}
+
+	connSummary := fmt.Sprintf("Tailcat %dms", pingRes.Latency.Milliseconds())
+	dpCtx, dpCancel := context.WithTimeout(ctx, 2*time.Second)
+	if dp, err := cli.DiscoPing(dpCtx); err == nil && dp != nil {
+		if dp.Endpoint != "" {
+			connSummary = fmt.Sprintf("P2P 直连 %s (%dms)", dp.Endpoint, int(dp.LatencySeconds*1000))
+		} else if dp.DERPRegionCode != "" {
+			connSummary = fmt.Sprintf("DERP-%s 中继 (%dms)", dp.DERPRegionCode, int(dp.LatencySeconds*1000))
+		}
+	}
+	dpCancel()
+
+	clientPoolMu.Lock()
+	if existing, ok := clientPool[key]; ok && !existing.closed && !existing.evicted {
+		if existing.idleTimer != nil {
+			existing.idleTimer.Stop()
+			existing.idleTimer = nil
+		}
+		existing.refs++
+		winCli, winSummary := existing.cli, existing.connSummary
+		clientPoolMu.Unlock()
+		_ = cli.Close()
+		return &tailcatLease{
+			cli:         winCli,
+			connSummary: winSummary,
+			reused:      true,
+			release:     makeRelease(key, existing),
+			invalidate:  makeInvalidate(key, existing),
+		}, nil
+	}
+	kaCtx, kaCancel := context.WithCancel(context.Background())
+	ent := &pooledClient{
+		cli:           cli,
+		connSummary:   connSummary,
+		refs:          1,
+		keepaliveStop: kaCancel,
+		keepaliveDone: make(chan struct{}),
+	}
+	clientPool[key] = ent
+	clientPoolMu.Unlock()
+
+	go runPoolKeepalive(kaCtx, key, ent)
+
+	return &tailcatLease{
+		cli:         cli,
+		connSummary: connSummary,
+		reused:      false,
+		release:     makeRelease(key, ent),
+		invalidate:  makeInvalidate(key, ent),
+	}, nil
+}
+
+func runPoolKeepalive(ctx context.Context, key poolKey, ent *pooledClient) {
+	defer close(ent.keepaliveDone)
+	tk := time.NewTicker(poolKeepaliveInterval)
+	defer tk.Stop()
+
+	missed := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+			pctx, cancel := context.WithTimeout(ctx, poolKeepaliveTimeout)
+			_, err := ent.cli.Ping(pctx)
+			cancel()
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				missed++
+				if missed >= poolMaxMissedPings {
+					// Evict dead tunnel from the pool so subsequent callers dial fresh.
+					evictEntry(key, ent)
+					return
+				}
+			} else {
+				missed = 0
+			}
+		}
+	}
+}
+
+func evictEntry(key poolKey, ent *pooledClient) {
+	clientPoolMu.Lock()
+	if ent.closed {
+		clientPoolMu.Unlock()
+		return
+	}
+	ent.evicted = true
+	if clientPool[key] == ent {
+		delete(clientPool, key)
+	}
+	if ent.idleTimer != nil {
+		ent.idleTimer.Stop()
+		ent.idleTimer = nil
+	}
+	kaStop := ent.keepaliveStop
+	var cliToClose *tailcat.Client
+	if ent.refs <= 0 {
+		ent.closed = true
+		cliToClose = ent.cli
+	}
+	clientPoolMu.Unlock()
+
+	if kaStop != nil {
+		kaStop()
+	}
+	if cliToClose != nil {
+		_ = cliToClose.Close()
+		debug.FreeOSMemory()
+	}
+}
+
+func makeInvalidate(key poolKey, ent *pooledClient) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			evictEntry(key, ent)
+		})
+	}
+}
+
+func makeRelease(key poolKey, ent *pooledClient) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			var cliToClose *tailcat.Client
+			var kaStop context.CancelFunc
+			var kaDone chan struct{}
+
+			clientPoolMu.Lock()
+			if ent.closed {
+				clientPoolMu.Unlock()
+				return
+			}
+			ent.refs--
+			if ent.refs > 0 {
+				clientPoolMu.Unlock()
+				return
+			}
+			if ent.evicted {
+				ent.closed = true
+				if clientPool[key] == ent {
+					delete(clientPool, key)
+				}
+				if ent.idleTimer != nil {
+					ent.idleTimer.Stop()
+					ent.idleTimer = nil
+				}
+				cliToClose = ent.cli
+				kaStop = ent.keepaliveStop
+				kaDone = ent.keepaliveDone
+				clientPoolMu.Unlock()
+				if kaStop != nil {
+					kaStop()
+				}
+				if kaDone != nil {
+					<-kaDone
+				}
+				_ = cliToClose.Close()
+				debug.FreeOSMemory()
+				return
+			}
+			if ent.idleTimer != nil {
+				ent.idleTimer.Stop()
+			}
+			ent.idleTimer = time.AfterFunc(poolIdleGrace, func() {
+				clientPoolMu.Lock()
+				if ent.closed || ent.refs > 0 {
+					clientPoolMu.Unlock()
+					return
+				}
+				ent.closed = true
+				if clientPool[key] == ent {
+					delete(clientPool, key)
+				}
+				cli := ent.cli
+				stopKA := ent.keepaliveStop
+				doneKA := ent.keepaliveDone
+				clientPoolMu.Unlock()
+				if stopKA != nil {
+					stopKA()
+				}
+				if doneKA != nil {
+					<-doneKA
+				}
+				_ = cli.Close()
+				debug.FreeOSMemory()
+			})
+			clientPoolMu.Unlock()
+		})
+	}
+}
+
+// ClosePool closes all pooled Tailcat clients immediately (e.g., on graceful app exit)
+// and asks the Go runtime to return freed pages to the OS.
+func ClosePool() {
+	type closing struct {
+		cli    *tailcat.Client
+		kaStop context.CancelFunc
+		kaDone chan struct{}
+	}
+	clientPoolMu.Lock()
+	toClose := make([]closing, 0, len(clientPool))
+	for k, ent := range clientPool {
+		if ent.idleTimer != nil {
+			ent.idleTimer.Stop()
+			ent.idleTimer = nil
+		}
+		if !ent.closed {
+			ent.closed = true
+			toClose = append(toClose, closing{
+				cli:    ent.cli,
+				kaStop: ent.keepaliveStop,
+				kaDone: ent.keepaliveDone,
+			})
+		}
+		delete(clientPool, k)
+	}
+	clientPoolMu.Unlock()
+
+	for _, item := range toClose {
+		if item.kaStop != nil {
+			item.kaStop()
+		}
+		if item.kaDone != nil {
+			<-item.kaDone
+		}
+		_ = item.cli.Close()
+	}
+	if len(toClose) > 0 {
+		debug.FreeOSMemory()
+	}
+}

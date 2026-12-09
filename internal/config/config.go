@@ -1,0 +1,322 @@
+package config
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/drift/drift/internal/fsutil"
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	DefaultDebounceMs         = 2500
+	DefaultPollIntervalSec    = 45
+	DefaultTransfers          = 8
+	DefaultCheckers           = 16
+	DefaultMultiThreadStreams = 4
+	DefaultMulticastAddr      = "239.255.77.77:53318"
+	DefaultDropPort           = 7777
+	ModeManual                = "manual"
+	ModeDrive                 = "drive"
+)
+
+type Config struct {
+	DeviceName string          `yaml:"device_name"`
+	Server     ServerConfig    `yaml:"server"`
+	Drive      DriveConfig     `yaml:"drive"`
+	Drop       DropConfig      `yaml:"drop"`
+	MCP        MCPConfig       `yaml:"mcp,omitempty"`
+	Projects   []ProjectConfig `yaml:"projects"`
+}
+
+type MCPConfig struct {
+	APIKey string `yaml:"api_key,omitempty"`
+}
+
+// GenerateMCPKey creates a cryptographically random MCP API secret key.
+func GenerateMCPKey() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return "drift_mcp_" + hex.EncodeToString(raw[:]), nil
+}
+
+// EnsureMCPKey guarantees cfg.MCP.APIKey is populated, generating and saving a new
+// secret key atomically to cfgPath if currently empty.
+func EnsureMCPKey(cfgPath string, cfg *Config) (string, bool, error) {
+	if strings.TrimSpace(cfg.MCP.APIKey) != "" {
+		return strings.TrimSpace(cfg.MCP.APIKey), false, nil
+	}
+	key, err := GenerateMCPKey()
+	if err != nil {
+		return "", false, err
+	}
+	cfg.MCP.APIKey = key
+	if strings.TrimSpace(cfgPath) != "" {
+		if err := Save(cfgPath, cfg); err != nil {
+			return "", false, err
+		}
+	}
+	return key, true, nil
+}
+
+type ServerConfig struct {
+	KeyFile     string   `yaml:"key_file"`
+	DataDir     string   `yaml:"data_dir"`
+	AllowPeers  []string `yaml:"allow_peers,omitempty"`
+	RemotePeer  string   `yaml:"remote_peer,omitempty"`
+	Preshared   string   `yaml:"preshared_key,omitempty"`
+	DERPMapJSON string   `yaml:"derp_map_json,omitempty"`
+	SSHUser     string   `yaml:"ssh_user,omitempty"`
+	SSHKeyFile  string   `yaml:"ssh_private_key,omitempty"`
+}
+
+type DriveConfig struct {
+	DebounceMs         int `yaml:"debounce_ms"`
+	PollIntervalSec    int `yaml:"poll_interval_sec"`
+	Transfers          int `yaml:"transfers,omitempty"`
+	Checkers           int `yaml:"checkers,omitempty"`
+	MultiThreadStreams int `yaml:"multi_thread_streams,omitempty"`
+}
+
+type SavedPeer struct {
+	Name string `yaml:"name"`
+	Addr string `yaml:"addr"`
+}
+
+type DropConfig struct {
+	EnableLAN     bool        `yaml:"enable_lan"`
+	EnableTailcat bool        `yaml:"enable_tailcat,omitempty"`
+	MulticastAddr string      `yaml:"multicast_addr"`
+	Port          int         `yaml:"port"`
+	ReceiveDir    string      `yaml:"receive_dir"`
+	AutoAccept    bool        `yaml:"auto_accept"`
+	SavedPeers    []SavedPeer `yaml:"saved_peers,omitempty"`
+}
+
+// NormalizeDropAddr trims whitespace and prepends "tailcat://" when the user pastes
+// a bare Tailcat address ("tc...") without a scheme.
+func NormalizeDropAddr(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		return s
+	}
+	if strings.HasPrefix(s, "tc") {
+		return "tailcat://" + s
+	}
+	return s
+}
+
+type ProjectConfig struct {
+	Name          string   `yaml:"name"`
+	LocalPath     string   `yaml:"local_path"`
+	RemoteSubpath string   `yaml:"remote_subpath"`
+	Mode          string   `yaml:"mode"` // "manual" or "drive"
+	Paused        bool     `yaml:"paused,omitempty"`
+	IgnoreGit     bool     `yaml:"ignore_git"`
+	ExtraIgnores  []string `yaml:"extra_ignores,omitempty"`
+}
+
+func defaultConfigDir() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "drift")
+}
+
+func legacyConfigPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "agsync", "agsync.yaml")
+}
+
+func DefaultConfigPath() string {
+	dir := defaultConfigDir()
+	if dir == "" {
+		return "drift.yaml"
+	}
+	return filepath.Join(dir, "drift.yaml")
+}
+
+func DefaultConfig() *Config {
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "drift-device"
+	}
+	home, _ := os.UserHomeDir()
+	cfgDir := defaultConfigDir()
+	if cfgDir == "" {
+		cfgDir = filepath.Join(home, ".config", "drift")
+	}
+	return &Config{
+		DeviceName: host,
+		Server: ServerConfig{
+			KeyFile: filepath.Join(cfgDir, "tailcat_key.json"),
+			DataDir: filepath.Join(home, "DriftData"),
+			SSHUser: "drift",
+		},
+		Drive: DriveConfig{
+			DebounceMs:         DefaultDebounceMs,
+			PollIntervalSec:    DefaultPollIntervalSec,
+			Transfers:          DefaultTransfers,
+			Checkers:           DefaultCheckers,
+			MultiThreadStreams: DefaultMultiThreadStreams,
+		},
+		Drop: DropConfig{
+			EnableLAN:     true,
+			MulticastAddr: DefaultMulticastAddr,
+			Port:          DefaultDropPort,
+			ReceiveDir:    filepath.Join(home, "Downloads", "DriftDrop"),
+			AutoAccept:    false,
+		},
+		Projects: []ProjectConfig{},
+	}
+}
+
+func (c *Config) normalize() error {
+	def := DefaultConfig()
+	if strings.TrimSpace(c.DeviceName) == "" {
+		c.DeviceName = def.DeviceName
+	}
+	if strings.TrimSpace(c.Server.KeyFile) == "" {
+		c.Server.KeyFile = def.Server.KeyFile
+	}
+	if strings.TrimSpace(c.Server.DataDir) == "" {
+		c.Server.DataDir = def.Server.DataDir
+	}
+	if strings.TrimSpace(c.Server.SSHUser) == "" {
+		c.Server.SSHUser = def.Server.SSHUser
+	}
+	if c.Drive.DebounceMs <= 0 {
+		c.Drive.DebounceMs = DefaultDebounceMs
+	}
+	if c.Drive.PollIntervalSec <= 0 {
+		c.Drive.PollIntervalSec = DefaultPollIntervalSec
+	}
+	if c.Drive.Transfers <= 0 {
+		c.Drive.Transfers = DefaultTransfers
+	}
+	if c.Drive.Checkers <= 0 {
+		c.Drive.Checkers = DefaultCheckers
+	}
+	if c.Drive.MultiThreadStreams <= 0 {
+		c.Drive.MultiThreadStreams = DefaultMultiThreadStreams
+	}
+	if strings.TrimSpace(c.Drop.MulticastAddr) == "" {
+		c.Drop.MulticastAddr = DefaultMulticastAddr
+	}
+	if c.Drop.Port <= 0 || c.Drop.Port > 65535 {
+		c.Drop.Port = DefaultDropPort
+	}
+	if strings.TrimSpace(c.Drop.ReceiveDir) == "" {
+		c.Drop.ReceiveDir = def.Drop.ReceiveDir
+	}
+	if len(c.Drop.SavedPeers) > 0 {
+		cleaned := make([]SavedPeer, 0, len(c.Drop.SavedPeers))
+		seenPeer := make(map[string]struct{}, len(c.Drop.SavedPeers))
+		for _, sp := range c.Drop.SavedPeers {
+			addr := NormalizeDropAddr(sp.Addr)
+			if addr == "" {
+				continue
+			}
+			name := strings.TrimSpace(sp.Name)
+			if name == "" {
+				name = addr
+			}
+			if _, dup := seenPeer[addr]; dup {
+				continue
+			}
+			seenPeer[addr] = struct{}{}
+			cleaned = append(cleaned, SavedPeer{Name: name, Addr: addr})
+		}
+		c.Drop.SavedPeers = cleaned
+	}
+
+	seen := make(map[string]struct{}, len(c.Projects))
+	for i := range c.Projects {
+		p := &c.Projects[i]
+		p.Name = strings.TrimSpace(p.Name)
+		if p.Name == "" {
+			return fmt.Errorf("project[%d]: name must not be empty", i)
+		}
+		if _, dup := seen[p.Name]; dup {
+			return fmt.Errorf("duplicate project name %q", p.Name)
+		}
+		seen[p.Name] = struct{}{}
+		if strings.TrimSpace(p.LocalPath) == "" {
+			return fmt.Errorf("project %q: local_path must not be empty", p.Name)
+		}
+		if strings.TrimSpace(p.RemoteSubpath) == "" {
+			p.RemoteSubpath = p.Name
+		}
+		switch strings.TrimSpace(p.Mode) {
+		case "":
+			p.Mode = ModeManual
+		case ModeManual, ModeDrive:
+		default:
+			return fmt.Errorf("project %q: invalid mode %q (want %q or %q)", p.Name, p.Mode, ModeManual, ModeDrive)
+		}
+	}
+	return nil
+}
+
+func Load(path string) (*Config, error) {
+	explicit := strings.TrimSpace(path) != ""
+	if !explicit {
+		path = DefaultConfigPath()
+	}
+	b, err := os.ReadFile(path)
+	if err != nil && os.IsNotExist(err) && (!explicit || path == DefaultConfigPath()) {
+		if legacy := legacyConfigPath(); legacy != "" {
+			if lb, lerr := os.ReadFile(legacy); lerr == nil {
+				b = lb
+				err = nil
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	cfg := DefaultConfig()
+	if err := yaml.Unmarshal(b, cfg); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if err := cfg.normalize(); err != nil {
+		return nil, fmt.Errorf("validate config %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+func Save(path string, cfg *Config) error {
+	if path == "" {
+		path = DefaultConfigPath()
+	}
+	if cfg == nil {
+		return fmt.Errorf("config must not be nil")
+	}
+	b, err := yaml.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	return fsutil.WriteFileAtomic(path, b, 0o600)
+}
+
+func (c *Config) FindProject(name string) (*ProjectConfig, error) {
+	for i := range c.Projects {
+		if c.Projects[i].Name == name {
+			return &c.Projects[i], nil
+		}
+	}
+	return nil, fmt.Errorf("project %q not found in config", name)
+}

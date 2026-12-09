@@ -1,0 +1,75 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestSaveLoadAndValidation(t *testing.T) {
+	tmp := t.TempDir()
+	p := filepath.Join(tmp, "drift.yaml")
+
+	cfg := DefaultConfig()
+	cfg.DeviceName = "dev-box"
+	cfg.Projects = []ProjectConfig{
+		{Name: "docs", LocalPath: filepath.Join(tmp, "docs")},
+	}
+	if err := Save(p, cfg); err != nil {
+		t.Fatalf("save failed: %v", err)
+	}
+	loaded, err := Load(p)
+	if err != nil {
+		t.Fatalf("load failed: %v", err)
+	}
+	if loaded.DeviceName != "dev-box" {
+		t.Fatalf("expected dev-box, got %q", loaded.DeviceName)
+	}
+	if loaded.Projects[0].Mode != ModeManual || loaded.Projects[0].RemoteSubpath != "docs" {
+		t.Fatalf("expected defaults for mode/subpath, got %+v", loaded.Projects[0])
+	}
+
+	// Duplicate project names must fail validation.
+	bad := filepath.Join(tmp, "dup.yaml")
+	if err := os.WriteFile(bad, []byte("projects:\n  - name: a\n    local_path: /tmp/a\n  - name: a\n    local_path: /tmp/b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(bad); err == nil {
+		t.Fatal("expected duplicate project name validation error")
+	}
+
+	// Invalid mode must fail validation.
+	badMode := filepath.Join(tmp, "badmode.yaml")
+	if err := os.WriteFile(badMode, []byte("projects:\n  - name: a\n    local_path: /tmp/a\n    mode: invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(badMode); err == nil {
+		t.Fatal("expected invalid mode validation error")
+	}
+
+	// SavedPeers normalization & bare tc... address handling.
+	if got := NormalizeDropAddr("  tcExampleAddr123  "); got != "tailcat://tcExampleAddr123" {
+		t.Fatalf("expected tailcat:// prefix, got %q", got)
+	}
+	if got := NormalizeDropAddr("http://192.168.1.5:7777"); got != "http://192.168.1.5:7777" {
+		t.Fatalf("unexpected http normalization: %q", got)
+	}
+	cfg.Drop.SavedPeers = []SavedPeer{
+		{Name: "Office Mac", Addr: "tcOffice123"},
+		{Name: "Dup", Addr: "tailcat://tcOffice123"},
+		{Name: "", Addr: "http://10.0.0.2:7777"},
+	}
+	if err := Save(p, cfg); err != nil {
+		t.Fatalf("save with saved peers failed: %v", err)
+	}
+	loaded2, err := Load(p)
+	if err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	if len(loaded2.Drop.SavedPeers) != 2 ||
+		loaded2.Drop.SavedPeers[0].Addr != "tailcat://tcOffice123" ||
+		loaded2.Drop.SavedPeers[0].Name != "Office Mac" ||
+		loaded2.Drop.SavedPeers[1].Name != "http://10.0.0.2:7777" {
+		t.Fatalf("unexpected normalized SavedPeers: %+v", loaded2.Drop.SavedPeers)
+	}
+}

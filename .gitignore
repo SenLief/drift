@@ -1,0 +1,25 @@
+# Build artifacts
+dist/
+release-assets/
+staging/
+*.dmg
+*.tar.xz
+*.zip
+
+# Local runtime config, keys & synced data (NEVER commit secrets!)
+drift.yaml
+agsync.yaml
+tailcat_key*.json
+.drift/
+.agsync/
+docker/config/
+docker/data/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+*.log
+.idea/
+.vscode/

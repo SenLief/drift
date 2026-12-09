@@ -1,0 +1,159 @@
+name: Release & Docker
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag (defaults to ref_name when run on a tag)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  SLIM_TAGS: ts_omit_aws,ts_omit_bird,ts_omit_tap,ts_omit_kube,ts_omit_completion,ts_omit_taildrop,ts_omit_drive,ts_omit_capture,ts_omit_debugportmapper,ts_omit_webclient,ts_omit_syspolicy,ts_omit_sdnotify,ts_omit_wakeonlan,ts_omit_portlist,ts_omit_posture,ts_omit_tpm,ts_omit_ssh,ts_omit_netlog,ts_omit_serve,ts_omit_relayserver,ts_omit_outboundproxy,ts_omit_clientupdate,ts_omit_useproxy
+
+jobs:
+  build-linux-windows:
+    name: Build Linux & Windows (x64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Linux x64 (CLI & GUI)
+        run: |
+          mkdir -p release-assets staging/linux
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w" \
+            -o staging/linux/drift ./cmd/drift
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w" \
+            -o staging/linux/drift-gui ./cmd/drift-gui
+          tar -C staging/linux -cJf release-assets/drift-linux-amd64.tar.xz drift
+          tar -C staging/linux -cJf release-assets/drift-gui-linux-amd64.tar.xz drift-gui
+
+      - name: Build Windows x64 (CLI & GUI)
+        run: |
+          mkdir -p staging/windows
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
+            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w" \
+            -o staging/windows/drift.exe ./cmd/drift
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
+            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w -H=windowsgui" \
+            -o staging/windows/drift-gui.exe ./cmd/drift-gui
+          (cd staging/windows && zip -9 ../../release-assets/drift-windows-amd64.zip drift.exe)
+          (cd staging/windows && zip -9 ../../release-assets/drift-gui-windows-amd64.zip drift-gui.exe)
+
+      - name: Upload Linux & Windows assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-linux-windows
+          path: release-assets/*
+
+  build-macos:
+    name: Build macOS (x64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build macOS x64 (CLI & Drift.app DMG)
+        run: |
+          mkdir -p release-assets staging/darwin
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build \
+            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w" \
+            -o staging/darwin/drift ./cmd/drift
+          tar -C staging/darwin -cJf release-assets/drift-darwin-amd64.tar.xz drift
+
+          chmod +x scripts/build-macos-app.sh
+          ./scripts/build-macos-app.sh amd64 --dmg
+          cp dist/Drift-darwin-amd64.dmg release-assets/Drift-darwin-amd64.dmg
+          tar -C dist -cJf release-assets/Drift-darwin-amd64.app.tar.xz Drift.app
+
+      - name: Upload macOS assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-macos
+          path: release-assets/*
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: artifacts/*
+
+  docker:
+    name: Build & Push GHCR Docker Image (linux/amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -1,0 +1,782 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"image/png"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/drift/drift/internal/config"
+	"github.com/drift/drift/internal/drop"
+	"github.com/drift/drift/internal/tunnel"
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+	"github.com/tailscale/tailcat"
+)
+
+func TestMyGoNativeUIRendersAndInteractsCleanly(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "drift.yaml")
+	projDir := filepath.Join(tmp, "notes")
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "hello.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.DeviceName = "macbook-m4"
+	cfg.Server.KeyFile = filepath.Join(tmp, "key.json")
+	cfg.Server.DataDir = dataDir
+	cfg.Drop.EnableLAN = false
+	cfg.Projects = []config.ProjectConfig{
+		{Name: "notes", LocalPath: projDir, RemoteSubpath: "notes", Mode: config.ModeManual, IgnoreGit: true},
+	}
+
+	app := newApp(cfg, cfgPath)
+	defer app.shutdownAll()
+
+	var (
+		mu         sync.Mutex
+		mainQueue  []func()
+		opened     []string
+		copied     string
+		sentTarget string
+		sentPaths  []string
+	)
+	var appliedTheme int
+
+	drainMain := func() {
+		for {
+			mu.Lock()
+			if len(mainQueue) == 0 {
+				mu.Unlock()
+				return
+			}
+			fns := mainQueue
+			mainQueue = nil
+			mu.Unlock()
+			for _, fn := range fns {
+				fn()
+			}
+		}
+	}
+
+	app.openPath = func(p string) error {
+		opened = append(opened, p)
+		return nil
+	}
+	app.showInFolder = func(string) {}
+	app.pickFiles = func(mygo.OpenDialogOptions) ([]string, error) {
+		return []string{filepath.Join(projDir, "hello.txt")}, nil
+	}
+	app.writeClipboard = func(text string) { copied = text }
+	app.applyTheme = func(mode int) { appliedTheme = mode }
+	app.sendDropFn = func(_ context.Context, _ *config.Config, target, _ string, paths []string, _ *drop.PauseController, onProgress func(drop.TransferProgress)) error {
+		mu.Lock()
+		sentTarget = target
+		sentPaths = append([]string(nil), paths...)
+		mu.Unlock()
+		if onProgress != nil {
+			onProgress(drop.TransferProgress{
+				Direction:  "send",
+				PeerName:   "nas-box",
+				FileName:   "hello.txt",
+				FileIndex:  1,
+				FileCount:  len(paths),
+				BytesDone:  2,
+				BytesTotal: 2,
+				Percent:    1,
+				Done:       true,
+			})
+		}
+		return nil
+	}
+	app.runOnMain = func(fn func()) {
+		mu.Lock()
+		mainQueue = append(mainQueue, fn)
+		mu.Unlock()
+	}
+
+	tt := ui.NewTester(app.view, 1060, 700)
+
+	// 1. Overview page
+	if !tt.HasText("概览") || !tt.HasText("macbook-m4") {
+		t.Fatalf("overview missing expected content: %q", tt.Texts())
+	}
+
+	// 2. Click Sidebar item to switch to Projects page & verify project card + Open Folder
+	if err := tt.Click("同步项目"); err != nil {
+		t.Fatalf("click sidebar 同步项目: %v", err)
+	}
+	if !tt.HasText("notes") || !tt.HasText("手动同步") {
+		t.Fatalf("projects page missing project card: %q", tt.Texts())
+	}
+	if err := tt.Click("打开目录"); err != nil {
+		r1, ok1 := tt.Find("notes")
+		r2, ok2 := tt.Find("打开目录")
+		t.Fatalf("click 打开目录: %v (notes=%+v/%v open=%+v/%v)", err, r1, ok1, r2, ok2)
+	}
+	if len(opened) != 1 || opened[0] != projDir {
+		t.Fatalf("expected %s opened, got %v", projDir, opened)
+	}
+
+	// Add a new Drive project via form state -> must persist AND auto-start Drive daemon!
+	newDir := filepath.Join(tmp, "drive-docs")
+	if err := os.MkdirAll(newDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	app.openAddProject()
+	// Verify remote project discovery fills formRemotePath & formName when linking a remote project!
+	if err := os.MkdirAll(filepath.Join(dataDir, "shared-from-B", ".drift"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "shared-from-B", ".drift", "meta.json"),
+		[]byte(`{"revision":2,"last_device":"mac-B","updated_at":"2026-12-09T20:00:00Z"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app.discoverRemoteProjects()
+	discDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(discDeadline) {
+		drainMain()
+		if !app.remoteDiscovering.Peek() && len(app.remoteProjects.Peek()) > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(app.remoteProjects.Peek()) == 0 || app.remoteProjects.Peek()[0].Subpath != "shared-from-B" {
+		t.Fatalf("expected discovered remote project shared-from-B, got %+v", app.remoteProjects.Peek())
+	}
+	app.selectRemoteProject(app.remoteProjects.Peek()[0])
+	if app.formRemotePath.Peek() != "shared-from-B" || app.formName.Peek() != "shared-from-B" {
+		t.Fatalf("expected form auto-filled from discovered remote project, name=%q remote=%q",
+			app.formName.Peek(), app.formRemotePath.Peek())
+	}
+
+	app.formName.Set("drive-docs")
+	app.formRemotePath.Set("drive-docs")
+	app.formLocalPath.Set(newDir)
+	app.formModeIdx.Set(1)
+	app.saveProjectForm()
+	if len(app.projects.Peek()) != 2 {
+		t.Fatalf("expected 2 projects after add, got %d (err=%q)", len(app.projects.Peek()), app.formError.Peek())
+	}
+	if !app.daemonRunning.Peek() {
+		t.Fatal("expected Drive daemon auto-started when adding an active Drive project")
+	}
+	// Pause just this single Drive project -> daemon stops cleanly & Paused persists!
+	app.toggleProjectDrivePause("drive-docs")
+	if app.daemonRunning.Peek() {
+		t.Fatal("expected Drive daemon stopped when all Drive projects are paused")
+	}
+	if p, ok := app.findLatestProject("drive-docs"); !ok || !p.Paused {
+		t.Fatalf("expected drive-docs Paused=true, got %+v", p)
+	}
+	// Resume -> daemon automatically resumes!
+	app.toggleProjectDrivePause("drive-docs")
+	if !app.daemonRunning.Peek() {
+		t.Fatal("expected Drive daemon auto-resumed when Drive project resumed")
+	}
+	app.stopDriveDaemon()
+	if _, err := os.Stat(cfgPath); err != nil {
+		t.Fatalf("expected config saved to %s: %v", cfgPath, err)
+	}
+
+	// Edit existing project "notes" to add Chinese-comma ExtraIgnores, then verify Push excludes them!
+	if err := os.MkdirAll(filepath.Join(projDir, "node_modules", "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "node_modules", "pkg", "a.js"), []byte("ignore-me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "trace.log"), []byte("ignore-log"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app.openEditProjectByName("notes")
+	app.formExtraIgnores.Set("node_modules，*.log")
+	app.saveProjectForm()
+	tt.Frame()
+	if !tt.HasText("忽略 2 条规则") {
+		t.Fatalf("expected updated project card to show 2 extra ignore rules: %q", tt.Texts())
+	}
+
+	// Run real Push on notes project via runSyncByName against local dataDir.
+	app.runSyncByName("notes", "push", false)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		drainMain()
+		if st := app.projStates.Peek()["notes"]; !st.Busy && st.Message != "" {
+			if st.IsError {
+				t.Fatalf("push failed unexpectedly: %s", st.Message)
+			}
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "notes", "hello.txt")); err != nil {
+		t.Fatalf("expected pushed file in dataDir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "notes", "node_modules", "pkg", "a.js")); !os.IsNotExist(err) {
+		t.Fatalf("expected node_modules excluded after editing ExtraIgnores, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "notes", "trace.log")); !os.IsNotExist(err) {
+		t.Fatalf("expected trace.log excluded after editing ExtraIgnores, err=%v", err)
+	}
+
+	// 3. Drop page: multi-file queue staging -> select peer -> explicit send
+	if err := tt.Click("极速快传"); err != nil {
+		t.Fatalf("click sidebar 极速快传: %v", err)
+	}
+	secondFile := filepath.Join(projDir, "second.txt")
+	if err := os.WriteFile(secondFile, []byte("second"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app.peers.Set([]drop.PeerInfo{
+		{DeviceName: "nas-box", NodeKey: "nodekey:1", LANAddr: "192.168.1.20", Port: 7777},
+	})
+	app.selectedPeer.Set("nodekey:1")
+	// Add two files incrementally to the staged queue; nothing should send yet!
+	app.addDropPaths([]string{filepath.Join(projDir, "hello.txt")})
+	app.addDropPaths([]string{secondFile})
+	tt.Frame()
+	if len(app.dropQueue.Peek()) != 2 || app.dropSending.Peek() {
+		t.Fatalf("expected 2 staged files and not sending yet, queue=%d sending=%v", len(app.dropQueue.Peek()), app.dropSending.Peek())
+	}
+	if !tt.HasText("nas-box") || !tt.HasText("发送 (2 项)") {
+		t.Fatalf("drop page missing peer or batch send button: %q", tt.Texts())
+	}
+	app.sendDropQueue("", "")
+	sendDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(sendDeadline) {
+		drainMain()
+		if !app.dropSending.Peek() {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	gotTarget, gotPaths := sentTarget, len(sentPaths)
+	mu.Unlock()
+	if gotTarget != "http://192.168.1.20:7777" || gotPaths != 2 {
+		t.Fatalf("unexpected batch drop send target=%q paths=%d", gotTarget, gotPaths)
+	}
+	if len(app.dropQueue.Peek()) != 0 {
+		t.Fatalf("expected dropQueue cleared after successful send, got %d", len(app.dropQueue.Peek()))
+	}
+
+	// Verify Push conflict warning dialog opens when remote revision is ahead of local!
+	if err := tt.Click("同步项目"); err != nil {
+		t.Fatalf("click sidebar 同步项目: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "notes", ".drift", "meta.json"),
+		[]byte(`{"revision":9,"last_device":"other-mac","updated_at":"2026-12-09T20:00:00Z"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app.runSyncByName("notes", "push", false)
+	confDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(confDeadline) {
+		drainMain()
+		if app.syncConflictOpen.Peek() {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	tt.Frame()
+	if !app.syncConflictOpen.Peek() || app.syncConflictAction.Peek() != "push" || !tt.HasText("先拉取 (Pull)") || !tt.HasText("强制推送覆盖远端") {
+		t.Fatalf("expected push conflict dialog open with action buttons, open=%v action=%q texts=%q",
+			app.syncConflictOpen.Peek(), app.syncConflictAction.Peek(), tt.Texts())
+	}
+	app.syncConflictOpen.Set(false)
+	tt.Frame()
+
+	// 4. Logs page
+	if err := tt.Click("活动日志"); err != nil {
+		t.Fatalf("click sidebar 活动日志: %v", err)
+	}
+	app.appendLog("ok", "Test", "hello log")
+	tt.Frame()
+	if !tt.HasText("hello log") {
+		t.Fatalf("logs page missing appended log: %q", tt.Texts())
+	}
+
+	// 5. Settings page: theme switch, copy node key, save settings
+	if err := tt.Click("偏好设置"); err != nil {
+		t.Fatalf("click sidebar 偏好设置: %v", err)
+	}
+	app.themeMode.Set(2)
+	tt.Frame()
+	if appliedTheme != 2 {
+		t.Fatalf("expected dark theme applied (2), got %d", appliedTheme)
+	}
+	app.copyNodeKey()
+	if copied == "" {
+		t.Fatal("expected node key copied to clipboard")
+	}
+	app.setDebounceMs.Set("1500")
+	app.setTransfers.Set("12")
+	app.setMultiThread.Set("6")
+	app.saveSettingsForm()
+	if app.cfg.Drive.DebounceMs != 1500 || app.cfg.Drive.Transfers != 12 || app.cfg.Drive.MultiThreadStreams != 6 {
+		t.Fatalf("expected saved settings (1500/12/6), got %d/%d/%d",
+			app.cfg.Drive.DebounceMs, app.cfg.Drive.Transfers, app.cfg.Drive.MultiThreadStreams)
+	}
+
+	// Ensure zero untracked reactive signal reads across all 5 views!
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("signals read outside reactive bindings: %v", u)
+	}
+}
+
+func TestDropServerReceiveToggleAndAutoCreateFolder(t *testing.T) {
+	tmp := t.TempDir()
+	recvDir := filepath.Join(tmp, "does-not-exist-yet", "DriftDrop")
+	srcFile := filepath.Join(tmp, "payload.txt")
+	if err := os.WriteFile(srcFile, []byte("real drop payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.DeviceName = "mac-test"
+	cfg.Server.KeyFile = filepath.Join(tmp, "key.json")
+	cfg.Server.DataDir = filepath.Join(tmp, "data")
+	cfg.Drop.EnableLAN = false
+	cfg.Drop.Port = 0
+	cfg.Drop.ReceiveDir = recvDir
+	cfg.Drop.AutoAccept = false
+
+	app := newApp(cfg, filepath.Join(tmp, "drift.yaml"))
+	defer app.shutdownAll()
+
+	var (
+		mu        sync.Mutex
+		mainQueue []func()
+		opened    []string
+	)
+	drainMain := func() {
+		for {
+			mu.Lock()
+			if len(mainQueue) == 0 {
+				mu.Unlock()
+				return
+			}
+			fns := mainQueue
+			mainQueue = nil
+			mu.Unlock()
+			for _, fn := range fns {
+				fn()
+			}
+		}
+	}
+	app.asyncDialogs = false
+	app.openPath = func(p string) error {
+		opened = append(opened, p)
+		return nil
+	}
+	app.showInFolder = func(string) {}
+	app.writeClipboard = func(string) {}
+	app.applyTheme = func(int) {}
+	app.runOnMain = func(fn func()) {
+		mu.Lock()
+		mainQueue = append(mainQueue, fn)
+		mu.Unlock()
+	}
+
+	tt := ui.NewTester(app.view, 1060, 700)
+
+	// Switch to Drop page.
+	if err := tt.Click("极速快传"); err != nil {
+		t.Fatalf("click 极速快传: %v", err)
+	}
+
+	// Clicking 打开接收目录 must auto-create missing recvDir and call openPath.
+	if err := tt.Click("打开接收目录"); err != nil {
+		t.Fatalf("click 打开接收目录: %v", err)
+	}
+	if _, err := os.Stat(recvDir); err != nil {
+		t.Fatalf("expected receive dir created automatically: %v", err)
+	}
+	if len(opened) != 1 || opened[0] != recvDir {
+		t.Fatalf("expected %s opened, got %v", recvDir, opened)
+	}
+
+	// Clicking 快传设置 jumps directly to Settings where AutoAccept & receive dir live.
+	if err := tt.Click("快传设置"); err != nil {
+		t.Fatalf("click 快传设置: %v", err)
+	}
+	if app.activePage.Peek() != pageSettings {
+		t.Fatalf("expected pageSettings, got %q", app.activePage.Peek())
+	}
+	app.setDropPort.Set("7777")
+	app.setAutoAccept.Set(true)
+	app.saveSettingsForm()
+	app.cfg.Drop.Port = 0 // use ephemeral port for loopback test listener
+	if !app.autoAcceptAtomic.Load() || !app.dropAutoAccept.Peek() {
+		t.Fatalf("expected auto-accept synced across drop/settings/atomic")
+	}
+	if err := tt.Click("极速快传"); err != nil {
+		t.Fatalf("click back to 极速快传: %v", err)
+	}
+
+	// Toggle master receiver switch ON.
+	if err := tt.Click("开启接收服务"); err != nil {
+		t.Fatalf("click 开启接收服务 switch ON: %v", err)
+	}
+	if !app.dropServerOn.Peek() || app.dropListenURL.Peek() == "" {
+		t.Fatalf("expected drop server started with listen URL, on=%v url=%q err=%q",
+			app.dropServerOn.Peek(), app.dropListenURL.Peek(), app.dropErr.Peek())
+	}
+
+	// Send a real file over HTTP to the live GUI receiver!
+	loopURL := "http://127.0.0.1:" + strconv.Itoa(app.activeDropPort.Peek())
+	if err := drop.Send(context.Background(), &http.Client{}, loopURL, "iphone-sender", []string{srcFile}); err != nil {
+		t.Fatalf("drop.Send to live GUI receiver failed: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		drainMain()
+		if len(app.receivedFiles.Peek()) == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(app.receivedFiles.Peek()) != 1 || app.receivedFiles.Peek()[0].Name != "payload.txt" {
+		t.Fatalf("expected received payload.txt in GUI list, got %+v", app.receivedFiles.Peek())
+	}
+	b, err := os.ReadFile(filepath.Join(recvDir, "payload.txt"))
+	if err != nil || string(b) != "real drop payload" {
+		t.Fatalf("unexpected received file content: %q err=%v", string(b), err)
+	}
+
+	// Rapid Toggle OFF -> ON on the SAME fixed port must succeed immediately without address-in-use!
+	boundPort := app.activeDropPort.Peek()
+	app.cfg.Drop.Port = boundPort
+	if err := tt.Click("开启接收服务"); err != nil {
+		t.Fatalf("click 开启接收服务 switch OFF: %v", err)
+	}
+	if app.dropServerOn.Peek() || app.isDropServerRunning() {
+		t.Fatal("expected drop server stopped")
+	}
+	if err := tt.Click("开启接收服务"); err != nil {
+		t.Fatalf("click 开启接收服务 switch ON (restart): %v", err)
+	}
+	if !app.dropServerOn.Peek() || !app.isDropServerRunning() || app.dropErr.Peek() != "" {
+		t.Fatalf("expected immediate restart on port %d to succeed, err=%q", boundPort, app.dropErr.Peek())
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+}
+
+func TestTailcatDropReceiverAndSavedPeersBook(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "drift.yaml")
+	recvDir := filepath.Join(tmp, "p2p-recv")
+	srcFile := filepath.Join(tmp, "direct.txt")
+	if err := os.WriteFile(srcFile, []byte("client-to-client p2p payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.DeviceName = "mac-a"
+	cfg.Server.KeyFile = filepath.Join(tmp, "key.json")
+	cfg.Server.DataDir = filepath.Join(tmp, "data")
+	cfg.Drop.EnableLAN = false
+	cfg.Drop.ReceiveDir = recvDir
+	cfg.Drop.AutoAccept = true
+
+	app := newApp(cfg, cfgPath)
+	defer app.shutdownAll()
+
+	var (
+		mu        sync.Mutex
+		mainQueue []func()
+		onConnFn  func(net.Conn)
+		copied    string
+	)
+	drainMain := func() {
+		for {
+			mu.Lock()
+			if len(mainQueue) == 0 {
+				mu.Unlock()
+				return
+			}
+			fns := mainQueue
+			mainQueue = nil
+			mu.Unlock()
+			for _, fn := range fns {
+				fn()
+			}
+		}
+	}
+
+	app.asyncDialogs = false
+	app.openPath = func(string) error { return nil }
+	app.showInFolder = func(string) {}
+	app.writeClipboard = func(s string) { copied = s }
+	app.applyTheme = func(int) {}
+	app.runOnMain = func(fn func()) {
+		mu.Lock()
+		mainQueue = append(mainQueue, fn)
+		mu.Unlock()
+	}
+	app.startDropTailcatFn = func(_ context.Context, opts tunnel.DropServerOptions) (*tunnel.DropServer, error) {
+		if opts.KeyFile == cfg.Server.KeyFile {
+			t.Errorf("expected dedicated drop key file distinct from primary %q", cfg.Server.KeyFile)
+		}
+		mu.Lock()
+		onConnFn = opts.OnConn
+		mu.Unlock()
+		return &tunnel.DropServer{
+			Addr: tailcat.Addr("tcFakeP2PPeerAddr999"),
+		}, nil
+	}
+
+	tt := ui.NewTester(app.view, 1060, 720)
+	if err := tt.Click("极速快传"); err != nil {
+		t.Fatalf("click 极速快传: %v", err)
+	}
+
+	// 1. Toggle Tailcat P2P receiver ON without turning on LAN receiver.
+	if err := tt.Click("跨网 P2P 接收 (Tailcat)"); err != nil {
+		t.Fatalf("click Tailcat P2P switch ON: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		drainMain()
+		if app.dropTailcatURL.Peek() != "" && !app.dropTailcatBusy.Peek() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Frame()
+	if got := app.dropTailcatURL.Peek(); got != "tailcat://tcFakeP2PPeerAddr999" {
+		t.Fatalf("expected tailcat URL, got %q (err=%q)", got, app.dropTailcatErr.Peek())
+	}
+	app.copyTailcatURL()
+	if copied != "tailcat://tcFakeP2PPeerAddr999" {
+		t.Fatalf("expected copied tailcat URL, got %q", copied)
+	}
+
+	// 2. Deliver both a real Drop file AND a Drop text snippet through the Tailcat virtual ChanListener!
+	p2pClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				c1, c2 := net.Pipe()
+				mu.Lock()
+				fn := onConnFn
+				mu.Unlock()
+				fn(c2)
+				return c1, nil
+			},
+		},
+	}
+	if err := drop.Send(context.Background(), p2pClient, "http://tailcat.local", "mac-b", []string{srcFile}); err != nil {
+		t.Fatalf("drop.Send over Tailcat ChanListener failed: %v", err)
+	}
+	if err := drop.SendText(context.Background(), p2pClient, "http://tailcat.local", "mac-b", "hello p2p clipboard snippet"); err != nil {
+		t.Fatalf("drop.SendText over Tailcat ChanListener failed: %v", err)
+	}
+	recvDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(recvDeadline) {
+		drainMain()
+		if len(app.receivedFiles.Peek()) == 1 && len(app.dropHistory.Peek()) >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	b, err := os.ReadFile(filepath.Join(recvDir, "direct.txt"))
+	if err != nil || string(b) != "client-to-client p2p payload" {
+		t.Fatalf("unexpected P2P received content: %q err=%v", string(b), err)
+	}
+	tt.Frame()
+	if !tt.HasText("收到文本") || !tt.HasText("hello p2p clipboard snippet") || !tt.HasText("复制文本") {
+		t.Fatalf("expected received text snippet in transfer history: %q", tt.Texts())
+	}
+
+	// Verify sending text mode UI + history recording.
+	var sentTextBody string
+	app.sendDropTextFn = func(_ context.Context, _ *config.Config, _ string, text string) error {
+		mu.Lock()
+		sentTextBody = text
+		mu.Unlock()
+		return nil
+	}
+	app.customTarget.Set("tailcat://tcFriendMacBook888")
+	app.dropSendMode.Set(1)
+	app.dropTextInput.Set("my-secret-token-123")
+	tt.Frame()
+	if !tt.HasText("粘贴剪贴板") || !tt.HasText("发送文本") {
+		t.Fatalf("expected text drop controls visible: %q", tt.Texts())
+	}
+	app.sendDropText(app.dropTextInput.Peek(), "", "")
+	sendTextDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(sendTextDeadline) {
+		drainMain()
+		if !app.dropSending.Peek() && app.dropTextInput.Peek() == "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	gotSentText := sentTextBody
+	mu.Unlock()
+	if gotSentText != "my-secret-token-123" {
+		t.Fatalf("expected sent text body, got %q", gotSentText)
+	}
+	tt.Frame()
+	if !tt.HasText("已发文本") || !tt.HasText("my-secret-token-123") {
+		t.Fatalf("expected sent text recorded in transfer history: %q", tt.Texts())
+	}
+	app.dropSendMode.Set(0)
+	app.customTarget.Set("")
+	tt.Frame()
+
+	// 3. Add two Saved Peers (one online, one offline) + mock on-demand LAN refresh!
+	app.cfg.Drop.EnableLAN = true
+	app.scanLANFn = func(_ context.Context, _ drop.PeerInfo, _ string, _ time.Duration) ([]drop.PeerInfo, error) {
+		return []drop.PeerInfo{
+			{DeviceName: "iPad-LAN", NodeKey: "nk-lan-1", LANAddr: "192.168.1.50", Port: 7777},
+		}, nil
+	}
+	app.probePeerFn = func(_ context.Context, _ *config.Config, target string) (bool, time.Duration) {
+		if target == "tailcat://tcFriendMacBook888" {
+			return true, 32 * time.Millisecond
+		}
+		return false, 0
+	}
+
+	app.openAddSavedPeer("tcFriendMacBook888")
+	app.peerFormName.Set("朋友的 MacBook")
+	app.savePeerForm()
+	app.openAddSavedPeer("tcOfflineNAS999")
+	app.peerFormName.Set("离线 NAS")
+	app.savePeerForm()
+	tt.Frame()
+	if !tt.HasText("朋友的 MacBook") {
+		t.Fatalf("expected saved peer card rendered: %q", tt.Texts())
+	}
+
+	// Click manual "刷新" button -> probes saved peers + runs on-demand LAN scan into unified list.
+	if err := tt.Click("刷新"); err != nil {
+		t.Fatalf("click 刷新: %v", err)
+	}
+	scanDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(scanDeadline) {
+		drainMain()
+		if !app.dropScanning.Peek() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Frame()
+	if !tt.HasText("iPad-LAN") || !tt.HasText("局域网 · 在线") || !tt.HasText("跨网 · 在线") || !tt.HasText("离线") {
+		t.Fatalf("expected unified online/offline peer badges after refresh: %q", tt.Texts())
+	}
+
+	// Verify offline peer CANNOT be selected, while multiple online peers CAN be selected & fanned out to!
+	app.clearSelectedTargets()
+	for _, up := range app.unifiedDropPeersPeek() {
+		if !up.Online {
+			app.toggleDropTarget(up)
+		}
+	}
+	if len(app.selectedOnlineTargetsPeek()) != 0 || len(app.selectedTargets.Peek()) != 0 {
+		t.Fatalf("offline peer must not be selectable, got selected=%+v", app.selectedTargets.Peek())
+	}
+
+	app.selectAllOnlineTargets()
+	if got := len(app.selectedOnlineTargetsPeek()); got != 2 {
+		t.Fatalf("expected 2 online targets selected (iPad-LAN + 朋友的 MacBook), got %d", got)
+	}
+	var sentTargets []string
+	app.sendDropFn = func(_ context.Context, _ *config.Config, target, _ string, _ []string, _ *drop.PauseController, _ func(drop.TransferProgress)) error {
+		mu.Lock()
+		sentTargets = append(sentTargets, target)
+		mu.Unlock()
+		return nil
+	}
+	app.addDropPaths([]string{srcFile})
+	app.sendDropQueue("", "")
+	fanDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(fanDeadline) {
+		drainMain()
+		if !app.dropSending.Peek() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	gotFanCount := len(sentTargets)
+	mu.Unlock()
+	if gotFanCount != 2 {
+		t.Fatalf("expected multi-target Drop fan-out to 2 online endpoints, got %d (%v)", gotFanCount, sentTargets)
+	}
+
+	app.selectSavedPeer(config.SavedPeer{Name: "朋友的 MacBook", Addr: "tailcat://tcFriendMacBook888"})
+	urlStr, label := app.resolveDropTarget()
+	if urlStr != "tailcat://tcFriendMacBook888" || label != "朋友的 MacBook" {
+		t.Fatalf("unexpected resolved saved peer target: url=%q label=%q", urlStr, label)
+	}
+	loadedCfg, err := config.Load(cfgPath)
+	if err != nil || len(loadedCfg.Drop.SavedPeers) != 2 || loadedCfg.Drop.SavedPeers[0].Addr != "tailcat://tcFriendMacBook888" {
+		t.Fatalf("expected saved peers persisted to YAML, got %+v err=%v", loadedCfg, err)
+	}
+	app.deleteSavedPeer("tailcat://tcFriendMacBook888")
+	app.deleteSavedPeer("tailcat://tcOfflineNAS999")
+	tt.Frame()
+	if len(app.savedPeers.Peek()) != 0 {
+		t.Fatalf("expected saved peers deleted, got %+v", app.savedPeers.Peek())
+	}
+
+	// 4. Toggle Tailcat P2P receiver OFF cleanly.
+	if err := tt.Click("跨网 P2P 接收 (Tailcat)"); err != nil {
+		t.Fatalf("click Tailcat P2P switch OFF: %v", err)
+	}
+	if app.dropTailcatOn.Peek() || app.isTailcatDropRunning() || app.dropTailcatURL.Peek() != "" {
+		t.Fatalf("expected Tailcat receiver stopped cleanly")
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("untracked signal reads: %v", u)
+	}
+}
+
+func TestTrayIconTransparentBackgroundNoBox(t *testing.T) {
+	raw := trayIcon()
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("decode trayIcon PNG: %v", err)
+	}
+	b := img.Bounds()
+	if b.Dx() != 36 || b.Dy() != 36 {
+		t.Fatalf("expected 36x36 Retina tray icon, got %dx%d", b.Dx(), b.Dy())
+	}
+	// Corners must be 100% transparent so macOS template mode never renders an outer square box.
+	for _, pt := range [][2]int{{0, 0}, {35, 0}, {0, 35}, {35, 35}} {
+		_, _, _, a := img.At(pt[0], pt[1]).RGBA()
+		if a != 0 {
+			t.Fatalf("corner (%d,%d) alpha=%d, want 0 (transparent)", pt[0], pt[1], a)
+		}
+	}
+	opaque := 0
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			if _, _, _, a := img.At(x, y).RGBA(); a > 32768 {
+				opaque++
+			}
+		}
+	}
+	if opaque < 40 || opaque > 900 {
+		t.Fatalf("expected crisp line-art stroke pixel count, got %d", opaque)
+	}
+}
