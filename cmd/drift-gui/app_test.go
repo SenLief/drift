@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -384,6 +385,9 @@ func TestDropServerReceiveToggleAndAutoCreateFolder(t *testing.T) {
 	app.showInFolder = func(string) {}
 	app.writeClipboard = func(string) {}
 	app.applyTheme = func(int) {}
+	app.startDropTailcatFn = func(context.Context, tunnel.DropServerOptions) (*tunnel.DropServer, error) {
+		return &tunnel.DropServer{Addr: tailcat.Addr("tcTestLocal")}, nil
+	}
 	app.runOnMain = func(fn func()) {
 		mu.Lock()
 		mainQueue = append(mainQueue, fn)
@@ -426,9 +430,9 @@ func TestDropServerReceiveToggleAndAutoCreateFolder(t *testing.T) {
 		t.Fatalf("click back to 极速快传: %v", err)
 	}
 
-	// Toggle master receiver switch ON.
-	if err := tt.Click("开启接收服务"); err != nil {
-		t.Fatalf("click 开启接收服务 switch ON: %v", err)
+	// Toggle unified receiver switch ON.
+	if err := tt.Click("开启快传接收"); err != nil {
+		t.Fatalf("click 开启快传接收 switch ON: %v", err)
 	}
 	if !app.dropServerOn.Peek() || app.dropListenURL.Peek() == "" {
 		t.Fatalf("expected drop server started with listen URL, on=%v url=%q err=%q",
@@ -459,14 +463,14 @@ func TestDropServerReceiveToggleAndAutoCreateFolder(t *testing.T) {
 	// Rapid Toggle OFF -> ON on the SAME fixed port must succeed immediately without address-in-use!
 	boundPort := app.activeDropPort.Peek()
 	app.cfg.Drop.Port = boundPort
-	if err := tt.Click("开启接收服务"); err != nil {
-		t.Fatalf("click 开启接收服务 switch OFF: %v", err)
+	if err := tt.Click("开启快传接收"); err != nil {
+		t.Fatalf("click 开启快传接收 switch OFF: %v", err)
 	}
 	if app.dropServerOn.Peek() || app.isDropServerRunning() {
 		t.Fatal("expected drop server stopped")
 	}
-	if err := tt.Click("开启接收服务"); err != nil {
-		t.Fatalf("click 开启接收服务 switch ON (restart): %v", err)
+	if err := tt.Click("开启快传接收"); err != nil {
+		t.Fatalf("click 开启快传接收 switch ON (restart): %v", err)
 	}
 	if !app.dropServerOn.Peek() || !app.isDropServerRunning() || app.dropErr.Peek() != "" {
 		t.Fatalf("expected immediate restart on port %d to succeed, err=%q", boundPort, app.dropErr.Peek())
@@ -546,9 +550,9 @@ func TestTailcatDropReceiverAndSavedPeersBook(t *testing.T) {
 		t.Fatalf("click 极速快传: %v", err)
 	}
 
-	// 1. Toggle Tailcat P2P receiver ON without turning on LAN receiver.
-	if err := tt.Click("跨网 P2P 接收 (Tailcat)"); err != nil {
-		t.Fatalf("click Tailcat P2P switch ON: %v", err)
+	// 1. Toggle unified receiver switch ON (starts both LAN and Tailcat P2P receiver).
+	if err := tt.Click("开启快传接收"); err != nil {
+		t.Fatalf("click 开启快传接收 switch ON: %v", err)
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -679,7 +683,7 @@ func TestTailcatDropReceiverAndSavedPeersBook(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	tt.Frame()
-	if !tt.HasText("iPad-LAN") || !tt.HasText("局域网 · 在线") || !tt.HasText("跨网 · 在线") || !tt.HasText("离线") {
+	if !tt.HasText("iPad-LAN") || !tt.HasText("局域网直连 · 在线") || !tt.HasText("跨网 P2P · 在线") || !tt.HasText("离线") {
 		t.Fatalf("expected unified online/offline peer badges after refresh: %q", tt.Texts())
 	}
 
@@ -738,9 +742,9 @@ func TestTailcatDropReceiverAndSavedPeersBook(t *testing.T) {
 		t.Fatalf("expected saved peers deleted, got %+v", app.savedPeers.Peek())
 	}
 
-	// 4. Toggle Tailcat P2P receiver OFF cleanly.
-	if err := tt.Click("跨网 P2P 接收 (Tailcat)"); err != nil {
-		t.Fatalf("click Tailcat P2P switch OFF: %v", err)
+	// 4. Toggle unified receiver OFF cleanly.
+	if err := tt.Click("开启快传接收"); err != nil {
+		t.Fatalf("click 开启快传接收 switch OFF: %v", err)
 	}
 	if app.dropTailcatOn.Peek() || app.isTailcatDropRunning() || app.dropTailcatURL.Peek() != "" {
 		t.Fatalf("expected Tailcat receiver stopped cleanly")
@@ -778,5 +782,66 @@ func TestTrayIconTransparentBackgroundNoBox(t *testing.T) {
 	}
 	if opaque < 40 || opaque > 900 {
 		t.Fatalf("expected crisp line-art stroke pixel count, got %d", opaque)
+	}
+}
+
+func TestDropQRModal(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.DeviceName = "MacStudio"
+	cfg.Drop.Port = 0
+	app := newApp(cfg, filepath.Join(t.TempDir(), "drift.yaml"))
+	t.Cleanup(func() {
+		app.stopDropServer()
+		app.stopTailcatDropServer()
+		app.bgCancel()
+	})
+	app.startDropTailcatFn = func(context.Context, tunnel.DropServerOptions) (*tunnel.DropServer, error) {
+		return &tunnel.DropServer{Addr: tailcat.Addr("tcDemoAddr123")}, nil
+	}
+	app.dropListenURL.Set("http://192.168.1.20:7777")
+	app.dropTailcatURL.Set("tailcat://tcDemoAddr123")
+	app.dropServerOn.Set(true)
+
+	app.openDropQR("all")
+	if !app.qrModalOpen.Peek() {
+		t.Fatal("expected qrModalOpen to be true")
+	}
+	if app.qrModalBitmap.Peek() == nil {
+		t.Fatal("expected decoded QR bitmap to be non-nil")
+	}
+	payload := app.qrModalPayload.Peek()
+	if !strings.HasPrefix(payload, "drift://pair?") || !strings.Contains(payload, "MacStudio") || !strings.Contains(payload, "lan=http") || !strings.Contains(payload, "tcDemoAddr123") || !strings.Contains(payload, "code=") {
+		t.Fatalf("unexpected pairing QR payload: %q", payload)
+	}
+
+	// Verify incoming /v1/pair with the generated code automatically adds the mobile peer to desktop's savedPeers!
+	parsed, err := drop.ParsePeerQR(payload)
+	if err != nil {
+		t.Fatalf("ParsePeerQR failed: %v", err)
+	}
+	app.saveConfig = func(string, *config.Config) error { return nil }
+	resp := app.handleDropPairRequest(drop.PairRequest{
+		PairCode:       parsed.PairCode,
+		PeerName:       "My Android",
+		PeerLANURL:     "http://192.168.1.88:7777",
+		PeerTailcatURL: "tailcat://tcPhone888",
+		PairToken:      "pair-test-token-123",
+	})
+	if !resp.Accepted || resp.DeviceName != "MacStudio" {
+		t.Fatalf("expected pair accepted, got %+v", resp)
+	}
+	if len(app.savedPeers.Peek()) != 1 || app.savedPeers.Peek()[0].Name != "My Android" || app.savedPeers.Peek()[0].PairToken != "pair-test-token-123" {
+		t.Fatalf("expected Android peer added to desktop savedPeers, got %+v", app.savedPeers.Peek())
+	}
+
+	// Verify /v1/pair/check returns valid=true while paired, and valid=false after desktop removes the peer!
+	chk1 := app.handleDropPairCheck(drop.PairCheckRequest{PairToken: "pair-test-token-123"})
+	if !chk1.Valid {
+		t.Fatalf("expected pair check valid=true, got %+v", chk1)
+	}
+	app.deleteSavedPeer("tailcat://tcPhone888")
+	chk2 := app.handleDropPairCheck(drop.PairCheckRequest{PairToken: "pair-test-token-123"})
+	if chk2.Valid || chk2.Reason != "unpaired" {
+		t.Fatalf("expected pair check valid=false/unpaired after deleteSavedPeer, got %+v", chk2)
 	}
 }

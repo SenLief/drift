@@ -271,3 +271,49 @@ func TestPushAndPullConflictProtection(t *testing.T) {
 		t.Fatalf("expected unversioned remote push conflict, got %v", err)
 	}
 }
+
+func TestDriftIgnoreOverridesGitIgnore(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	loc := filepath.Join(tmp, "loc")
+	rem := filepath.Join(tmp, "rem")
+	pulled := filepath.Join(tmp, "pulled")
+
+	if err := os.MkdirAll(filepath.Join(loc, "dist"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loc, ".gitignore"), []byte("dist/\nPROJECT_MEMORY.md\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loc, ".driftignore"), []byte("!PROJECT_MEMORY.md\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loc, "PROJECT_MEMORY.md"), []byte("# memory"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loc, "dist", "bin"), []byte("artifact"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rfs, err := OpenLocalFs(ctx, rem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Push(ctx, SyncOptions{ProjectName: "mem-sync", DeviceName: "A", LocalDir: loc, RemoteFs: rfs}); err != nil {
+		t.Fatalf("Push failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(rem, "PROJECT_MEMORY.md")); err != nil {
+		t.Fatalf("expected PROJECT_MEMORY.md synced despite .gitignore: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(rem, "dist", "bin")); !os.IsNotExist(err) {
+		t.Fatalf("expected dist/bin to remain excluded by .gitignore, stat err=%v", err)
+	}
+
+	if _, err := Pull(ctx, SyncOptions{ProjectName: "mem-sync", DeviceName: "B", LocalDir: pulled, RemoteFs: rfs, Force: true}); err != nil {
+		t.Fatalf("Pull failed: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(pulled, "PROJECT_MEMORY.md"))
+	if err != nil || string(b) != "# memory" {
+		t.Fatalf("expected pulled PROJECT_MEMORY.md, got %q err=%v", string(b), err)
+	}
+}

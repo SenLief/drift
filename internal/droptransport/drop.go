@@ -1,0 +1,464 @@
+package droptransport
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/drift/drift/internal/drop"
+)
+
+// PeerStatus values returned by ResolveAndVerifyPeer.
+const (
+	PeerStatusOnline   = "online"
+	PeerStatusUnpaired = "unpaired"
+	PeerStatusOffline  = "offline"
+)
+
+// NormalizeAddr trims whitespace and prepends "tailcat://" when given a bare
+// Tailcat address ("tc...") without a scheme.
+func NormalizeAddr(raw string) string {
+	return drop.NormalizeAddr(raw)
+}
+
+// PeerRoute holds all known endpoints and optional mutual pairing credentials for one device.
+type PeerRoute struct {
+	LANAddr     string
+	TailcatAddr string
+	PairToken   string
+}
+
+// SelfAnnounce carries our own current endpoints when checking pairing status so the peer
+// can refresh our latest LAN IP or Tailcat address seamlessly.
+type SelfAnnounce struct {
+	DeviceName string
+	LANURL     string
+	TailcatURL string
+}
+
+// PeerCheckOutcome reports reachability, mutual pairing validity, optimal active route
+// (LAN HTTP fast-path vs Tailcat P2P), latency, and any refreshed remote endpoints.
+type PeerCheckOutcome struct {
+	Status         string        // "online", "unpaired", or "offline"
+	ActiveURL      string        // optimal endpoint to use for transfer
+	RouteKind      string        // "lan" or "tailcat"
+	Latency        time.Duration
+	PeerName       string
+	PeerLANURL     string
+	PeerTailcatURL string
+}
+
+type dialedDrop struct {
+	client     *http.Client
+	baseURL    string
+	reused     bool
+	invalidate func()
+	cleanup    func()
+}
+
+func dialDrop(ctx context.Context, keyFile, targetURL string, timeout time.Duration) (*dialedDrop, error) {
+	destURL := NormalizeAddr(targetURL)
+	if tcAddr, ok := strings.CutPrefix(destURL, "tailcat://"); ok {
+		lease, err := AcquireTailcat(ctx, keyFile, tcAddr)
+		if err != nil {
+			return nil, fmt.Errorf("tailcat peer unreachable: %w", err)
+		}
+		tr := &http.Transport{
+			MaxIdleConns:          2,
+			IdleConnTimeout:       30 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			ForceAttemptHTTP2:     false,
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				conn, derr := lease.Client.DialTCPPort(dctx, drop.VirtualPort)
+				if derr != nil && dctx.Err() == nil {
+					lease.Invalidate()
+				}
+				return conn, derr
+			},
+		}
+		return &dialedDrop{
+			client:     &http.Client{Timeout: timeout, Transport: tr},
+			baseURL:    "http://tailcat.local",
+			reused:     lease.Reused,
+			invalidate: lease.Invalidate,
+			cleanup: func() {
+				tr.CloseIdleConnections()
+				lease.Release()
+			},
+		}, nil
+	}
+	tr := &http.Transport{
+		MaxIdleConns:          2,
+		IdleConnTimeout:       30 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ForceAttemptHTTP2:     false,
+	}
+	return &dialedDrop{
+		client:     &http.Client{Timeout: timeout, Transport: tr},
+		baseURL:    destURL,
+		invalidate: func() {},
+		cleanup:    tr.CloseIdleConnections,
+	}, nil
+}
+
+// DialClient resolves a direct HTTP URL or pooled Tailcat peer transport for Drop operations.
+func DialClient(ctx context.Context, keyFile, targetURL string, timeout time.Duration) (*http.Client, string, func(), error) {
+	d, err := dialDrop(ctx, keyFile, targetURL, timeout)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return d.client, d.baseURL, d.cleanup, nil
+}
+
+// PairWithPeer sends a bidirectional POST /v1/pair handshake, silently preferring LAN HTTP
+// fast-path and seamlessly falling back to Tailcat P2P.
+func PairWithPeer(ctx context.Context, keyFile, lanAddr, tailcatAddr string, req drop.PairRequest) (drop.PairResponse, string, error) {
+	lanAddr = strings.TrimSpace(lanAddr)
+	tailcatAddr = NormalizeAddr(tailcatAddr)
+
+	var lastErr error
+	if lanAddr != "" {
+		lanCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		d, err := dialDrop(lanCtx, keyFile, lanAddr, 2*time.Second)
+		if err == nil {
+			resp, perr := drop.SendPair(lanCtx, d.client, d.baseURL, req)
+			d.cleanup()
+			cancel()
+			if perr == nil {
+				return resp, "lan", nil
+			}
+			if strings.Contains(perr.Error(), "pairing rejected:") {
+				return resp, "lan", perr
+			}
+			lastErr = perr
+		} else {
+			cancel()
+			lastErr = err
+		}
+	}
+
+	if tailcatAddr != "" {
+		tcCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+		defer cancel()
+		d, err := dialDrop(tcCtx, keyFile, tailcatAddr, 15*time.Second)
+		if err != nil {
+			return drop.PairResponse{}, "", err
+		}
+		defer d.cleanup()
+		resp, perr := drop.SendPair(tcCtx, d.client, d.baseURL, req)
+		if perr != nil {
+			return resp, "tailcat", perr
+		}
+		return resp, "tailcat", nil
+	}
+
+	if lastErr != nil {
+		return drop.PairResponse{}, "", lastErr
+	}
+	return drop.PairResponse{}, "", errors.New("no reachable address for pairing")
+}
+
+// ResolveAndVerifyPeer implements Strategy B smart routing + pre-send verification:
+//  1. Tries LAN HTTP fast-path first (fast 900ms timeout, full LAN speed & offline-capable).
+//  2. Silently falls back to Tailcat P2P if LAN is unavailable.
+//  3. When PairToken is present, calls POST /v1/pair/check to verify mutual trust and detect
+//     remote removal (Status="unpaired") while refreshing any updated LAN/Tailcat addresses.
+func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, self SelfAnnounce) PeerCheckOutcome {
+	lanAddr := strings.TrimSpace(route.LANAddr)
+	tcAddr := NormalizeAddr(route.TailcatAddr)
+	token := strings.TrimSpace(route.PairToken)
+
+	// 1. LAN HTTP fast-path
+	if lanAddr != "" {
+		if token != "" {
+			lanCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+			start := time.Now()
+			d, err := dialDrop(lanCtx, keyFile, lanAddr, 1200*time.Millisecond)
+			if err == nil {
+				res, cerr := drop.CheckPair(lanCtx, d.client, d.baseURL, drop.PairCheckRequest{
+					PairToken:      token,
+					PeerName:       self.DeviceName,
+					PeerLANURL:     self.LANURL,
+					PeerTailcatURL: self.TailcatURL,
+				})
+				d.cleanup()
+				cancel()
+				if errors.Is(cerr, drop.ErrUnpaired) {
+					return PeerCheckOutcome{Status: PeerStatusUnpaired, ActiveURL: lanAddr, RouteKind: "lan"}
+				}
+				if cerr == nil {
+					return PeerCheckOutcome{
+						Status:         PeerStatusOnline,
+						ActiveURL:      lanAddr,
+						RouteKind:      "lan",
+						Latency:        time.Since(start),
+						PeerName:       res.DeviceName,
+						PeerLANURL:     res.LANURL,
+						PeerTailcatURL: res.TailcatURL,
+					}
+				}
+			} else {
+				cancel()
+			}
+		} else {
+			if ok, lat := probeTCP(ctx, lanAddr, 900*time.Millisecond); ok {
+				return PeerCheckOutcome{
+					Status:    PeerStatusOnline,
+					ActiveURL: lanAddr,
+					RouteKind: "lan",
+					Latency:   lat,
+				}
+			}
+		}
+	}
+
+	// 2. Tailcat P2P fallback (auto LAN P2P direct via Disco, or cross-network P2P / DERP)
+	if tcAddr != "" {
+		if token != "" {
+			checkTC := func() (PeerCheckOutcome, bool) {
+				tcCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+				defer cancel()
+				start := time.Now()
+				d, err := dialDrop(tcCtx, keyFile, tcAddr, 6*time.Second)
+				if err != nil {
+					return PeerCheckOutcome{Status: PeerStatusOffline}, false
+				}
+				defer d.cleanup()
+				res, cerr := drop.CheckPair(tcCtx, d.client, d.baseURL, drop.PairCheckRequest{
+					PairToken:      token,
+					PeerName:       self.DeviceName,
+					PeerLANURL:     self.LANURL,
+					PeerTailcatURL: self.TailcatURL,
+				})
+				if errors.Is(cerr, drop.ErrUnpaired) {
+					return PeerCheckOutcome{Status: PeerStatusUnpaired, ActiveURL: tcAddr, RouteKind: "tailcat"}, false
+				}
+				if cerr != nil {
+					if d.reused && ctx.Err() == nil {
+						d.invalidate()
+						return PeerCheckOutcome{Status: PeerStatusOffline}, true
+					}
+					return PeerCheckOutcome{Status: PeerStatusOffline}, false
+				}
+				return PeerCheckOutcome{
+					Status:         PeerStatusOnline,
+					ActiveURL:      tcAddr,
+					RouteKind:      "tailcat",
+					Latency:        time.Since(start),
+					PeerName:       res.DeviceName,
+					PeerLANURL:     res.LANURL,
+					PeerTailcatURL: res.TailcatURL,
+				}, false
+			}
+			out, retry := checkTC()
+			if out.Status == PeerStatusOffline && retry {
+				out, _ = checkTC()
+			}
+			return out
+		}
+
+		if ok, lat := ProbePeer(ctx, keyFile, tcAddr); ok {
+			return PeerCheckOutcome{
+				Status:    PeerStatusOnline,
+				ActiveURL: tcAddr,
+				RouteKind: "tailcat",
+				Latency:   lat,
+			}
+		}
+	}
+
+	return PeerCheckOutcome{Status: PeerStatusOffline}
+}
+
+func probeTCP(ctx context.Context, dest string, timeout time.Duration) (bool, time.Duration) {
+	u, err := url.Parse(dest)
+	if err != nil || u.Host == "" {
+		return false, 0
+	}
+	hostPort := u.Host
+	if _, _, err := net.SplitHostPort(hostPort); err != nil {
+		if u.Scheme == "https" {
+			hostPort = net.JoinHostPort(hostPort, "443")
+		} else {
+			hostPort = net.JoinHostPort(hostPort, "80")
+		}
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	start := time.Now()
+	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", hostPort)
+	if err != nil {
+		return false, 0
+	}
+	_ = conn.Close()
+	return true, time.Since(start)
+}
+
+// SendText sends a UTF-8 text snippet to either a direct HTTP base URL
+// or a Tailcat peer address (tailcat://<addr> or bare tc...) over virtual port 7777.
+// If a cached Tailcat tunnel went stale (e.g., sleep/wake or network switch), it retries once transparently.
+func SendText(ctx context.Context, keyFile, deviceName, targetURL, text string) error {
+	return SendTextWithRoute(ctx, SendTextOptions{
+		KeyFile:    keyFile,
+		DeviceName: deviceName,
+		TargetURL:  targetURL,
+		Text:       text,
+	})
+}
+
+// SendTextOptions configures a Drop text transfer with optional dual-path routing & pre-send verification.
+type SendTextOptions struct {
+	KeyFile     string
+	DeviceName  string
+	TargetURL   string
+	LANAddr     string
+	TailcatAddr string
+	PairToken   string
+	Self        SelfAnnounce
+	Text        string
+}
+
+// SendTextWithRoute verifies reachability/pairing and picks LAN fast-path or Tailcat P2P before sending text.
+func SendTextWithRoute(ctx context.Context, opts SendTextOptions) error {
+	targetURL := opts.TargetURL
+	if opts.LANAddr != "" || opts.TailcatAddr != "" {
+		outcome := ResolveAndVerifyPeer(ctx, opts.KeyFile, PeerRoute{
+			LANAddr:     opts.LANAddr,
+			TailcatAddr: opts.TailcatAddr,
+			PairToken:   opts.PairToken,
+		}, opts.Self)
+		switch outcome.Status {
+		case PeerStatusUnpaired:
+			return drop.ErrUnpaired
+		case PeerStatusOffline:
+			return errors.New("设备离线或未开启接收服务")
+		default:
+			targetURL = outcome.ActiveURL
+		}
+	}
+
+	attempt := func() (bool, error) {
+		d, err := dialDrop(ctx, opts.KeyFile, targetURL, 30*time.Second)
+		if err != nil {
+			return false, err
+		}
+		defer d.cleanup()
+		err = drop.SendTextWithToken(ctx, d.client, d.baseURL, opts.DeviceName, opts.Text, opts.PairToken)
+		if err != nil && d.reused && ctx.Err() == nil && !errors.Is(err, drop.ErrUnpaired) && !strings.Contains(err.Error(), "drop rejected:") {
+			d.invalidate()
+			return true, err
+		}
+		return false, err
+	}
+	retry, err := attempt()
+	if err != nil && retry {
+		_, err = attempt()
+	}
+	return err
+}
+
+// ProbePeer performs a lightweight reachability check for a saved Drop peer
+// (TCP connect for http(s)://, or pooled Tailcat Ping for tailcat://).
+func ProbePeer(ctx context.Context, keyFile, targetURL string) (bool, time.Duration) {
+	dest := NormalizeAddr(targetURL)
+	if dest == "" {
+		return false, 0
+	}
+	if tcAddr, ok := strings.CutPrefix(dest, "tailcat://"); ok {
+		probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		lease, err := AcquireTailcat(probeCtx, keyFile, tcAddr)
+		if err != nil {
+			return false, 0
+		}
+		defer lease.Release()
+		res, err := lease.Client.Ping(probeCtx)
+		if err != nil {
+			lease.Invalidate()
+			return false, 0
+		}
+		return true, res.Latency
+	}
+	return probeTCP(ctx, dest, 1500*time.Millisecond)
+}
+
+// SendFilesOptions configures a Drop file transfer over LAN HTTP or Tailcat P2P.
+type SendFilesOptions struct {
+	KeyFile     string
+	DeviceName  string
+	TargetURL   string
+	LANAddr     string
+	TailcatAddr string
+	PairToken   string
+	Self        SelfAnnounce
+	PeerName    string
+	Paths       []string
+	Sources     []drop.SendSource
+	Pause       *drop.PauseController
+	OnProgress  func(drop.TransferProgress)
+}
+
+// SendFiles sends files, folders, or custom sources with live progress and pause/resume support.
+// When LANAddr/TailcatAddr are supplied, verifies online + mutual pairing status first and picks
+// the optimal route (LAN fast-path -> Tailcat fallback).
+func SendFiles(ctx context.Context, opts SendFilesOptions) error {
+	targetURL := opts.TargetURL
+	if opts.LANAddr != "" || opts.TailcatAddr != "" {
+		outcome := ResolveAndVerifyPeer(ctx, opts.KeyFile, PeerRoute{
+			LANAddr:     opts.LANAddr,
+			TailcatAddr: opts.TailcatAddr,
+			PairToken:   opts.PairToken,
+		}, opts.Self)
+		switch outcome.Status {
+		case PeerStatusUnpaired:
+			return drop.ErrUnpaired
+		case PeerStatusOffline:
+			return errors.New("设备离线或未开启接收服务")
+		default:
+			targetURL = outcome.ActiveURL
+		}
+	}
+
+	attempt := func() (bool, error) {
+		d, err := dialDrop(ctx, opts.KeyFile, targetURL, 0)
+		if err != nil {
+			return false, err
+		}
+		defer d.cleanup()
+		var madeProgress atomic.Bool
+		err = drop.SendWithOptions(ctx, drop.SendOptions{
+			Client:     d.client,
+			BaseURL:    d.baseURL,
+			SenderName: opts.DeviceName,
+			PeerName:   opts.PeerName,
+			PairToken:  opts.PairToken,
+			Paths:      opts.Paths,
+			Sources:    opts.Sources,
+			Pause:      opts.Pause,
+			OnProgress: func(p drop.TransferProgress) {
+				if p.BytesDone > 0 {
+					madeProgress.Store(true)
+				}
+				if opts.OnProgress != nil {
+					opts.OnProgress(p)
+				}
+			},
+		})
+		if err != nil && d.reused && !madeProgress.Load() && ctx.Err() == nil && !errors.Is(err, drop.ErrUnpaired) && !strings.Contains(err.Error(), "drop rejected:") {
+			d.invalidate()
+			return true, err
+		}
+		return false, err
+	}
+	retry, err := attempt()
+	if err != nil && retry {
+		_, err = attempt()
+	}
+	return err
+}

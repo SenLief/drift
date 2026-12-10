@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path name="drift_received" path="." />
+    <files-path name="internal_received" path="incoming/" />
+    <cache-path name="cache_files" path="." />
+</paths>

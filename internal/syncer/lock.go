@@ -29,24 +29,54 @@ type ProjectMeta struct {
 	LastDevice string `json:"last_device"`
 	UpdatedAt  string `json:"updated_at"`
 	SyncedAt   string `json:"synced_at,omitempty"`
+	Corrupted  bool   `json:"-"`
+}
+
+func parseMetaJSON(b []byte) (*ProjectMeta, error) {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	var m ProjectMeta
+	if err := json.Unmarshal(trimmed, &m); err != nil {
+		return nil, err
+	}
+	if m.Revision < 0 {
+		return nil, fmt.Errorf("invalid negative revision %d", m.Revision)
+	}
+	return &m, nil
 }
 
 func ReadLocalMeta(localRoot string) (*ProjectMeta, error) {
-	b, err := os.ReadFile(filepath.Join(localRoot, MetaRelPath))
-	if errors.Is(err, os.ErrNotExist) {
-		b, err = os.ReadFile(filepath.Join(localRoot, LegacyMetaRelPath))
-		if errors.Is(err, os.ErrNotExist) {
-			return &ProjectMeta{Revision: 0}, nil
+	p := filepath.Join(localRoot, MetaRelPath)
+	b, err := os.ReadFile(p)
+	if err == nil {
+		if m, perr := parseMetaJSON(b); perr == nil {
+			return m, nil
 		}
+		// Primary meta.json is corrupted/truncated; try legacy fallback before degrading safely.
+		if lb, lerr := os.ReadFile(filepath.Join(localRoot, LegacyMetaRelPath)); lerr == nil {
+			if m, perr := parseMetaJSON(lb); perr == nil {
+				return m, nil
+			}
+		}
+		return &ProjectMeta{Revision: 0, Corrupted: true}, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	b, err = os.ReadFile(filepath.Join(localRoot, LegacyMetaRelPath))
+	if errors.Is(err, os.ErrNotExist) {
+		return &ProjectMeta{Revision: 0}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var m ProjectMeta
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, fmt.Errorf("parse local meta: %w", err)
+	m, perr := parseMetaJSON(b)
+	if perr != nil {
+		return &ProjectMeta{Revision: 0, Corrupted: true}, nil
 	}
-	return &m, nil
+	return m, nil
 }
 
 func WriteLocalMeta(localRoot string, m *ProjectMeta) error {
@@ -54,14 +84,8 @@ func WriteLocalMeta(localRoot string, m *ProjectMeta) error {
 	return fsutil.WriteJSONAtomic(p, m, 0o644)
 }
 
-func ReadRemoteMeta(ctx context.Context, rfs fs.Fs) (*ProjectMeta, error) {
-	obj, err := rfs.NewObject(ctx, MetaRelPath)
-	if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) {
-		obj, err = rfs.NewObject(ctx, LegacyMetaRelPath)
-		if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) {
-			return &ProjectMeta{Revision: 0}, nil
-		}
-	}
+func readRemoteMetaPath(ctx context.Context, rfs fs.Fs, relPath string) ([]byte, error) {
+	obj, err := rfs.NewObject(ctx, relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -70,26 +94,82 @@ func ReadRemoteMeta(ctx context.Context, rfs fs.Fs) (*ProjectMeta, error) {
 		return nil, err
 	}
 	defer rc.Close()
-	b, err := io.ReadAll(rc)
+	return io.ReadAll(io.LimitReader(rc, 64*1024))
+}
+
+func ReadRemoteMeta(ctx context.Context, rfs fs.Fs) (*ProjectMeta, error) {
+	b, err := readRemoteMetaPath(ctx, rfs, MetaRelPath)
+	if err == nil {
+		if m, perr := parseMetaJSON(b); perr == nil {
+			return m, nil
+		}
+		// Primary remote meta.json is corrupted/truncated (e.g. interrupted inplace write);
+		// try legacy path fallback, otherwise degrade safely with Corrupted=true.
+		if lb, lerr := readRemoteMetaPath(ctx, rfs, LegacyMetaRelPath); lerr == nil {
+			if m, perr := parseMetaJSON(lb); perr == nil {
+				return m, nil
+			}
+		}
+		return &ProjectMeta{Revision: 0, Corrupted: true}, nil
+	}
+	if !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorDirNotFound) {
+		return nil, err
+	}
+	b, err = readRemoteMetaPath(ctx, rfs, LegacyMetaRelPath)
+	if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) {
+		return &ProjectMeta{Revision: 0}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	var m ProjectMeta
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, fmt.Errorf("parse remote meta: %w", err)
+	m, perr := parseMetaJSON(b)
+	if perr != nil {
+		return &ProjectMeta{Revision: 0, Corrupted: true}, nil
 	}
-	return &m, nil
+	return m, nil
 }
 
-func WriteRemoteMeta(ctx context.Context, rfs fs.Fs, m *ProjectMeta) error {
+func marshalMetaJSON(m *ProjectMeta) ([]byte, error) {
 	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	b = append(b, '\n')
+	return b, nil
+}
+
+// WriteRemoteMeta writes .drift/meta.json in-place via rfs.Put.
+func WriteRemoteMeta(ctx context.Context, rfs fs.Fs, m *ProjectMeta) error {
+	return WriteRemoteMetaSafe(ctx, rfs, m, nil)
+}
+
+// WriteRemoteMetaSafe writes .drift/meta.json in-place (avoiding .partial+Rename RTT overhead).
+// If the in-place write fails partway, it attempts to restore prevMeta (if valid) or remove
+// any truncated file so no corrupted JSON is left behind.
+func WriteRemoteMetaSafe(ctx context.Context, rfs fs.Fs, m *ProjectMeta, prevMeta *ProjectMeta) error {
+	b, err := marshalMetaJSON(m)
 	if err != nil {
 		return err
 	}
-	b = append(b, '\n')
 	info := object.NewStaticObjectInfo(MetaRelPath, time.Now().UTC(), int64(len(b)), true, nil, rfs)
-	_, err = rfs.Put(ctx, bytes.NewReader(b), info)
-	return err
+	if _, err := rfs.Put(ctx, bytes.NewReader(b), info); err != nil {
+		// Best-effort rollback so a failed inplace write does not leave truncated JSON.
+		rbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if prevMeta != nil && !prevMeta.Corrupted && prevMeta.Revision > 0 {
+			if pb, merr := marshalMetaJSON(prevMeta); merr == nil {
+				pInfo := object.NewStaticObjectInfo(MetaRelPath, time.Now().UTC(), int64(len(pb)), true, nil, rfs)
+				if _, rerr := rfs.Put(rbCtx, bytes.NewReader(pb), pInfo); rerr == nil {
+					return err
+				}
+			}
+		}
+		if obj, nerr := rfs.NewObject(rbCtx, MetaRelPath); nerr == nil {
+			_ = obj.Remove(rbCtx)
+		}
+		return err
+	}
+	return nil
 }
 
 // SyncConflictError indicates a Push or Pull would overwrite newer content on the
@@ -147,6 +227,15 @@ func remoteDirHasContent(ctx context.Context, rfs fs.Fs) bool {
 func CheckPushSafety(ctx context.Context, rfs fs.Fs, localMeta, remoteMeta *ProjectMeta, force bool) error {
 	if force {
 		return nil
+	}
+	if remoteMeta.Corrupted {
+		return &SyncConflictError{
+			Action:         "push",
+			LocalMeta:      *localMeta,
+			RemoteMeta:     *remoteMeta,
+			RemoteHasFiles: remoteDirHasContent(ctx, rfs),
+			Reason:         "远端 .drift/meta.json 已损坏或被截断，为防止静默覆盖请先拉取核对或使用 --force 强制推送重建元数据。",
+		}
 	}
 	if remoteMeta.Revision > localMeta.Revision {
 		who := remoteMeta.LastDevice

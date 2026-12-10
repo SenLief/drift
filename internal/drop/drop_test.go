@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -266,5 +267,66 @@ func TestDropTextSendAndReceive(t *testing.T) {
 
 	if err := SendText(context.Background(), &http.Client{}, baseURL, "denied", "secret"); err == nil {
 		t.Fatal("expected denied sender to be rejected")
+	}
+}
+
+func TestDropSendSourcesWithResume(t *testing.T) {
+	tmp := t.TempDir()
+	recvDir := filepath.Join(tmp, "recv")
+	payload := make([]byte, 4<<20)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	srcFile := filepath.Join(tmp, "mobile-photo.bin")
+	if err := os.WriteFile(srcFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fdFile, err := os.Open(srcFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fdFile.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := NewReceiver(recvDir, func(o OfferRequest) bool { return true })
+	go rec.Serve(ln)
+	defer rec.Shutdown(context.Background())
+
+	var openCount atomic.Int32
+	src := SendSource{
+		RelPath: "DCIM/mobile-photo.bin",
+		Size:    int64(len(payload)),
+		Open: func(offset int64) (io.ReadCloser, error) {
+			openCount.Add(1)
+			if _, err := fdFile.Seek(offset, io.SeekStart); err != nil {
+				return nil, err
+			}
+			// Simulate detached Android FD kept open across pause/resume cycles.
+			return io.NopCloser(fdFile), nil
+		},
+	}
+
+	err = SendWithOptions(context.Background(), SendOptions{
+		Client:     &http.Client{},
+		BaseURL:    "http://" + ln.Addr().String(),
+		SenderName: "pixel-9",
+		PeerName:   "mac",
+		Sources:    []SendSource{src},
+	})
+	if err != nil {
+		t.Fatalf("SendWithOptions(Sources) failed: %v", err)
+	}
+	if openCount.Load() == 0 {
+		t.Fatal("expected SendSource.Open to be called")
+	}
+	got, err := os.ReadFile(filepath.Join(recvDir, "DCIM", "mobile-photo.bin"))
+	if err != nil {
+		t.Fatalf("expected received DCIM/mobile-photo.bin: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("received payload mismatch: got %d bytes, want %d bytes", len(got), len(payload))
 	}
 }

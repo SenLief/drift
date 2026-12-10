@@ -179,7 +179,19 @@ func (d *Discovery) Run(ctx context.Context) error {
 	defer stopWatch()
 
 	// Reuse a single UDP send socket for all beacons to avoid repeated fd churn.
-	sendConn, _ := net.DialUDP("udp4", nil, addr)
+	// When self.LANAddr is set (e.g., Wi-Fi IPv4 injected by Android ConnectivityManager
+	// where netlink interface enumeration is blocked), bind outbound multicast beacons
+	// to that local IP so they exit over Wi-Fi rather than cellular.
+	var localSendAddr *net.UDPAddr
+	if ip := net.ParseIP(strings.TrimSpace(d.self.LANAddr)); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			localSendAddr = &net.UDPAddr{IP: v4, Port: 0}
+		}
+	}
+	sendConn, err := net.DialUDP("udp4", localSendAddr, addr)
+	if err != nil && localSendAddr != nil {
+		sendConn, _ = net.DialUDP("udp4", nil, addr)
+	}
 	if sendConn != nil {
 		defer sendConn.Close()
 	}
@@ -201,6 +213,11 @@ func (d *Discovery) Run(ctx context.Context) error {
 			if _, err := sendConn.Write(b); err == nil {
 				return
 			}
+		}
+		if sc, err := net.DialUDP("udp4", localSendAddr, addr); err == nil {
+			_, _ = sc.Write(b)
+			_ = sc.Close()
+			return
 		}
 		if sc, err := net.DialUDP("udp4", nil, addr); err == nil {
 			_, _ = sc.Write(b)

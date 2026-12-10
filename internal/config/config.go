@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/drift/drift/internal/drop"
 	"github.com/drift/drift/internal/fsutil"
 	"gopkg.in/yaml.v3"
 )
@@ -77,16 +78,36 @@ type ServerConfig struct {
 }
 
 type DriveConfig struct {
-	DebounceMs         int `yaml:"debounce_ms"`
-	PollIntervalSec    int `yaml:"poll_interval_sec"`
-	Transfers          int `yaml:"transfers,omitempty"`
-	Checkers           int `yaml:"checkers,omitempty"`
-	MultiThreadStreams int `yaml:"multi_thread_streams,omitempty"`
+	DebounceMs         int     `yaml:"debounce_ms"`
+	PollIntervalSec    int     `yaml:"poll_interval_sec"`
+	Transfers          int     `yaml:"transfers,omitempty"`
+	Checkers           int     `yaml:"checkers,omitempty"`
+	MultiThreadStreams int     `yaml:"multi_thread_streams,omitempty"`
+	MaxDeleteRatio     float64 `yaml:"max_delete_ratio,omitempty"`
+	MaxDeleteCount     int     `yaml:"max_delete_count,omitempty"`
+	ProbeTimeoutMs     int     `yaml:"probe_timeout_ms,omitempty"`
+	ManifestTimeoutSec int     `yaml:"manifest_timeout_sec,omitempty"`
+	SFTPIdleTimeoutSec int     `yaml:"sftp_idle_timeout_sec,omitempty"`
 }
 
 type SavedPeer struct {
-	Name string `yaml:"name"`
-	Addr string `yaml:"addr"`
+	Name        string `yaml:"name" json:"name"`
+	Addr        string `yaml:"addr,omitempty" json:"addr,omitempty"`
+	LANAddr     string `yaml:"lan_addr,omitempty" json:"lan_addr,omitempty"`
+	TailcatAddr string `yaml:"tailcat_addr,omitempty" json:"tailcat_addr,omitempty"`
+	PairToken   string `yaml:"pair_token,omitempty" json:"pair_token,omitempty"`
+}
+
+// PrimaryAddr returns the stable primary identifier/address for a SavedPeer
+// (preferring TailcatAddr over LANAddr/Addr).
+func (p SavedPeer) PrimaryAddr() string {
+	if tc := NormalizeDropAddr(p.TailcatAddr); tc != "" {
+		return tc
+	}
+	if lan := strings.TrimSpace(p.LANAddr); lan != "" {
+		return lan
+	}
+	return NormalizeDropAddr(p.Addr)
 }
 
 type DropConfig struct {
@@ -102,17 +123,7 @@ type DropConfig struct {
 // NormalizeDropAddr trims whitespace and prepends "tailcat://" when the user pastes
 // a bare Tailcat address ("tc...") without a scheme.
 func NormalizeDropAddr(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if strings.Contains(s, "://") {
-		return s
-	}
-	if strings.HasPrefix(s, "tc") {
-		return "tailcat://" + s
-	}
-	return s
+	return drop.NormalizeAddr(raw)
 }
 
 type ProjectConfig struct {
@@ -227,18 +238,39 @@ func (c *Config) normalize() error {
 		seenPeer := make(map[string]struct{}, len(c.Drop.SavedPeers))
 		for _, sp := range c.Drop.SavedPeers {
 			addr := NormalizeDropAddr(sp.Addr)
-			if addr == "" {
+			lan := strings.TrimSpace(sp.LANAddr)
+			tc := NormalizeDropAddr(sp.TailcatAddr)
+			if tc == "" && strings.HasPrefix(addr, "tailcat://") {
+				tc = addr
+			}
+			if lan == "" && (strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://")) {
+				lan = addr
+			}
+			primary := tc
+			if primary == "" {
+				primary = lan
+			}
+			if primary == "" {
+				primary = addr
+			}
+			if primary == "" {
 				continue
 			}
 			name := strings.TrimSpace(sp.Name)
 			if name == "" {
-				name = addr
+				name = primary
 			}
-			if _, dup := seenPeer[addr]; dup {
+			if _, dup := seenPeer[primary]; dup {
 				continue
 			}
-			seenPeer[addr] = struct{}{}
-			cleaned = append(cleaned, SavedPeer{Name: name, Addr: addr})
+			seenPeer[primary] = struct{}{}
+			cleaned = append(cleaned, SavedPeer{
+				Name:        name,
+				Addr:        primary,
+				LANAddr:     lan,
+				TailcatAddr: tc,
+				PairToken:   strings.TrimSpace(sp.PairToken),
+			})
 		}
 		c.Drop.SavedPeers = cleaned
 	}

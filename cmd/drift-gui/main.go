@@ -14,12 +14,17 @@ import (
 	"github.com/drift/drift/internal/drop"
 	"github.com/drift/drift/internal/fsutil"
 	"github.com/drift/drift/internal/mcpserver"
+	"github.com/drift/drift/internal/version"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
 func main() {
 	fsutil.TuneMemory(192)
+	if len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "--version" || os.Args[1] == "-v") {
+		fmt.Printf("drift-gui %s\n", version.Full())
+		return
+	}
 	// Headless MCP stdio mode: allows pointing Antigravity / AI MCP config directly at
 	// Drift.app/Contents/MacOS/Drift with args ["mcp"] and env DRIFT_MCP_KEY without launching GUI.
 	if len(os.Args) > 1 && os.Args[1] == "mcp" {

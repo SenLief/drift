@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"os"
@@ -21,13 +22,26 @@ func TestTailcatSSHHandlerWithRcloneSFTP(t *testing.T) {
 	tmp := t.TempDir()
 	srvData := filepath.Join(tmp, "srv-data")
 	locA := filepath.Join(tmp, "locA")
+	locB := filepath.Join(tmp, "locB")
 	if err := os.MkdirAll(srvData, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(locA, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(locB, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(locA, "hello.txt"), []byte("hello over ssh+sftp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Regression test: files larger than 128 KiB must survive both Push and Pull
+	// without SFTP concurrent-read truncation against tailcat's pkg/sftp RequestServer.
+	largePayload := make([]byte, 256*1024+123)
+	for i := range largePayload {
+		largePayload[i] = byte((i*31 + 17) & 0xff)
+	}
+	if err := os.WriteFile(filepath.Join(locA, "large.bin"), largePayload, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -89,6 +103,28 @@ func TestTailcatSSHHandlerWithRcloneSFTP(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join(srvData, "demo", "hello.txt"))
 	if err != nil || string(b) != "hello over ssh+sftp" {
 		t.Fatalf("server file mismatch: %q err=%v", string(b), err)
+	}
+	srvLarge, err := os.ReadFile(filepath.Join(srvData, "demo", "large.bin"))
+	if err != nil || !bytes.Equal(srvLarge, largePayload) {
+		t.Fatalf("server large.bin mismatch: got %d bytes, want %d bytes, err=%v", len(srvLarge), len(largePayload), err)
+	}
+
+	pullMeta, err := syncer.Pull(ctx, syncer.SyncOptions{
+		ProjectName: "demo",
+		DeviceName:  "test-mac-b",
+		LocalDir:    locB,
+		RemoteFs:    rfs,
+		Force:       true,
+	})
+	if err != nil {
+		t.Fatalf("Pull failed: %v", err)
+	}
+	if pullMeta.Revision != 1 {
+		t.Fatalf("expected pulled rev 1, got %d", pullMeta.Revision)
+	}
+	pulledLarge, err := os.ReadFile(filepath.Join(locB, "large.bin"))
+	if err != nil || !bytes.Equal(pulledLarge, largePayload) {
+		t.Fatalf("pulled large.bin mismatch: got %d bytes, want %d bytes, err=%v", len(pulledLarge), len(largePayload), err)
 	}
 }
 

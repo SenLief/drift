@@ -22,10 +22,49 @@ import (
 )
 
 const (
-	VirtualPort  = 7777
-	tokenTTL     = time.Hour
-	maxOfferBody = 1 << 20 // 1 MiB
+	VirtualPort       = 7777
+	tokenTTL          = time.Hour
+	maxOfferBody      = 1 << 20 // 1 MiB
+	maxActiveSessions = 64
+	maxUploadRetries  = 3
+	PairTokenHeader   = "X-Drift-Pair-Token"
 )
+
+// ErrUnpaired indicates the remote device is reachable, but has removed this peer's
+// pairing token and requires scanning a fresh pairing QR code.
+var ErrUnpaired = errors.New("peer removed pairing: please scan QR code to pair again")
+
+type PairRequest struct {
+	PairCode       string `json:"pair_code"`
+	PeerName       string `json:"peer_name"`
+	PeerLANURL     string `json:"peer_lan_url,omitempty"`
+	PeerTailcatURL string `json:"peer_tailcat_url,omitempty"`
+	PairToken      string `json:"pair_token"`
+}
+
+type PairResponse struct {
+	Accepted   bool   `json:"accepted"`
+	Reason     string `json:"reason,omitempty"`
+	DeviceName string `json:"device_name,omitempty"`
+	LANURL     string `json:"lan_url,omitempty"`
+	TailcatURL string `json:"tailcat_url,omitempty"`
+	PairToken  string `json:"pair_token,omitempty"`
+}
+
+type PairCheckRequest struct {
+	PairToken      string `json:"pair_token"`
+	PeerName       string `json:"peer_name,omitempty"`
+	PeerLANURL     string `json:"peer_lan_url,omitempty"`
+	PeerTailcatURL string `json:"peer_tailcat_url,omitempty"`
+}
+
+type PairCheckResponse struct {
+	Valid      bool   `json:"valid"`
+	Reason     string `json:"reason,omitempty"`
+	DeviceName string `json:"device_name,omitempty"`
+	LANURL     string `json:"lan_url,omitempty"`
+	TailcatURL string `json:"tailcat_url,omitempty"`
+}
 
 var uploadBufPool = sync.Pool{
 	New: func() any {
@@ -224,6 +263,8 @@ type Receiver struct {
 	OnReceived     func(savedPath string)
 	OnTextReceived func(senderName, text string)
 	OnProgress     func(TransferProgress)
+	OnPairRequest  func(req PairRequest) PairResponse
+	OnPairCheck    func(req PairCheckRequest) PairCheckResponse
 
 	mu       sync.Mutex
 	sessions map[string]*dropSession
@@ -242,6 +283,8 @@ func NewReceiver(receiveDir string, approve func(OfferRequest) bool) *Receiver {
 		stopReap:   make(chan struct{}),
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/pair", r.handlePair)
+	mux.HandleFunc("/v1/pair/check", r.handlePairCheck)
 	mux.HandleFunc("/v1/offer", r.handleOffer)
 	mux.HandleFunc("/v1/text", r.handleText)
 	mux.HandleFunc("/v1/status", r.handleStatus)
@@ -373,9 +416,72 @@ func promotePartialToCollisionSafe(partPath, dst string) (string, error) {
 	return finalPath, nil
 }
 
+func (r *Receiver) verifyRequestPairToken(w http.ResponseWriter, req *http.Request) bool {
+	tok := strings.TrimSpace(req.Header.Get(PairTokenHeader))
+	if tok == "" || r.OnPairCheck == nil {
+		return true
+	}
+	res := r.OnPairCheck(PairCheckRequest{PairToken: tok})
+	if res.Valid {
+		return true
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	_ = json.NewEncoder(w).Encode(OfferResponse{Accepted: false, Reason: "unpaired"})
+	return false
+}
+
+func (r *Receiver) handlePair(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if r.OnPairRequest == nil {
+		http.Error(w, "pairing not supported", http.StatusNotImplemented)
+		return
+	}
+	var pr PairRequest
+	if err := json.NewDecoder(io.LimitReader(req.Body, maxOfferBody)).Decode(&pr); err != nil {
+		http.Error(w, "bad pair request", http.StatusBadRequest)
+		return
+	}
+	resp := r.OnPairRequest(pr)
+	w.Header().Set("Content-Type", "application/json")
+	if !resp.Accepted {
+		w.WriteHeader(http.StatusForbidden)
+	}
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (r *Receiver) handlePairCheck(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var pcr PairCheckRequest
+	if err := json.NewDecoder(io.LimitReader(req.Body, maxOfferBody)).Decode(&pcr); err != nil {
+		http.Error(w, "bad pair check request", http.StatusBadRequest)
+		return
+	}
+	var resp PairCheckResponse
+	if r.OnPairCheck != nil {
+		resp = r.OnPairCheck(pcr)
+	} else {
+		resp = PairCheckResponse{Valid: true}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if !resp.Valid {
+		w.WriteHeader(http.StatusForbidden)
+	}
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
 func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !r.verifyRequestPairToken(w, req) {
 		return
 	}
 	var offer OfferRequest
@@ -404,6 +510,11 @@ func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 	now := time.Now()
 	r.mu.Lock()
 	r.pruneExpiredLocked(now)
+	if len(r.sessions) >= maxActiveSessions {
+		r.mu.Unlock()
+		http.Error(w, "too many active drop sessions", http.StatusTooManyRequests)
+		return
+	}
 	r.sessions[tok] = &dropSession{
 		senderName: offer.SenderName,
 		totalBytes: totalBytes,
@@ -708,21 +819,26 @@ func (r *Receiver) handleComplete(w http.ResponseWriter, req *http.Request) {
 	r.mu.Lock()
 	sess, ok := r.sessions[tok]
 	if ok {
-		sess.cleanupPartials()
 		delete(r.sessions, tok)
 	}
 	r.mu.Unlock()
-	if ok && r.OnProgress != nil {
-		r.OnProgress(TransferProgress{
-			Direction:  "receive",
-			PeerName:   sess.senderName,
-			FileIndex:  sess.filesDone,
-			FileCount:  max(sess.fileCount, 1),
-			BytesDone:  sess.bytesDone,
-			BytesTotal: sess.totalBytes,
-			Percent:    1,
-			Done:       true,
-		})
+	if ok {
+		// Clean up partial staging files outside r.mu so disk I/O never blocks other sessions.
+		sess.uploadMu.Lock()
+		sess.cleanupPartials()
+		sess.uploadMu.Unlock()
+		if r.OnProgress != nil {
+			r.OnProgress(TransferProgress{
+				Direction:  "receive",
+				PeerName:   sess.senderName,
+				FileIndex:  sess.filesDone,
+				FileCount:  max(sess.fileCount, 1),
+				BytesDone:  sess.bytesDone,
+				BytesTotal: sess.totalBytes,
+				Percent:    1,
+				Done:       true,
+			})
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 }
@@ -730,6 +846,9 @@ func (r *Receiver) handleComplete(w http.ResponseWriter, req *http.Request) {
 func (r *Receiver) handleText(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !r.verifyRequestPairToken(w, req) {
 		return
 	}
 	var tr TextRequest
@@ -759,8 +878,90 @@ func (r *Receiver) handleText(w http.ResponseWriter, req *http.Request) {
 	_ = json.NewEncoder(w).Encode(TextResponse{Accepted: true})
 }
 
+// SendPair performs a bidirectional pairing handshake against a receiver displaying a pairing QR code.
+func SendPair(ctx context.Context, client *http.Client, baseURL string, pr PairRequest) (PairResponse, error) {
+	if client == nil {
+		client = &http.Client{}
+	}
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if baseURL == "" {
+		return PairResponse{}, errors.New("recipient base URL must not be empty")
+	}
+	body, err := json.Marshal(pr)
+	if err != nil {
+		return PairResponse{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/pair", bytes.NewReader(body))
+	if err != nil {
+		return PairResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return PairResponse{}, err
+	}
+	defer resp.Body.Close()
+	var out PairResponse
+	_ = json.NewDecoder(io.LimitReader(resp.Body, maxOfferBody)).Decode(&out)
+	if resp.StatusCode == http.StatusForbidden || !out.Accepted {
+		reason := strings.TrimSpace(out.Reason)
+		if reason == "" {
+			reason = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return out, fmt.Errorf("pairing rejected: %s", reason)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return out, fmt.Errorf("pairing failed: HTTP %d", resp.StatusCode)
+	}
+	return out, nil
+}
+
+// CheckPair verifies that a remote device is online and has not revoked this peer's PairToken.
+// Returns ErrUnpaired when the remote responds with HTTP 403 / valid=false.
+func CheckPair(ctx context.Context, client *http.Client, baseURL string, pcr PairCheckRequest) (PairCheckResponse, error) {
+	if client == nil {
+		client = &http.Client{}
+	}
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if baseURL == "" {
+		return PairCheckResponse{}, errors.New("recipient base URL must not be empty")
+	}
+	body, err := json.Marshal(pcr)
+	if err != nil {
+		return PairCheckResponse{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/pair/check", bytes.NewReader(body))
+	if err != nil {
+		return PairCheckResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return PairCheckResponse{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		// Backward compatibility with older Drift receivers that don't expose /v1/pair/check yet.
+		return PairCheckResponse{Valid: true}, nil
+	}
+	var out PairCheckResponse
+	_ = json.NewDecoder(io.LimitReader(resp.Body, maxOfferBody)).Decode(&out)
+	if resp.StatusCode == http.StatusForbidden || !out.Valid {
+		return out, ErrUnpaired
+	}
+	if resp.StatusCode != http.StatusOK {
+		return out, fmt.Errorf("pair check failed: HTTP %d", resp.StatusCode)
+	}
+	return out, nil
+}
+
 // SendText delivers a UTF-8 text message (e.g., URL, snippet, clipboard text) to a Drop receiver.
 func SendText(ctx context.Context, client *http.Client, baseURL, senderName, text string) error {
+	return SendTextWithToken(ctx, client, baseURL, senderName, text, "")
+}
+
+// SendTextWithToken delivers a UTF-8 text message with an optional mutual pairing token.
+func SendTextWithToken(ctx context.Context, client *http.Client, baseURL, senderName, text, pairToken string) error {
 	if client == nil {
 		client = &http.Client{}
 	}
@@ -783,11 +984,17 @@ func SendText(ctx context.Context, client *http.Client, baseURL, senderName, tex
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(pairToken); tok != "" {
+		req.Header.Set(PairTokenHeader, tok)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden {
+		return ErrUnpaired
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("send text failed: HTTP %d", resp.StatusCode)
 	}
@@ -796,9 +1003,21 @@ func SendText(ctx context.Context, client *http.Client, baseURL, senderName, tex
 		return err
 	}
 	if !tr.Accepted {
+		if tr.Reason == "unpaired" {
+			return ErrUnpaired
+		}
 		return fmt.Errorf("drop rejected: %s", tr.Reason)
 	}
 	return nil
+}
+
+// SendSource describes a single file to send from a custom stream or file descriptor
+// (e.g., Android content:// URI via detached FD) without requiring a filesystem path.
+type SendSource struct {
+	RelPath string
+	Size    int64
+	// Open returns a reader positioned at offset (0 <= offset <= Size).
+	Open func(offset int64) (io.ReadCloser, error)
 }
 
 // SendOptions configures a resumable Drop send with optional pause control and progress callbacks.
@@ -807,7 +1026,9 @@ type SendOptions struct {
 	BaseURL    string
 	SenderName string
 	PeerName   string
+	PairToken  string
 	Paths      []string
+	Sources    []SendSource
 	Pause      *PauseController
 	OnProgress func(TransferProgress)
 }
@@ -870,19 +1091,57 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 	}
 
 	type uploadEntry struct {
-		rel string
-		abs string
-		sz  int64
+		rel  string
+		sz   int64
+		open func(offset int64) (io.ReadCloser, error)
 	}
+	openPath := func(abs string) func(int64) (io.ReadCloser, error) {
+		return func(offset int64) (io.ReadCloser, error) {
+			f, err := os.Open(abs)
+			if err != nil {
+				return nil, err
+			}
+			if offset > 0 {
+				if _, err := f.Seek(offset, io.SeekStart); err != nil {
+					_ = f.Close()
+					return nil, err
+				}
+			}
+			return f, nil
+		}
+	}
+
 	var entries []uploadEntry
 	var totalBytes int64
+	for _, s := range opts.Sources {
+		cleanRel, err := sanitizeRelPath(s.RelPath)
+		if err != nil {
+			return err
+		}
+		if s.Size < 0 {
+			return fmt.Errorf("invalid size %d for %q", s.Size, s.RelPath)
+		}
+		if s.Open == nil {
+			return fmt.Errorf("nil Open func for %q", s.RelPath)
+		}
+		entries = append(entries, uploadEntry{
+			rel:  filepath.ToSlash(cleanRel),
+			sz:   s.Size,
+			open: s.Open,
+		})
+		totalBytes += s.Size
+	}
 	for _, p := range opts.Paths {
 		fi, err := os.Stat(p)
 		if err != nil {
 			return err
 		}
 		if !fi.IsDir() {
-			entries = append(entries, uploadEntry{rel: filepath.Base(p), abs: p, sz: fi.Size()})
+			entries = append(entries, uploadEntry{
+				rel:  filepath.Base(p),
+				sz:   fi.Size(),
+				open: openPath(p),
+			})
 			totalBytes += fi.Size()
 			continue
 		}
@@ -900,9 +1159,9 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 				return err
 			}
 			entries = append(entries, uploadEntry{
-				rel: filepath.ToSlash(filepath.Join(baseName, relSub)),
-				abs: wp,
-				sz:  info.Size(),
+				rel:  filepath.ToSlash(filepath.Join(baseName, relSub)),
+				sz:   info.Size(),
+				open: openPath(wp),
 			})
 			totalBytes += info.Size()
 			return nil
@@ -928,11 +1187,17 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(opts.PairToken); tok != "" {
+		req.Header.Set(PairTokenHeader, tok)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden {
+		return ErrUnpaired
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("offer failed: HTTP %d", resp.StatusCode)
 	}
@@ -941,6 +1206,9 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 		return err
 	}
 	if !or.Accepted {
+		if or.Reason == "unpaired" {
+			return ErrUnpaired
+		}
 		return fmt.Errorf("drop rejected: %s", or.Reason)
 	}
 
@@ -986,6 +1254,7 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 	for idx, e := range entries {
 		var offset int64
 		needQuery := false
+		retries := 0
 
 		for {
 			if opts.Pause != nil && opts.Pause.IsPaused() {
@@ -994,6 +1263,7 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 					return err
 				}
 				needQuery = true
+				retries = 0
 			}
 			if err := ctx.Err(); err != nil {
 				return err
@@ -1006,21 +1276,18 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 						break
 					}
 					if st.Received >= 0 && st.Received <= e.sz {
+						if st.Received > offset {
+							retries = 0
+						}
 						offset = st.Received
 					}
 				}
 				needQuery = false
 			}
 
-			f, err := os.Open(e.abs)
+			rc, err := e.open(offset)
 			if err != nil {
 				return err
-			}
-			if offset > 0 {
-				if _, err := f.Seek(offset, io.SeekStart); err != nil {
-					_ = f.Close()
-					return err
-				}
 			}
 
 			reqCtx, reqCancel := context.WithCancel(ctx)
@@ -1040,7 +1307,7 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 			attemptStart := time.Now()
 			lastEmit := time.Time{}
 			tr := &trackingReader{
-				r:     f,
+				r:     rc,
 				pause: opts.Pause,
 				onRead: func(n int) {
 					sentInAttempt += int64(n)
@@ -1063,7 +1330,7 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 			if err != nil {
 				close(stopPauseWatch)
 				reqCancel()
-				_ = f.Close()
+				_ = rc.Close()
 				return err
 			}
 			upReq.ContentLength = e.sz - offset
@@ -1071,11 +1338,27 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 			upResp, doErr := client.Do(upReq)
 			close(stopPauseWatch)
 			reqCancel()
-			_ = f.Close()
+			_ = rc.Close()
 
 			if doErr != nil {
 				if opts.Pause != nil && opts.Pause.IsPaused() && ctx.Err() == nil {
 					offset += sentInAttempt
+					needQuery = true
+					continue
+				}
+				// Auto-resume on transient transport disconnects (e.g., mobile Wi-Fi/5G flicker
+				// or Tailcat DERP->P2P handoff) using receiver-committed byte offset.
+				if ctx.Err() == nil && retries < maxUploadRetries {
+					if sentInAttempt > 0 {
+						retries = 0
+					}
+					retries++
+					backoff := time.Duration(retries*retries) * 500 * time.Millisecond
+					select {
+					case <-time.After(backoff):
+					case <-ctx.Done():
+						return ctx.Err()
+					}
 					needQuery = true
 					continue
 				}
@@ -1089,6 +1372,11 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 			}
 			if opts.Pause != nil && opts.Pause.IsPaused() && ctx.Err() == nil {
 				offset += sentInAttempt
+				needQuery = true
+				continue
+			}
+			if upResp.StatusCode == http.StatusConflict && ctx.Err() == nil && retries < maxUploadRetries {
+				retries++
 				needQuery = true
 				continue
 			}

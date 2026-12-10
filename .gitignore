@@ -18,6 +18,16 @@ docker/data/
 # Local memory & handoff docs
 PROJECT_MEMORY.md
 
+# Mobile build artifacts
+mobile/android/.gradle/
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/app/libs/driftcore.aar
+mobile/android/local.properties
+*.apk
+*.aab
+*.aar
+
 # OS & editor files
 .DS_Store
 Thumbs.db

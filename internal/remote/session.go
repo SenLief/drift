@@ -8,17 +8,18 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
-	"net/url"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/drift/drift/internal/config"
 	"github.com/drift/drift/internal/drop"
+	"github.com/drift/drift/internal/droptransport"
 	"github.com/drift/drift/internal/syncer"
+	"github.com/drift/drift/internal/syncrpc"
 	"github.com/drift/drift/internal/tunnel"
 	"github.com/rclone/rclone/fs"
 )
@@ -26,16 +27,32 @@ import (
 // Session holds an opened remote filesystem (local directory or Tailcat SFTP),
 // an optional snapshot filesystem for Push backups, connection metadata, and Cleanup.
 type Session struct {
-	RemoteFs    fs.Fs
-	SnapFs      fs.Fs
-	ConnSummary string
-	Cleanup     func()
+	RemoteFs       fs.Fs
+	OpenRemoteFs   func(ctx context.Context) (fs.Fs, error)
+	SnapFs         fs.Fs
+	SyncRPC        *syncrpc.Client
+	ConnSummary    string
+	ConnMode       syncer.ConnMode
+	ConnectRetries int
+	Cleanup        func()
 }
 
 // OpenProject opens the remote filesystem for proj based on cfg.Server settings.
 // When withSnapshot is true, it also opens a server-side snapshot directory at
 // _snapshots/<project>/<timestamp> on the same remote.
 func OpenProject(ctx context.Context, cfg *config.Config, proj config.ProjectConfig, withSnapshot bool) (*Session, error) {
+	return openProjectInternal(ctx, cfg, proj, withSnapshot, false)
+}
+
+// OpenProjectDrive opens a Drive session that lazily initializes the SFTP
+// connection only when transfer/delete work is needed (or when Manifest RPC is
+// unavailable), and caches the rclone SFTP handle across daemon polls with
+// configurable idle timeout.
+func OpenProjectDrive(ctx context.Context, cfg *config.Config, proj config.ProjectConfig) (*Session, error) {
+	return openProjectInternal(ctx, cfg, proj, false, true)
+}
+
+func openProjectInternal(ctx context.Context, cfg *config.Config, proj config.ProjectConfig, withSnapshot, lazySFTP bool) (*Session, error) {
 	if strings.TrimSpace(cfg.Server.RemotePeer) == "" {
 		dir := filepath.Join(cfg.Server.DataDir, proj.RemoteSubpath)
 		rfs, err := syncer.OpenLocalFs(ctx, dir)
@@ -54,47 +71,101 @@ func OpenProject(ctx context.Context, cfg *config.Config, proj config.ProjectCon
 			RemoteFs:    rfs,
 			SnapFs:      snapFs,
 			ConnSummary: "本地目录",
+			ConnMode:    syncer.ConnModeLocal,
 			Cleanup:     func() {},
 		}, nil
 	}
 
 	openTailcatSFTP := func() (*Session, bool, error) {
-		lease, err := acquireTailcat(ctx, cfg.Server.KeyFile, cfg.Server.RemotePeer)
+		lease, err := droptransport.AcquireTailcat(ctx, cfg.Server.KeyFile, cfg.Server.RemotePeer)
 		if err != nil {
 			return nil, false, err
 		}
 
 		fwd, err := tunnel.NewForwarder(ctx, func(dctx context.Context) (net.Conn, error) {
-			conn, derr := lease.cli.DialTCPPort(dctx, tunnel.SFTPPort)
+			conn, derr := lease.Client.DialTCPPort(dctx, tunnel.SFTPPort)
 			if derr != nil && dctx.Err() == nil {
-				lease.invalidate()
+				lease.Invalidate()
 			}
 			return conn, derr
 		})
 		if err != nil {
-			lease.release()
-			return nil, lease.reused, err
+			lease.Release()
+			return nil, lease.Reused, err
 		}
 
+		idleTimeout := time.Duration(cfg.Drive.SFTPIdleTimeoutSec) * time.Second
 		target := syncer.SFTPTarget{
 			RemoteName:    "remote",
 			HostPort:      fwd.Addr(),
 			User:          cfg.Server.SSHUser,
 			SSHPrivateKey: cfg.Server.SSHKeyFile,
 			RemotePath:    proj.RemoteSubpath,
+			IdleTimeout:   idleTimeout,
 		}
+		rpcClient := syncrpc.NewClient(syncrpc.ClientOptions{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				return lease.Client.DialTCPPort(dctx, syncrpc.VirtualPort)
+			},
+			ProbeTimeout:    time.Duration(cfg.Drive.ProbeTimeoutMs) * time.Millisecond,
+			ManifestTimeout: time.Duration(cfg.Drive.ManifestTimeoutSec) * time.Second,
+		})
+
+		if lazySFTP && !withSnapshot {
+			var (
+				rfsMu  sync.Mutex
+				cached fs.Fs
+			)
+			opener := func(octx context.Context) (fs.Fs, error) {
+				rfsMu.Lock()
+				defer rfsMu.Unlock()
+				if cached != nil {
+					return cached, nil
+				}
+				r, oerr := syncer.OpenSFTPFs(octx, target)
+				if oerr != nil {
+					if dialErr := fwd.LastError(); dialErr != nil {
+						return nil, fmt.Errorf("tailcat dial port %d failed: %w (sftp: %v)", tunnel.SFTPPort, dialErr, oerr)
+					}
+					return nil, oerr
+				}
+				cached = r
+				return cached, nil
+			}
+			return &Session{
+				OpenRemoteFs: opener,
+				SyncRPC:      rpcClient,
+				ConnSummary:  lease.ConnSummary,
+				ConnMode:     syncer.ClassifyConnMode(lease.ConnSummary),
+				Cleanup: func() {
+					rpcClient.Close()
+					rfsMu.Lock()
+					r := cached
+					rfsMu.Unlock()
+					if r != nil {
+						shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+						syncer.ShutdownFs(shutCtx, r)
+						cancel()
+					}
+					_ = fwd.Close()
+					lease.Release()
+				},
+			}, lease.Reused, nil
+		}
+
 		rfs, err := syncer.OpenSFTPFs(ctx, target)
 		if err != nil {
+			rpcClient.Close()
 			dialErr := fwd.LastError()
 			_ = fwd.Close()
-			if lease.reused && ctx.Err() == nil {
-				lease.invalidate()
+			if lease.Reused && ctx.Err() == nil {
+				lease.Invalidate()
 			}
-			lease.release()
+			lease.Release()
 			if dialErr != nil {
-				return nil, lease.reused, fmt.Errorf("tailcat dial port %d failed: %w (sftp: %v)", tunnel.SFTPPort, dialErr, err)
+				return nil, lease.Reused, fmt.Errorf("tailcat dial port %d failed: %w (sftp: %v)", tunnel.SFTPPort, dialErr, err)
 			}
-			return nil, lease.reused, err
+			return nil, lease.Reused, err
 		}
 
 		var snapFs fs.Fs
@@ -103,37 +174,44 @@ func OpenProject(ctx context.Context, cfg *config.Config, proj config.ProjectCon
 			snapTarget.RemotePath = syncer.SnapshotSubpath(proj.Name, time.Now())
 			snapFs, err = syncer.OpenSFTPFs(ctx, snapTarget)
 			if err != nil {
+				rpcClient.Close()
 				shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				syncer.ShutdownFs(shutCtx, rfs)
 				cancel()
 				_ = fwd.Close()
-				if lease.reused && ctx.Err() == nil {
-					lease.invalidate()
+				if lease.Reused && ctx.Err() == nil {
+					lease.Invalidate()
 				}
-				lease.release()
-				return nil, lease.reused, err
+				lease.Release()
+				return nil, lease.Reused, err
 			}
 		}
 
 		return &Session{
 			RemoteFs:    rfs,
 			SnapFs:      snapFs,
-			ConnSummary: lease.connSummary,
+			SyncRPC:     rpcClient,
+			ConnSummary: lease.ConnSummary,
+			ConnMode:    syncer.ClassifyConnMode(lease.ConnSummary),
 			Cleanup: func() {
+				rpcClient.Close()
 				shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
 				syncer.ShutdownFs(shutCtx, snapFs)
 				syncer.ShutdownFs(shutCtx, rfs)
 				_ = fwd.Close()
-				lease.release()
+				lease.Release()
 			},
-		}, lease.reused, nil
+		}, lease.Reused, nil
 	}
 
 	sess, reused, err := openTailcatSFTP()
 	if err != nil && reused && ctx.Err() == nil {
 		// Cached tunnel went stale (e.g., sleep/wake or network switch); transparently retry once with a fresh tunnel.
 		sess, _, err = openTailcatSFTP()
+		if sess != nil {
+			sess.ConnectRetries = 1
+		}
 	}
 	return sess, err
 }
@@ -223,51 +301,10 @@ func DiscoverRemoteProjects(ctx context.Context, cfg *config.Config) ([]RemotePr
 	return out, nil
 }
 
-// dialDropClient resolves a direct HTTP URL or pooled Tailcat peer transport for Drop operations.
-func dialDropClient(ctx context.Context, cfg *config.Config, targetURL string, timeout time.Duration) (*http.Client, string, func(), error) {
-	destURL := config.NormalizeDropAddr(targetURL)
-	if tcAddr, ok := strings.CutPrefix(destURL, "tailcat://"); ok {
-		lease, err := acquireTailcat(ctx, cfg.Server.KeyFile, tcAddr)
-		if err != nil {
-			return nil, "", nil, fmt.Errorf("tailcat peer unreachable: %w", err)
-		}
-		tr := &http.Transport{
-			MaxIdleConns:          2,
-			IdleConnTimeout:       30 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
-			ForceAttemptHTTP2:     false,
-			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
-				conn, derr := lease.cli.DialTCPPort(dctx, drop.VirtualPort)
-				if derr != nil && dctx.Err() == nil {
-					lease.invalidate()
-				}
-				return conn, derr
-			},
-		}
-		cleanup := func() {
-			tr.CloseIdleConnections()
-			lease.release()
-		}
-		return &http.Client{Timeout: timeout, Transport: tr}, "http://tailcat.local", cleanup, nil
-	}
-	tr := &http.Transport{
-		MaxIdleConns:          2,
-		IdleConnTimeout:       30 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-		ForceAttemptHTTP2:     false,
-	}
-	return &http.Client{Timeout: timeout, Transport: tr}, destURL, tr.CloseIdleConnections, nil
-}
-
 // SendDropText sends a UTF-8 text snippet to either a direct HTTP base URL
 // or a Tailcat peer address (tailcat://<addr> or bare tc...) over virtual port 7777.
 func SendDropText(ctx context.Context, cfg *config.Config, targetURL, text string) error {
-	client, destURL, cleanup, err := dialDropClient(ctx, cfg, targetURL, 30*time.Second)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-	return drop.SendText(ctx, client, destURL, cfg.DeviceName, text)
+	return droptransport.SendText(ctx, cfg.Server.KeyFile, cfg.DeviceName, targetURL, text)
 }
 
 // SendDrop sends files or folders to either a direct HTTP base URL (http://host:port)
@@ -279,59 +316,15 @@ func SendDrop(ctx context.Context, cfg *config.Config, targetURL string, paths [
 // ProbeDropPeer performs a lightweight reachability check for a saved Drop peer
 // (TCP connect for http(s)://, or pooled Tailcat Ping for tailcat://).
 func ProbeDropPeer(ctx context.Context, cfg *config.Config, targetURL string) (bool, time.Duration) {
-	dest := config.NormalizeDropAddr(targetURL)
-	if dest == "" {
-		return false, 0
-	}
-	if tcAddr, ok := strings.CutPrefix(dest, "tailcat://"); ok {
-		probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		defer cancel()
-		lease, err := acquireTailcat(probeCtx, cfg.Server.KeyFile, tcAddr)
-		if err != nil {
-			return false, 0
-		}
-		defer lease.release()
-		res, err := lease.cli.Ping(probeCtx)
-		if err != nil {
-			lease.invalidate()
-			return false, 0
-		}
-		return true, res.Latency
-	}
-	u, err := url.Parse(dest)
-	if err != nil || u.Host == "" {
-		return false, 0
-	}
-	hostPort := u.Host
-	if _, _, err := net.SplitHostPort(hostPort); err != nil {
-		if u.Scheme == "https" {
-			hostPort = net.JoinHostPort(hostPort, "443")
-		} else {
-			hostPort = net.JoinHostPort(hostPort, "80")
-		}
-	}
-	dialCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", hostPort)
-	if err != nil {
-		return false, 0
-	}
-	_ = conn.Close()
-	return true, time.Since(start)
+	return droptransport.ProbePeer(ctx, cfg.Server.KeyFile, targetURL)
 }
 
 // SendDropWithOptions sends files or folders with live progress and pause/resume support.
 func SendDropWithOptions(ctx context.Context, cfg *config.Config, targetURL, peerName string, paths []string, pause *drop.PauseController, onProgress func(drop.TransferProgress)) error {
-	client, destURL, cleanup, err := dialDropClient(ctx, cfg, targetURL, 0)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-	return drop.SendWithOptions(ctx, drop.SendOptions{
-		Client:     client,
-		BaseURL:    destURL,
-		SenderName: cfg.DeviceName,
+	return droptransport.SendFiles(ctx, droptransport.SendFilesOptions{
+		KeyFile:    cfg.Server.KeyFile,
+		DeviceName: cfg.DeviceName,
+		TargetURL:  targetURL,
 		PeerName:   peerName,
 		Paths:      paths,
 		Pause:      pause,

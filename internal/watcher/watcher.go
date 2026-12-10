@@ -2,6 +2,7 @@ package watcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -202,6 +203,11 @@ func (w *DriveWatcher) Run(ctx context.Context) error {
 			if err != nil {
 				if runCtx.Err() != nil {
 					return ctx.Err()
+				}
+				var mde *syncer.MassDeleteError
+				if errors.As(err, &mde) || errors.Is(err, syncer.ErrRemoteRootMissing) {
+					w.log("sync paused (safety guard): " + err.Error())
+					return err
 				}
 				consecutiveErrs++
 				w.log("sync error: " + err.Error())

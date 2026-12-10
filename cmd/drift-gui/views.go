@@ -7,6 +7,7 @@ import (
 
 	"github.com/drift/drift/internal/config"
 	"github.com/drift/drift/internal/remote"
+	"github.com/drift/drift/internal/version"
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -31,6 +32,12 @@ func (a *agsyncApp) view() {
 			return
 		}
 		a.applyTheme(mode)
+	})
+	ui.Watch(a.dropUnifiedOn.Get, func(on, prev bool) {
+		if on == prev {
+			return
+		}
+		a.setUnifiedDropEnabled(on)
 	})
 	ui.Watch(a.dropServerOn.Get, func(on, prev bool) {
 		if on == prev {
@@ -106,6 +113,7 @@ func (a *agsyncApp) view() {
 
 	a.projectModal()
 	a.savedPeerModal()
+	a.dropQRModal()
 	a.confirmDialogs()
 }
 
@@ -114,7 +122,10 @@ func (a *agsyncApp) sidebar() {
 		ui.Row().Style(brandRow).Children(func() {
 			ui.Image(brandLogo).Style(brandMark)
 			ui.Column().Style(growCol).Children(func() {
-				ui.Text("Drift").Style(brandTitle)
+				ui.Row().Style(s.Of(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6))).Children(func() {
+					ui.Text("Drift").Style(brandTitle)
+					ui.Text(version.Display()).Style(brandSub)
+				})
 				ui.Text(func() string { return a.setDeviceName.Get() }).Style(brandSub)
 			})
 		})
@@ -177,6 +188,7 @@ func (a *agsyncApp) sidebar() {
 func (a *agsyncApp) footer() {
 	ui.Row().Style(footerBar).Children(func() {
 		ui.Text(func() string { return "状态: " + a.status.Get() }).Style(footerText, growFlex)
+		ui.Text("版本: " + version.Display()).Style(footerText)
 		ui.Text("配置文件: " + filepath.Base(a.cfgPath)).Style(footerText)
 	})
 }
@@ -535,32 +547,36 @@ func (a *agsyncApp) dropPage() {
 			})
 			ui.Spacer()
 			ui.Row().Style(hRowNoShrink).Children(func() {
-				ui.Switch(a.dropServerOn, "开启接收服务")
-				ui.Switch(a.dropTailcatOn, "跨网 P2P 接收 (Tailcat)")
+				ui.Button("配对二维码").OnClick(func() { a.openDropQR("all") })
+				ui.Switch(a.dropUnifiedOn, "开启快传接收")
 			})
 		})
 		ui.Show(func() bool { return a.dropServerOn.Get() || a.dropTailcatBusy.Get() || a.dropTailcatURL.Get() != "" }, func() {
 			ui.Column().Style(s.Gap(6)).Children(func() {
-				ui.Show(a.dropServerOn, func() {
-					ui.Row().Style(logRowStyle).Children(func() {
-						ui.Text("局域网地址").Style(mutedText, s.NoShrink(true))
-						ui.Text(func() string { return a.dropListenURL.Get() }).Style(monoSmall, growFlex)
-						ui.Button("复制").OnClick(a.copyListenURL)
+				ui.Row().Style(logRowStyle).Children(func() {
+					ui.Text("收件通道").Style(mutedText, s.NoShrink(true))
+					ui.Show(a.dropTailcatBusy, func() { ui.Spinner() })
+					ui.Text(func() string {
+						lan := a.dropListenURL.Get()
+						tc := a.dropTailcatURL.Get()
+						switch {
+						case lan != "" && tc != "":
+							return fmt.Sprintf("局域网直连 (%s) + 跨网 P2P 已就绪（发送端自动择优）", lan)
+						case lan != "" && a.dropTailcatBusy.Get():
+							return fmt.Sprintf("局域网已就绪 (%s)，跨网 P2P 连接中…", lan)
+						case tc != "":
+							return "跨网 P2P 已就绪: " + truncateMiddle(tc, 46)
+						case lan != "":
+							return "局域网直连已就绪: " + lan
+						default:
+							return "正在启动接收服务…"
+						}
+					}).Style(monoSmall, growFlex)
+					ui.Show(func() bool { return a.dropTailcatURL.Get() != "" }, func() {
+						ui.Button("复制跨网码").OnClick(a.copyTailcatURL)
 					})
-				})
-				ui.Show(func() bool { return a.dropTailcatBusy.Get() || a.dropTailcatURL.Get() != "" }, func() {
-					ui.Row().Style(logRowStyle).Children(func() {
-						ui.Text("跨网接收码").Style(mutedText, s.NoShrink(true))
-						ui.Show(a.dropTailcatBusy, func() { ui.Spinner() })
-						ui.Text(func() string {
-							if a.dropTailcatBusy.Get() {
-								return "正在生成跨网接收码…"
-							}
-							return truncateMiddle(a.dropTailcatURL.Get(), 56)
-						}).Style(monoSmall, growFlex)
-						ui.Show(func() bool { return a.dropTailcatURL.Get() != "" }, func() {
-							ui.Button("复制跨网码").OnClick(a.copyTailcatURL)
-						})
+					ui.Show(func() bool { return a.dropTailcatURL.Get() == "" && a.dropListenURL.Get() != "" }, func() {
+						ui.Button("复制地址").OnClick(a.copyListenURL)
 					})
 				})
 			})
@@ -834,10 +850,12 @@ func (a *agsyncApp) dropPage() {
 							ui.Text(p.Name).Style(cardTitleStyle)
 						}
 						switch {
-						case p.Online && p.IsLAN:
-							ui.Text("局域网 · 在线").Style(pillGreen)
-						case p.Online && p.IsTailcat:
-							ui.Text("跨网 · 在线").Style(pillGreen)
+						case p.Unpaired:
+							ui.Text("配对已失效 · 需重新扫码").Style(pillRed)
+						case p.Online && (p.RouteKind == "lan" || (p.RouteKind == "" && p.IsLAN && !p.IsTailcat)):
+							ui.Text("局域网直连 · 在线").Style(pillGreen)
+						case p.Online && (p.RouteKind == "tailcat" || p.IsTailcat):
+							ui.Text("跨网 P2P · 在线").Style(pillBlue)
 						case p.Online:
 							ui.Text("在线").Style(pillGreen)
 						case p.Checked:
@@ -858,7 +876,11 @@ func (a *agsyncApp) dropPage() {
 					ui.Text(sub).Style(monoSmall)
 				})
 				ui.Row().Style(hRowNoShrink).Children(func() {
-					if p.Online {
+					if p.Unpaired {
+						ui.Button("重新扫码").OnClick(func() {
+							a.openDropQR("all")
+						})
+					} else if p.Online {
 						ui.Button("单独发送").Disabled(a.dropSending).OnClick(func() {
 							a.sendToPeer(p)
 						})
@@ -1003,6 +1025,9 @@ func (a *agsyncApp) settingsPage() {
 
 	ui.Column().Style(cardStyle).Children(func() {
 		ui.Text("外观与设备身份").Style(sectionTitle)
+		formFieldRow("当前版本", func() {
+			ui.Text("Drift " + version.Full()).Style(monoSmall, growFlex)
+		})
 		formFieldRow("界面主题", func() {
 			ui.Segmented(a.themeMode, "跟随系统", "浅色", "深色")
 		})
@@ -1220,6 +1245,33 @@ func (a *agsyncApp) savedPeerModal() {
 		ui.Row().Style(modalActions).Children(func() {
 			ui.Button("取消").OnClick(func() { a.peerModalOpen.Set(false) })
 			ui.PrimaryButton("保存设备").OnClick(a.savePeerForm)
+		})
+	})
+}
+
+func (a *agsyncApp) dropQRModal() {
+	ui.Dialog(a.qrModalOpen, func(panel ui.Element) {
+		panel.Style(s.Of(s.Width(380), s.Gap(14), s.Align(s.Center)))
+		ui.Text(func() string { return a.qrModalTitle.Get() }).Style(modalTitle)
+		ui.Text(func() string { return a.qrModalSubtitle.Get() }).Style(mutedText)
+
+		ui.Show(func() bool { return a.qrModalBitmap.Get() != nil }, func() {
+			ui.Box().Style(s.Of(
+				s.Padding(12),
+				s.Radius(14),
+				s.Background(s.Hex("#ffffff")),
+				s.BorderWidth(1),
+				s.BorderColor(s.Palette.Border),
+			)).Children(func() {
+				ui.Image(func() ui.ImageSource { return a.qrModalBitmap.Get() }).Style(s.Of(s.Width(220), s.Height(220)))
+			})
+		})
+
+		ui.Text(func() string { return truncateMiddle(a.qrModalPayload.Get(), 52) }).Style(monoSmall)
+
+		ui.Row().Style(modalActions).Children(func() {
+			ui.Button("复制地址").OnClick(a.copyQRPayload)
+			ui.PrimaryButton("关闭").OnClick(a.closeDropQR)
 		})
 	})
 }

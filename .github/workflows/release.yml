@@ -25,6 +25,24 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release version
+        run: |
+          chmod +x scripts/version.sh
+          if [ -n "${{ inputs.tag }}" ]; then
+            VER="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME}"
+          else
+            VER="$(./scripts/version.sh tag)"
+          fi
+          COMMIT="${GITHUB_SHA:0:7}"
+          echo "DRIFT_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "DRIFT_COMMIT=${COMMIT}" >> "$GITHUB_ENV"
+          echo "VERSION_LDFLAGS=-X github.com/drift/drift/internal/version.Version=${VER} -X github.com/drift/drift/internal/version.Commit=${COMMIT}" >> "$GITHUB_ENV"
+          echo "Resolved version: ${VER} (${COMMIT})"
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -36,10 +54,10 @@ jobs:
         run: |
           mkdir -p release-assets staging/linux
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
-            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w" \
+            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w ${VERSION_LDFLAGS}" \
             -o staging/linux/drift ./cmd/drift
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
-            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w" \
+            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w ${VERSION_LDFLAGS}" \
             -o staging/linux/drift-gui ./cmd/drift-gui
           tar -C staging/linux -cJf release-assets/drift-linux-amd64.tar.xz drift
           tar -C staging/linux -cJf release-assets/drift-gui-linux-amd64.tar.xz drift-gui
@@ -48,10 +66,10 @@ jobs:
         run: |
           mkdir -p staging/windows
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
-            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w" \
+            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w ${VERSION_LDFLAGS}" \
             -o staging/windows/drift.exe ./cmd/drift
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
-            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w -H=windowsgui" \
+            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w -H=windowsgui ${VERSION_LDFLAGS}" \
             -o staging/windows/drift-gui.exe ./cmd/drift-gui
           (cd staging/windows && zip -9 ../../release-assets/drift-windows-amd64.zip drift.exe)
           (cd staging/windows && zip -9 ../../release-assets/drift-gui-windows-amd64.zip drift-gui.exe)
@@ -60,7 +78,7 @@ jobs:
         run: |
           mkdir -p staging/darwin
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build \
-            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w" \
+            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w ${VERSION_LDFLAGS}" \
             -o staging/darwin/drift ./cmd/drift
           tar -C staging/darwin -cJf release-assets/drift-darwin-arm64.tar.xz drift
 
@@ -95,6 +113,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve Docker version
+        run: |
+          chmod +x scripts/version.sh
+          if [ -n "${{ inputs.tag }}" ]; then
+            VER="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME}"
+          else
+            VER="$(./scripts/version.sh tag)"
+          fi
+          echo "DRIFT_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "DRIFT_COMMIT=${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -123,6 +156,9 @@ jobs:
           file: docker/Dockerfile
           platforms: linux/amd64
           push: true
+          build-args: |
+            DRIFT_VERSION=${{ env.DRIFT_VERSION }}
+            DRIFT_COMMIT=${{ env.DRIFT_COMMIT }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

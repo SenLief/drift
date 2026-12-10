@@ -3,6 +3,8 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/drift/drift/internal/config"
 	"github.com/drift/drift/internal/drop"
+	"github.com/drift/drift/internal/droptransport"
 	"github.com/drift/drift/internal/mcpserver"
 	"github.com/drift/drift/internal/remote"
 	"github.com/drift/drift/internal/syncer"
@@ -26,6 +29,7 @@ import (
 	"github.com/drift/drift/internal/watcher"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	qrcode "github.com/skip2/go-qrcode"
 )
 
 const (
@@ -144,26 +148,33 @@ func projectCardKey(p config.ProjectConfig) string {
 }
 
 type peerPresence struct {
-	Checked bool
-	Online  bool
-	Latency time.Duration
+	Checked   bool
+	Online    bool
+	Unpaired  bool
+	RouteKind string // "lan" or "tailcat"
+	Latency   time.Duration
 }
 
 type unifiedDropPeer struct {
-	Key       string
-	Name      string
-	Addr      string
-	NodeKey   string
-	IsSaved   bool
-	IsLAN     bool
-	IsTailcat bool
-	Online    bool
-	Checked   bool
-	LatencyMs int64
+	Key         string
+	Name        string
+	Addr        string
+	LANAddr     string
+	TailcatAddr string
+	PairToken   string
+	NodeKey     string
+	IsSaved     bool
+	IsLAN       bool
+	IsTailcat   bool
+	Online      bool
+	Unpaired    bool
+	Checked     bool
+	RouteKind   string
+	LatencyMs   int64
 }
 
 func unifiedPeerKey(p unifiedDropPeer) string {
-	return fmt.Sprintf("%s|%s|%t|%t|%t|%d", p.Key, p.Name, p.Online, p.Checked, p.IsSaved, p.LatencyMs)
+	return fmt.Sprintf("%s|%s|%t|%t|%t|%t|%s|%d", p.Key, p.Name, p.Online, p.Unpaired, p.Checked, p.IsSaved, p.RouteKind, p.LatencyMs)
 }
 
 func truncateMiddle(s string, maxLen int) string {
@@ -235,6 +246,7 @@ type agsyncApp struct {
 	syncConflictMsg    *ui.Signal[string]
 
 	// Drop workbench state
+	dropUnifiedOn    *ui.Signal[bool]
 	dropServerOn     *ui.Signal[bool]
 	dropListenURL    *ui.Signal[string]
 	dropErr          *ui.Signal[string]
@@ -267,6 +279,13 @@ type agsyncApp struct {
 	peerFormName  *ui.Signal[string]
 	peerFormAddr  *ui.Signal[string]
 	peerFormErr   *ui.Signal[string]
+
+	// QR code pairing modal state
+	qrModalOpen     *ui.Signal[bool]
+	qrModalTitle    *ui.Signal[string]
+	qrModalSubtitle *ui.Signal[string]
+	qrModalPayload  *ui.Signal[string]
+	qrModalBitmap   *ui.Signal[*ui.Bitmap]
 
 	// Logs state
 	logs          *ui.Signal[[]logEntry]
@@ -323,6 +342,11 @@ type agsyncApp struct {
 	dropSendPause  *drop.PauseController
 	dropSendCancel context.CancelFunc
 
+	pairMu       sync.Mutex
+	pairCodes    map[string]time.Time
+	trustedPairs map[string]config.SavedPeer // pair_token -> SavedPeer
+	activeQRCode string
+
 	// Platform hooks (injectable for tests)
 	asyncDialogs       bool
 	openPath           func(string) error
@@ -338,6 +362,7 @@ type agsyncApp struct {
 	startDropTailcatFn func(context.Context, tunnel.DropServerOptions) (*tunnel.DropServer, error)
 	scanLANFn          func(context.Context, drop.PeerInfo, string, time.Duration) ([]drop.PeerInfo, error)
 	probePeerFn        func(context.Context, *config.Config, string) (bool, time.Duration)
+	verifyPeerFn       func(context.Context, string, droptransport.PeerRoute, droptransport.SelfAnnounce) droptransport.PeerCheckOutcome
 	discoverRemoteFn   func(context.Context, *config.Config) ([]remote.RemoteProjectInfo, error)
 	runOnMain          func(func())
 }
@@ -408,6 +433,7 @@ func newApp(cfg *config.Config, cfgPath string) *agsyncApp {
 		syncConflictAction: ui.NewSignal(""),
 		syncConflictMsg:    ui.NewSignal(""),
 
+		dropUnifiedOn:   ui.NewSignal(false),
 		dropServerOn:    ui.NewSignal(false),
 		dropListenURL:   ui.NewSignal(""),
 		dropErr:         ui.NewSignal(""),
@@ -439,6 +465,12 @@ func newApp(cfg *config.Config, cfgPath string) *agsyncApp {
 		peerFormAddr:  ui.NewSignal(""),
 		peerFormErr:   ui.NewSignal(""),
 
+		qrModalOpen:     ui.NewSignal(false),
+		qrModalTitle:    ui.NewSignal(""),
+		qrModalSubtitle: ui.NewSignal(""),
+		qrModalPayload:  ui.NewSignal(""),
+		qrModalBitmap:   ui.NewSignal[*ui.Bitmap](nil),
+
 		logs: ui.NewSignalFunc([]logEntry{
 			{ID: 1, Time: time.Now().Format("15:04:05"), Level: "info", Source: "System", Text: "Drift 桌面客户端已启动"},
 		}, nil),
@@ -469,6 +501,8 @@ func newApp(cfg *config.Config, cfgPath string) *agsyncApp {
 		syncCancels:   make(map[string]context.CancelFunc),
 		syncPausedReq: make(map[string]bool),
 		driveWorkers:  make(map[string]*driveWorker),
+		pairCodes:     make(map[string]time.Time),
+		trustedPairs:  make(map[string]config.SavedPeer),
 
 		asyncDialogs:       true,
 		openPath:           mygo.Shell.OpenPath,
@@ -483,9 +517,11 @@ func newApp(cfg *config.Config, cfgPath string) *agsyncApp {
 		startDropTailcatFn: tunnel.StartDropServer,
 		scanLANFn:          drop.ScanOnce,
 		probePeerFn:        remote.ProbeDropPeer,
+		verifyPeerFn:       droptransport.ResolveAndVerifyPeer,
 		discoverRemoteFn:   remote.DiscoverRemoteProjects,
 		runOnMain:          func(fn func()) { fn() },
 	}
+	a.syncTrustedPairsFromSlice(cfg.Drop.SavedPeers)
 	a.autoAcceptAtomic.Store(cfg.Drop.AutoAccept)
 	a.confirmOffer = func(o drop.OfferRequest) bool {
 		return a.autoAcceptAtomic.Load()
@@ -1077,6 +1113,9 @@ func (a *agsyncApp) runSyncAction(proj config.ProjectConfig, action string, forc
 			DeviceName:         cfgCopy.DeviceName,
 			LocalDir:           proj.LocalPath,
 			RemoteFs:           sess.RemoteFs,
+			OpenRemoteFs:       sess.OpenRemoteFs,
+			RemoteSubpath:      proj.RemoteSubpath,
+			SyncRPC:            sess.SyncRPC,
 			SnapshotRoot:       sess.SnapFs,
 			IgnoreGit:          proj.IgnoreGit,
 			ExtraIgnores:       proj.ExtraIgnores,
@@ -1084,6 +1123,8 @@ func (a *agsyncApp) runSyncAction(proj config.ProjectConfig, action string, forc
 			Transfers:          cfgCopy.Drive.Transfers,
 			Checkers:           cfgCopy.Drive.Checkers,
 			MultiThreadStreams: cfgCopy.Drive.MultiThreadStreams,
+			MaxDeleteRatio:     cfgCopy.Drive.MaxDeleteRatio,
+			MaxDeleteCount:     cfgCopy.Drive.MaxDeleteCount,
 			OnProgress: func(p syncer.SyncProgress) {
 				a.runOnMain(func() {
 					a.updateProjectState(proj.Name, func(st *projectStatus) {
@@ -1147,6 +1188,7 @@ func (a *agsyncApp) runSyncAction(proj config.ProjectConfig, action string, forc
 					return
 				}
 				var ce *syncer.SyncConflictError
+				var mde *syncer.MassDeleteError
 				if errors.As(err, &ce) {
 					a.setProjectState(proj.Name, projectStatus{
 						ConnSummary: connSummary,
@@ -1159,6 +1201,20 @@ func (a *agsyncApp) runSyncAction(proj config.ProjectConfig, action string, forc
 					a.syncConflictMsg.Set(ce.Error())
 					a.syncConflictOpen.Set(true)
 					a.appendLog("err", proj.Name, label+"被拦截: "+ce.Error())
+					return
+				}
+				if errors.As(err, &mde) || errors.Is(err, syncer.ErrRemoteRootMissing) {
+					a.setProjectState(proj.Name, projectStatus{
+						ConnSummary: connSummary,
+						Message:     "安全保护触发，已暂停删除（待确认）",
+						IsError:     true,
+						UpdatedAt:   ts,
+					})
+					a.syncConflictProj.Set(proj.Name)
+					a.syncConflictAction.Set("drive")
+					a.syncConflictMsg.Set(err.Error())
+					a.syncConflictOpen.Set(true)
+					a.appendLog("err", proj.Name, label+"被安全拦截: "+err.Error())
 					return
 				}
 				a.setProjectState(proj.Name, projectStatus{
@@ -1218,7 +1274,7 @@ func (a *agsyncApp) spawnDriveWorkerLocked(cfgCopy config.Config, proj config.Pr
 		defer a.daemonWG.Done()
 		backoff := 2 * time.Second
 		for {
-			sess, err := remote.OpenProject(wctx, &cfgCopy, proj, false)
+			sess, err := remote.OpenProjectDrive(wctx, &cfgCopy, proj)
 			if err != nil {
 				if wctx.Err() != nil {
 					return
@@ -1249,11 +1305,16 @@ func (a *agsyncApp) spawnDriveWorkerLocked(cfgCopy config.Config, proj config.Pr
 					DeviceName:         cfgCopy.DeviceName,
 					LocalDir:           proj.LocalPath,
 					RemoteFs:           sess.RemoteFs,
+					OpenRemoteFs:       sess.OpenRemoteFs,
+					RemoteSubpath:      proj.RemoteSubpath,
+					SyncRPC:            sess.SyncRPC,
 					IgnoreGit:          proj.IgnoreGit,
 					ExtraIgnores:       proj.ExtraIgnores,
 					Transfers:          cfgCopy.Drive.Transfers,
 					Checkers:           cfgCopy.Drive.Checkers,
 					MultiThreadStreams: cfgCopy.Drive.MultiThreadStreams,
+					MaxDeleteRatio:     cfgCopy.Drive.MaxDeleteRatio,
+					MaxDeleteCount:     cfgCopy.Drive.MaxDeleteCount,
 				},
 				Debounce:     time.Duration(cfgCopy.Drive.DebounceMs) * time.Millisecond,
 				PollInterval: time.Duration(cfgCopy.Drive.PollIntervalSec) * time.Second,
@@ -1274,9 +1335,27 @@ func (a *agsyncApp) spawnDriveWorkerLocked(cfgCopy config.Config, proj config.Pr
 					})
 				},
 			})
-			_ = w.Run(wctx)
+			runErr := w.Run(wctx)
 			sess.Cleanup()
 			if wctx.Err() != nil {
+				return
+			}
+			var mde *syncer.MassDeleteError
+			if errors.As(runErr, &mde) || errors.Is(runErr, syncer.ErrRemoteRootMissing) {
+				msg := runErr.Error()
+				a.runOnMain(func() {
+					a.setProjectState(proj.Name, projectStatus{
+						ConnSummary: connSummary,
+						Message:     "已触发安全保护并暂停，待确认",
+						IsError:     true,
+						UpdatedAt:   time.Now().Format("15:04:05"),
+					})
+					a.syncConflictProj.Set(proj.Name)
+					a.syncConflictAction.Set("drive")
+					a.syncConflictMsg.Set(msg)
+					a.syncConflictOpen.Set(true)
+					a.appendLog("err", proj.Name, "自动同步盘已暂停: "+msg)
+				})
 				return
 			}
 			// Short pause before reopening a fresh remote session after repeated watcher errors.
@@ -1471,8 +1550,197 @@ func (a *agsyncApp) ensureDropReceiverLocked(recvDir string) (*drop.Receiver, er
 			a.toast(fmt.Sprintf("收到来自 %s 的文本", senderName))
 		})
 	}
+	rec.OnPairRequest = a.handleDropPairRequest
+	rec.OnPairCheck = a.handleDropPairCheck
 	a.dropRec = rec
 	return rec, nil
+}
+
+func (a *agsyncApp) syncTrustedPairsFromSlice(peers []config.SavedPeer) {
+	m := make(map[string]config.SavedPeer, len(peers))
+	for _, p := range peers {
+		if tok := strings.TrimSpace(p.PairToken); tok != "" {
+			m[tok] = p
+		}
+	}
+	a.pairMu.Lock()
+	a.trustedPairs = m
+	a.pairMu.Unlock()
+}
+
+func (a *agsyncApp) selfDropAnnounce() droptransport.SelfAnnounce {
+	return droptransport.SelfAnnounce{
+		DeviceName: a.cfg.DeviceName,
+		LANURL:     strings.TrimSpace(a.dropListenURL.Peek()),
+		TailcatURL: strings.TrimSpace(a.dropTailcatURL.Peek()),
+	}
+}
+
+func newDesktopPairCode() string {
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	return hex.EncodeToString(raw[:])
+}
+
+func (a *agsyncApp) handleDropPairRequest(req drop.PairRequest) drop.PairResponse {
+	code := strings.TrimSpace(req.PairCode)
+	tok := strings.TrimSpace(req.PairToken)
+	if code == "" || tok == "" {
+		return drop.PairResponse{Accepted: false, Reason: "missing pair_code or pair_token"}
+	}
+	now := time.Now()
+	a.pairMu.Lock()
+	exp, ok := a.pairCodes[code]
+	if ok {
+		delete(a.pairCodes, code)
+	}
+	a.pairMu.Unlock()
+	if !ok || now.After(exp) {
+		return drop.PairResponse{Accepted: false, Reason: "配对二维码已过期，请刷新二维码重试"}
+	}
+
+	lan := strings.TrimSpace(req.PeerLANURL)
+	tc := config.NormalizeDropAddr(req.PeerTailcatURL)
+	primary := tc
+	if primary == "" {
+		primary = lan
+	}
+	if primary == "" {
+		return drop.PairResponse{Accepted: false, Reason: "peer provided no reachable address"}
+	}
+	peerName := strings.TrimSpace(req.PeerName)
+	if peerName == "" {
+		peerName = primary
+	}
+
+	sp := config.SavedPeer{
+		Name:        peerName,
+		Addr:        primary,
+		LANAddr:     lan,
+		TailcatAddr: tc,
+		PairToken:   tok,
+	}
+	a.pairMu.Lock()
+	a.trustedPairs[tok] = sp
+	a.pairMu.Unlock()
+
+	a.runOnMain(func() {
+		a.upsertSavedPeerOnMain(sp, true)
+		a.closeDropQR()
+		a.appendLog("ok", "Drop", fmt.Sprintf("已与「%s」完成双向配对并加入常用设备", peerName))
+		a.toast("已与 " + peerName + " 完成双向配对")
+	})
+
+	return drop.PairResponse{
+		Accepted:   true,
+		DeviceName: a.cfg.DeviceName,
+		LANURL:     strings.TrimSpace(a.dropListenURL.Peek()),
+		TailcatURL: strings.TrimSpace(a.dropTailcatURL.Peek()),
+		PairToken:  tok,
+	}
+}
+
+func (a *agsyncApp) handleDropPairCheck(req drop.PairCheckRequest) drop.PairCheckResponse {
+	tok := strings.TrimSpace(req.PairToken)
+	a.pairMu.Lock()
+	peer, ok := a.trustedPairs[tok]
+	changed := false
+	if ok {
+		if n := strings.TrimSpace(req.PeerName); n != "" && n != peer.Name {
+			peer.Name = n
+			changed = true
+		}
+		if lan := strings.TrimSpace(req.PeerLANURL); lan != "" && lan != peer.LANAddr {
+			peer.LANAddr = lan
+			changed = true
+		}
+		if tc := config.NormalizeDropAddr(req.PeerTailcatURL); tc != "" && tc != peer.TailcatAddr {
+			peer.TailcatAddr = tc
+			peer.Addr = tc
+			changed = true
+		}
+		if changed {
+			a.trustedPairs[tok] = peer
+		}
+	}
+	a.pairMu.Unlock()
+
+	if !ok {
+		return drop.PairCheckResponse{Valid: false, Reason: "unpaired"}
+	}
+	if changed {
+		updated := peer
+		a.runOnMain(func() {
+			a.upsertSavedPeerOnMain(updated, false)
+		})
+	}
+	return drop.PairCheckResponse{
+		Valid:      true,
+		DeviceName: a.cfg.DeviceName,
+		LANURL:     strings.TrimSpace(a.dropListenURL.Peek()),
+		TailcatURL: strings.TrimSpace(a.dropTailcatURL.Peek()),
+	}
+}
+
+func (a *agsyncApp) upsertSavedPeerOnMain(sp config.SavedPeer, markOnline bool) {
+	primary := sp.PrimaryAddr()
+	if primary == "" {
+		return
+	}
+	sp.Addr = primary
+	cur := append([]config.SavedPeer(nil), a.savedPeers.Peek()...)
+	replaced := false
+	for i := range cur {
+		if (sp.PairToken != "" && cur[i].PairToken == sp.PairToken) || cur[i].PrimaryAddr() == primary ||
+			(sp.LANAddr != "" && cur[i].LANAddr == sp.LANAddr) {
+			cur[i] = sp
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		cur = append([]config.SavedPeer{sp}, cur...)
+	}
+	a.cfg.Drop.SavedPeers = cur
+	_ = a.saveConfig(a.cfgPath, a.cfg)
+	a.savedPeers.Set(cur)
+	a.syncTrustedPairsFromSlice(cur)
+
+	if markOnline {
+		next := maps.Clone(a.peerStatus.Peek())
+		if next == nil {
+			next = make(map[string]peerPresence, 1)
+		}
+		routeKind := "tailcat"
+		if sp.LANAddr != "" {
+			routeKind = "lan"
+		}
+		next[primary] = peerPresence{Checked: true, Online: true, RouteKind: routeKind}
+		a.peerStatus.Set(next)
+
+		sel := maps.Clone(a.selectedTargets.Peek())
+		if sel == nil {
+			sel = make(map[string]bool)
+		}
+		sel[primary] = true
+		a.selectedTargets.Set(sel)
+	}
+}
+
+func (a *agsyncApp) setUnifiedDropEnabled(want bool) {
+	if want {
+		a.startDropServer()
+		a.startTailcatDropServer()
+		if !a.dropUnifiedOn.Peek() {
+			a.dropUnifiedOn.Set(true)
+		}
+	} else {
+		a.stopDropServer()
+		a.stopTailcatDropServer()
+		if a.dropUnifiedOn.Peek() {
+			a.dropUnifiedOn.Set(false)
+		}
+	}
 }
 
 func (a *agsyncApp) maybeShutdownDropReceiver() {
@@ -1587,8 +1855,11 @@ func (a *agsyncApp) startDropServer() {
 	a.activeDropPort.Set(boundPort)
 	a.dropListenURL.Set(listenURL)
 	a.dropServerOn.Set(true)
+	if !a.dropUnifiedOn.Peek() {
+		a.dropUnifiedOn.Set(true)
+	}
 	a.appendLog("ok", "Drop", fmt.Sprintf("局域网快传接收已监听 %s -> %s", listenURL, recvDir))
-	a.toast(fmt.Sprintf("局域网快传已开启 (%s)", listenURL))
+	a.toast(fmt.Sprintf("快传接收已开启 (%s)", listenURL))
 }
 
 func (a *agsyncApp) stopDropServer() {
@@ -1736,8 +2007,9 @@ func (a *agsyncApp) startTailcatDropServer() {
 			a.dropTailcatBusy.Set(false)
 			a.dropTailcatURL.Set(tcURL)
 			a.dropTailcatOn.Set(true)
+			a.dropUnifiedOn.Set(true)
 			a.appendLog("ok", "Drop", "跨网 P2P 接收已就绪: "+tcURL)
-			a.toast("跨网 P2P 接收已开启，可复制收件码发给对方")
+			a.refreshOpenPairingQR()
 		})
 	}()
 }
@@ -1795,6 +2067,105 @@ func (a *agsyncApp) copyTailcatURL() {
 	a.writeClipboard(u)
 	a.appendLog("info", "Drop", "已复制跨网 P2P 接收码")
 	a.toast("已复制跨网 P2P 接收码")
+}
+
+func buildDropQRPayload(deviceName, lanURL, tailcatURL string) string {
+	return drop.BuildPeerQR(deviceName, lanURL, tailcatURL)
+}
+
+func (a *agsyncApp) openDropQR(kind string) {
+	if !a.isDropServerRunning() && !a.isTailcatDropRunning() {
+		a.setUnifiedDropEnabled(true)
+	}
+	lanURL := strings.TrimSpace(a.dropListenURL.Peek())
+	tcURL := strings.TrimSpace(a.dropTailcatURL.Peek())
+	devName := strings.TrimSpace(a.cfg.DeviceName)
+	if lanURL == "" && tcURL == "" {
+		a.toastError("请先开启快传接收服务")
+		return
+	}
+
+	code := newDesktopPairCode()
+	now := time.Now()
+	a.pairMu.Lock()
+	for c, exp := range a.pairCodes {
+		if now.After(exp) {
+			delete(a.pairCodes, c)
+		}
+	}
+	a.pairCodes[code] = now.Add(5 * time.Minute)
+	a.activeQRCode = code
+	a.pairMu.Unlock()
+
+	var payload string
+	switch kind {
+	case "lan":
+		payload = drop.BuildPairingQR(devName, lanURL, "", code)
+	case "tailcat":
+		payload = drop.BuildPairingQR(devName, "", tcURL, code)
+	default:
+		payload = drop.BuildPairingQR(devName, lanURL, tcURL, code)
+	}
+
+	subtitle := "使用手机端 Drift 扫码完成双向配对（自动优选择路，5 分钟内有效）"
+	if tcURL == "" && a.dropTailcatBusy.Peek() {
+		subtitle = "局域网已就绪，跨网通道连接中（就绪后二维码自动更新）…"
+	}
+	a.renderQRModal("扫码双向配对", subtitle, payload)
+}
+
+func (a *agsyncApp) refreshOpenPairingQR() {
+	if !a.qrModalOpen.Peek() {
+		return
+	}
+	a.pairMu.Lock()
+	code := a.activeQRCode
+	a.pairMu.Unlock()
+	if code == "" {
+		return
+	}
+	lanURL := strings.TrimSpace(a.dropListenURL.Peek())
+	tcURL := strings.TrimSpace(a.dropTailcatURL.Peek())
+	payload := drop.BuildPairingQR(strings.TrimSpace(a.cfg.DeviceName), lanURL, tcURL, code)
+	if payload == "" {
+		return
+	}
+	a.renderQRModal("扫码双向配对", "已同时包含局域网直连与跨网 P2P，手机扫码即完成双向配对", payload)
+}
+
+func (a *agsyncApp) renderQRModal(title, subtitle, payload string) {
+	pngBytes, err := qrcode.Encode(payload, qrcode.Medium, 280)
+	if err != nil {
+		a.toastError("生成二维码失败: " + err.Error())
+		return
+	}
+	bmp, err := ui.DecodeBitmap(pngBytes)
+	if err != nil {
+		a.toastError("渲染二维码失败: " + err.Error())
+		return
+	}
+	a.qrModalTitle.Set(title)
+	a.qrModalSubtitle.Set(subtitle)
+	a.qrModalPayload.Set(payload)
+	a.qrModalBitmap.Set(bmp)
+	a.qrModalOpen.Set(true)
+}
+
+func (a *agsyncApp) closeDropQR() {
+	a.qrModalOpen.Set(false)
+	a.qrModalBitmap.Set(nil)
+	a.pairMu.Lock()
+	a.activeQRCode = ""
+	a.pairMu.Unlock()
+}
+
+func (a *agsyncApp) copyQRPayload() {
+	p := strings.TrimSpace(a.qrModalPayload.Peek())
+	if p == "" {
+		return
+	}
+	a.writeClipboard(p)
+	a.toast("已复制配对地址")
 }
 
 // --- Saved Remote Peers (Contacts Book) ---
@@ -1892,6 +2263,7 @@ func (a *agsyncApp) deleteSavedPeer(addr string) {
 		return
 	}
 	a.savedPeers.Set(next)
+	a.syncTrustedPairsFromSlice(next)
 	if sel := a.selectedTargets.Peek(); sel[addr] {
 		cp := maps.Clone(sel)
 		delete(cp, addr)
@@ -1922,6 +2294,10 @@ func (a *agsyncApp) selectSavedPeer(p config.SavedPeer) {
 }
 
 func (a *agsyncApp) toggleDropTarget(p unifiedDropPeer) {
+	if p.Unpaired {
+		a.toastError(fmt.Sprintf("「%s」已移除配对，请重新扫码配对", p.Name))
+		return
+	}
 	if !p.Online {
 		a.toast(fmt.Sprintf("「%s」当前离线，无法选择（可点刷新检测）", p.Name))
 		return
@@ -2000,25 +2376,51 @@ func buildUnifiedDropPeers(saved []config.SavedPeer, lanPeers []drop.PeerInfo, s
 	out := make([]unifiedDropPeer, 0, len(saved)+len(lanPeers))
 
 	for _, sp := range saved {
-		addr := config.NormalizeDropAddr(sp.Addr)
-		isTC := strings.HasPrefix(addr, "tailcat://")
-		item := unifiedDropPeer{
-			Key:       addr,
-			Name:      sp.Name,
-			Addr:      addr,
-			IsSaved:   true,
-			IsTailcat: isTC,
+		primary := sp.PrimaryAddr()
+		lan := strings.TrimSpace(sp.LANAddr)
+		tc := config.NormalizeDropAddr(sp.TailcatAddr)
+		if lan == "" && (strings.HasPrefix(primary, "http://") || strings.HasPrefix(primary, "https://")) {
+			lan = primary
 		}
-		if lp, ok := lanByAddr[addr]; ok {
+		if tc == "" && strings.HasPrefix(primary, "tailcat://") {
+			tc = primary
+		}
+		item := unifiedDropPeer{
+			Key:         primary,
+			Name:        sp.Name,
+			Addr:        primary,
+			LANAddr:     lan,
+			TailcatAddr: tc,
+			PairToken:   strings.TrimSpace(sp.PairToken),
+			IsSaved:     true,
+			IsLAN:       lan != "",
+			IsTailcat:   tc != "",
+		}
+		if st, ok := statusMap[primary]; ok && st.Checked {
+			item.Checked = true
+			item.Online = st.Online && !st.Unpaired
+			item.Unpaired = st.Unpaired
+			item.RouteKind = st.RouteKind
+			item.LatencyMs = st.Latency.Milliseconds()
+		}
+		if lan != "" {
+			if lp, ok := lanByAddr[lan]; ok {
+				usedLAN[lp.NodeKey] = true
+				item.NodeKey = lp.NodeKey
+				if !item.Unpaired && !item.Checked {
+					item.Online = true
+					item.Checked = true
+					item.RouteKind = "lan"
+				}
+			}
+		} else if lp, ok := lanByAddr[primary]; ok {
 			usedLAN[lp.NodeKey] = true
 			item.NodeKey = lp.NodeKey
-			item.IsLAN = true
-			item.Online = true
-			item.Checked = true
-		} else if st, ok := statusMap[addr]; ok && st.Checked {
-			item.Checked = true
-			item.Online = st.Online
-			item.LatencyMs = st.Latency.Milliseconds()
+			if !item.Unpaired && !item.Checked {
+				item.Online = true
+				item.Checked = true
+				item.RouteKind = "lan"
+			}
 		}
 		out = append(out, item)
 	}
@@ -2140,22 +2542,80 @@ func (a *agsyncApp) refreshDropPeers() {
 			}()
 		}
 
-		// 2. Probe saved HTTP peers concurrently.
+		// 2. Verify saved peers using Strategy B smart routing (LAN fast-path -> Tailcat fallback)
+		// plus mutual pairing check when PairToken is present.
+		selfAnn := a.selfDropAnnounce()
+		var updatedPeers []config.SavedPeer
+		checkSaved := func(sp config.SavedPeer) {
+			primary := sp.PrimaryAddr()
+			lan := strings.TrimSpace(sp.LANAddr)
+			tc := config.NormalizeDropAddr(sp.TailcatAddr)
+			if lan == "" && (strings.HasPrefix(primary, "http://") || strings.HasPrefix(primary, "https://")) {
+				lan = primary
+			}
+			if tc == "" && strings.HasPrefix(primary, "tailcat://") {
+				tc = primary
+			}
+			if sp.PairToken != "" || (lan != "" && tc != "") {
+				out := a.verifyPeerFn(a.bgCtx, cfgCopy.Server.KeyFile, droptransport.PeerRoute{
+					LANAddr:     lan,
+					TailcatAddr: tc,
+					PairToken:   sp.PairToken,
+				}, selfAnn)
+				mu.Lock()
+				probed[primary] = peerPresence{
+					Checked:   true,
+					Online:    out.Status == droptransport.PeerStatusOnline,
+					Unpaired:  out.Status == droptransport.PeerStatusUnpaired,
+					RouteKind: out.RouteKind,
+					Latency:   out.Latency,
+				}
+				if out.Status == droptransport.PeerStatusOnline {
+					changed := false
+					nextSP := sp
+					if out.PeerName != "" && out.PeerName != sp.Name {
+						nextSP.Name = out.PeerName
+						changed = true
+					}
+					if out.PeerLANURL != "" && out.PeerLANURL != sp.LANAddr {
+						nextSP.LANAddr = out.PeerLANURL
+						changed = true
+					}
+					if out.PeerTailcatURL != "" && out.PeerTailcatURL != sp.TailcatAddr {
+						nextSP.TailcatAddr = out.PeerTailcatURL
+						nextSP.Addr = out.PeerTailcatURL
+						changed = true
+					}
+					if changed {
+						updatedPeers = append(updatedPeers, nextSP)
+					}
+				}
+				mu.Unlock()
+				return
+			}
+			ok, lat := a.probePeerFn(a.bgCtx, &cfgCopy, primary)
+			routeKind := "lan"
+			if strings.HasPrefix(primary, "tailcat://") {
+				routeKind = "tailcat"
+			}
+			mu.Lock()
+			probed[primary] = peerPresence{Checked: true, Online: ok, RouteKind: routeKind, Latency: lat}
+			mu.Unlock()
+		}
+
 		var tailcatPeers []config.SavedPeer
 		for _, sp := range savedSnap {
-			addr := config.NormalizeDropAddr(sp.Addr)
-			if strings.HasPrefix(addr, "tailcat://") {
+			primary := sp.PrimaryAddr()
+			hasTC := strings.TrimSpace(sp.TailcatAddr) != "" || strings.HasPrefix(primary, "tailcat://")
+			if hasTC {
 				tailcatPeers = append(tailcatPeers, sp)
 				continue
 			}
 			wg.Add(1)
-			go func(target string) {
+			go func(peer config.SavedPeer) {
 				defer wg.Done()
-				ok, lat := a.probePeerFn(a.bgCtx, &cfgCopy, target)
-				mu.Lock()
-				probed[target] = peerPresence{Checked: true, Online: ok, Latency: lat}
-				mu.Unlock()
-			}(addr)
+				checkSaved(peer)
+			}(sp)
 		}
 
 		// 3. Probe saved Tailcat peers sequentially so the primary client key never self-collides on DERP.
@@ -2167,11 +2627,7 @@ func (a *agsyncApp) refreshDropPeers() {
 					if a.bgCtx.Err() != nil {
 						return
 					}
-					addr := config.NormalizeDropAddr(sp.Addr)
-					ok, lat := a.probePeerFn(a.bgCtx, &cfgCopy, addr)
-					mu.Lock()
-					probed[addr] = peerPresence{Checked: true, Online: ok, Latency: lat}
-					mu.Unlock()
+					checkSaved(sp)
 				}
 			}()
 		}
@@ -2182,6 +2638,9 @@ func (a *agsyncApp) refreshDropPeers() {
 			a.dropScanning.Set(false)
 			if cfgCopy.Drop.EnableLAN {
 				a.peers.Set(lanFound)
+			}
+			for _, up := range updatedPeers {
+				a.upsertSavedPeerOnMain(up, false)
 			}
 			if len(probed) > 0 {
 				next := maps.Clone(a.peerStatus.Peek())
@@ -2503,6 +2962,7 @@ func (a *agsyncApp) sendPathsToTargets(paths []string, targets []unifiedDropPeer
 		}()
 
 		totalTargets := len(targetsCopy)
+		selfAnn := a.selfDropAnnounce()
 		var completedTargets atomic.Int32
 		results := fanOutDropTargets(sendCtx, targetsCopy, func(t unifiedDropPeer) error {
 			peerLabel := t.Name
@@ -2510,13 +2970,31 @@ func (a *agsyncApp) sendPathsToTargets(paths []string, targets []unifiedDropPeer
 				curIdx := int(completedTargets.Load()) + 1
 				peerLabel = fmt.Sprintf("[%d/%d] %s", min(curIdx, totalTargets), totalTargets, t.Name)
 			}
-			err := a.sendDropFn(sendCtx, &cfgCopy, t.Addr, peerLabel, pathsCopy, pauseCtrl, func(p drop.TransferProgress) {
+			progressFn := func(p drop.TransferProgress) {
 				p.PeerName = peerLabel
 				a.runOnMain(func() {
 					a.dropSendProg.Set(p)
 					a.dropSendPaused.Set(p.Paused)
 				})
-			})
+			}
+			var err error
+			if t.PairToken != "" || (t.LANAddr != "" && t.TailcatAddr != "") {
+				err = droptransport.SendFiles(sendCtx, droptransport.SendFilesOptions{
+					KeyFile:     cfgCopy.Server.KeyFile,
+					DeviceName:  cfgCopy.DeviceName,
+					TargetURL:   t.Addr,
+					LANAddr:     t.LANAddr,
+					TailcatAddr: t.TailcatAddr,
+					PairToken:   t.PairToken,
+					Self:        selfAnn,
+					PeerName:    peerLabel,
+					Paths:       pathsCopy,
+					Pause:       pauseCtrl,
+					OnProgress:  progressFn,
+				})
+			} else {
+				err = a.sendDropFn(sendCtx, &cfgCopy, t.Addr, peerLabel, pathsCopy, pauseCtrl, progressFn)
+			}
 			completedTargets.Add(1)
 			return err
 		})
@@ -2546,6 +3024,10 @@ func (a *agsyncApp) sendPathsToTargets(paths []string, targets []unifiedDropPeer
 						Path:      pathsCopy[0],
 					})
 					a.appendLog("ok", "Drop", fmt.Sprintf("已发送 %d 项到 %s", len(pathsCopy), r.peer.Name))
+				} else if errors.Is(r.err, drop.ErrUnpaired) {
+					a.markPeerUnpaired(r.peer.Addr)
+					failMsgs = append(failMsgs, fmt.Sprintf("%s: 对方已移除配对，请重新扫码", r.peer.Name))
+					a.appendLog("err", "Drop", fmt.Sprintf("「%s」已移除配对，需要重新扫码配对", r.peer.Name))
 				} else if errors.Is(r.err, context.Canceled) {
 					canceled = true
 				} else {
@@ -2583,6 +3065,16 @@ func (a *agsyncApp) sendPathsToTargets(paths []string, targets []unifiedDropPeer
 			a.toastError(fmt.Sprintf("发送完成 %d/%d 台，失败: %s", succeeded, totalTargets, strings.Join(failMsgs, "; ")))
 		})
 	}()
+}
+
+func (a *agsyncApp) markPeerUnpaired(addr string) {
+	next := maps.Clone(a.peerStatus.Peek())
+	if next == nil {
+		next = make(map[string]peerPresence, 1)
+	}
+	next[addr] = peerPresence{Checked: true, Online: false, Unpaired: true}
+	a.peerStatus.Set(next)
+	a.pruneOfflineSelections()
 }
 
 func (a *agsyncApp) appendDropHistory(item dropHistoryItem) {
@@ -2656,10 +3148,23 @@ func (a *agsyncApp) sendDropTextToTargets(text string, targets []unifiedDropPeer
 	textCopy := text
 	targetsCopy := append([]unifiedDropPeer(nil), targets...)
 
+	selfAnn := a.selfDropAnnounce()
 	a.bgWG.Add(1)
 	go func() {
 		defer a.bgWG.Done()
 		results := fanOutDropTargets(a.bgCtx, targetsCopy, func(tgt unifiedDropPeer) error {
+			if tgt.PairToken != "" || (tgt.LANAddr != "" && tgt.TailcatAddr != "") {
+				return droptransport.SendTextWithRoute(a.bgCtx, droptransport.SendTextOptions{
+					KeyFile:     cfgCopy.Server.KeyFile,
+					DeviceName:  cfgCopy.DeviceName,
+					TargetURL:   tgt.Addr,
+					LANAddr:     tgt.LANAddr,
+					TailcatAddr: tgt.TailcatAddr,
+					PairToken:   tgt.PairToken,
+					Self:        selfAnn,
+					Text:        textCopy,
+				})
+			}
 			return a.sendDropTextFn(a.bgCtx, &cfgCopy, tgt.Addr, textCopy)
 		})
 
@@ -2681,6 +3186,10 @@ func (a *agsyncApp) sendDropTextToTargets(text string, targets []unifiedDropPeer
 						Text:      textCopy,
 					})
 					a.appendLog("ok", "Drop", fmt.Sprintf("已发送文本到 %s", r.peer.Name))
+				} else if errors.Is(r.err, drop.ErrUnpaired) {
+					a.markPeerUnpaired(r.peer.Addr)
+					failMsgs = append(failMsgs, fmt.Sprintf("%s: 对方已移除配对，请重新扫码", r.peer.Name))
+					a.appendLog("err", "Drop", fmt.Sprintf("「%s」已移除配对，需要重新扫码配对", r.peer.Name))
 				} else {
 					failMsgs = append(failMsgs, fmt.Sprintf("%s: %v", r.peer.Name, r.err))
 					a.appendLog("err", "Drop", fmt.Sprintf("发送文本到 %s 失败: %v", r.peer.Name, r.err))

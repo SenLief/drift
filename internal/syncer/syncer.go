@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/drift/drift/internal/syncrpc"
 	_ "github.com/rclone/rclone/backend/local"
 	_ "github.com/rclone/rclone/backend/sftp"
 	"github.com/rclone/rclone/fs"
@@ -25,19 +26,23 @@ import (
 )
 
 const (
-	DefaultTransfers          = 8
-	DefaultCheckers           = 16
-	DefaultMultiThreadStreams = 4
-	multiThreadCutoffBytes    = 16 * fs.Mebi
-	defaultTransferBufferSize = 2 * fs.Mebi
+	DefaultTransfers                  = 8
+	DefaultCheckers                   = 16
+	DefaultMultiThreadStreams         = 4
+	multiThreadCutoffBytes            = 64 * fs.Mebi
+	defaultMultiThreadChunkSize       = 16 * fs.Mebi
+	defaultMultiThreadWriteBufferSize = 2 * fs.Mebi
+	defaultTransferBufferSize         = 2 * fs.Mebi
 )
 
 type SFTPTarget struct {
-	RemoteName    string
-	HostPort      string
-	User          string
-	SSHPrivateKey string
-	RemotePath    string
+	RemoteName               string
+	HostPort                 string
+	User                     string
+	SSHPrivateKey            string
+	RemotePath               string
+	IdleTimeout              time.Duration
+	DisableMultithreadUpload bool
 }
 
 // SyncProgress reports live transfer progress for Push, Pull, and DriveSync.
@@ -54,15 +59,26 @@ type SyncOptions struct {
 	ProjectName        string
 	DeviceName         string
 	LocalDir           string
-	RemoteFs           fs.Fs
-	SnapshotRoot       fs.Fs
-	IgnoreGit          bool
-	ExtraIgnores       []string
-	Force              bool
-	Transfers          int
-	Checkers           int
-	MultiThreadStreams int
-	OnProgress         func(SyncProgress)
+	RemoteFs                   fs.Fs
+	OpenRemoteFs               func(ctx context.Context) (fs.Fs, error) // Optional lazy opener (used when RemoteFs is nil)
+	RemoteSubpath              string
+	SyncRPC                    *syncrpc.Client
+	SnapshotRoot               fs.Fs
+	IgnoreGit                  bool
+	ExtraIgnores               []string
+	Force                      bool
+	Transfers                  int
+	Checkers                   int
+	MultiThreadStreams         int
+	MultiThreadCutoff          fs.SizeSuffix
+	MultiThreadChunkSize       fs.SizeSuffix
+	MultiThreadWriteBufferSize fs.SizeSuffix
+	MaxDeleteRatio             float64 // Default 0.30 (30%); <0 disables ratio guard
+	MaxDeleteCount             int     // Default 50; <0 disables count guard
+	OnProgress                 func(SyncProgress)
+	ConnSummary                string
+	ConnectRetries             int
+	OnMetrics                  func(SyncMetrics)
 }
 
 func sanitizePathSegment(s string) string {
@@ -103,18 +119,30 @@ func OpenSFTPFs(ctx context.Context, target SFTPTarget) (fs.Fs, error) {
 	if remoteName == "" {
 		remoteName = "remote"
 	}
+	idleTimeout := "5m"
+	if target.IdleTimeout > 0 {
+		idleTimeout = target.IdleTimeout.String()
+	}
 	m := configmap.Simple{
-		"host":               host,
-		"port":               port,
-		"user":               target.User,
-		"subsystem":          "sftp",
-		"shell_type":         "none",
-		"disable_hashcheck":  "true",
-		"known_hosts_file":   "none",
-		"chunk_size":         "128k",
-		"concurrency":        "16",
-		"idle_timeout":       "5m",
+		"host":              host,
+		"port":              port,
+		"user":              target.User,
+		"subsystem":         "sftp",
+		"shell_type":        "none",
+		"disable_hashcheck": "true",
+		"known_hosts_file":  "none",
+		// Keep chunk_size at the RFC / pkg/sftp RequestServer maxTxPacket limit (32 KiB).
+		// tailcat's rooted FileService runs pkg/sftp.NewRequestServer, which clamps every
+		// SSH_FXP_READ reply to 32 KiB; requesting >32 KiB chunks causes pkg/sftp's
+		// concurrent reader to see short reads on files >chunk_size and truncate downloads.
+		// Compensate with concurrency=64 (rclone default) to keep a 2 MiB in-flight window.
+		"chunk_size":         "32k",
+		"concurrency":        "64",
+		"idle_timeout":       idleTimeout,
 		"multithread_upload": "true",
+	}
+	if target.DisableMultithreadUpload {
+		m["multithread_upload"] = "false"
 	}
 	if target.SSHPrivateKey != "" {
 		m["key_file"] = target.SSHPrivateKey
@@ -206,17 +234,17 @@ func snapshotStats(st *accounting.StatsInfo) SyncProgress {
 
 // prepareSync validates common SyncOptions, opens the local Fs, attaches filter,
 // multi-threading config, and an isolated per-project stats tracker to ctx.
-func prepareSync(ctx context.Context, opts SyncOptions) (context.Context, *fs.ConfigInfo, fs.Fs, func(), error) {
-	if opts.RemoteFs == nil {
-		return nil, nil, nil, nil, errors.New("remote fs must not be nil")
+func prepareSync(ctx context.Context, opts SyncOptions) (context.Context, *fs.ConfigInfo, fs.Fs, *accounting.StatsInfo, func(), error) {
+	if opts.RemoteFs == nil && opts.OpenRemoteFs == nil {
+		return nil, nil, nil, nil, nil, errors.New("remote fs must not be nil")
 	}
 	lfs, err := OpenLocalFs(ctx, opts.LocalDir)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	flt, err := BuildFilter(opts.LocalDir, opts.IgnoreGit, opts.ExtraIgnores)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	sctx := filter.ReplaceConfig(ctx, flt)
 	sctx, ci := fs.AddConfig(sctx)
@@ -237,7 +265,21 @@ func prepareSync(ctx context.Context, opts SyncOptions) (context.Context, *fs.Co
 	ci.Checkers = checkers
 	ci.MultiThreadStreams = mtStreams
 	ci.MultiThreadSet = true
-	ci.MultiThreadCutoff = multiThreadCutoffBytes
+	if opts.MultiThreadCutoff > 0 {
+		ci.MultiThreadCutoff = opts.MultiThreadCutoff
+	} else {
+		ci.MultiThreadCutoff = multiThreadCutoffBytes
+	}
+	if opts.MultiThreadChunkSize > 0 {
+		ci.MultiThreadChunkSize = opts.MultiThreadChunkSize
+	} else {
+		ci.MultiThreadChunkSize = defaultMultiThreadChunkSize
+	}
+	if opts.MultiThreadWriteBufferSize > 0 {
+		ci.MultiThreadWriteBufferSize = opts.MultiThreadWriteBufferSize
+	} else {
+		ci.MultiThreadWriteBufferSize = defaultMultiThreadWriteBufferSize
+	}
 	ci.BufferSize = defaultTransferBufferSize
 	ci.UseMmap = false
 	ci.MaxStatsGroups = 16
@@ -285,16 +327,56 @@ func prepareSync(ctx context.Context, opts SyncOptions) (context.Context, *fs.Co
 			})
 		}
 	}
-	return sctx, ci, lfs, stop, nil
+	return sctx, ci, lfs, stats, stop, nil
+}
+
+func collectRcloneMetrics(m *SyncMetrics, stats *accounting.StatsInfo, connectRetries int) {
+	if stats == nil {
+		m.Retries = connectRetries
+		return
+	}
+	listed := stats.Listed(0)
+	checks := stats.GetChecks()
+	xfers := stats.GetTransfers()
+	if listed == 0 {
+		listed = max(checks, xfers)
+	}
+	m.FilesScanned = listed
+	m.FilesCompared = checks
+	m.FilesTransferred = xfers
+	m.FilesDeleted = stats.GetDeletes()
+	m.BytesTransferred = stats.GetBytes()
+	m.Errors = stats.GetErrors()
+	retries := connectRetries
+	if stats.HadRetryError() {
+		retries += max(int(m.Errors), 1)
+	}
+	m.Retries = retries
 }
 
 func Push(ctx context.Context, opts SyncOptions) (*ProjectMeta, error) {
-	sctx, ci, lfs, stopStats, err := prepareSync(ctx, opts)
+	tStart := time.Now()
+	sctx, ci, lfs, stats, stopStats, err := prepareSync(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
 	defer stopStats()
 
+	metrics := SyncMetrics{
+		Action:      "push",
+		Project:     opts.ProjectName,
+		ConnSummary: opts.ConnSummary,
+		Retries:     opts.ConnectRetries,
+	}
+	defer func() {
+		if opts.OnMetrics != nil {
+			collectRcloneMetrics(&metrics, stats, opts.ConnectRetries)
+			metrics.finalize(time.Since(tStart))
+			opts.OnMetrics(metrics)
+		}
+	}()
+
+	preScanStart := time.Now()
 	localMeta, err := ReadLocalMeta(opts.LocalDir)
 	if err != nil {
 		return nil, err
@@ -306,6 +388,7 @@ func Push(ctx context.Context, opts SyncOptions) (*ProjectMeta, error) {
 	if err := CheckPushSafety(ctx, opts.RemoteFs, localMeta, remoteMeta, opts.Force); err != nil {
 		return nil, err
 	}
+	preScanDur := time.Since(preScanStart)
 
 	if opts.SnapshotRoot != nil {
 		snapKey := fs.ConfigString(opts.SnapshotRoot)
@@ -317,33 +400,60 @@ func Push(ctx context.Context, opts SyncOptions) (*ProjectMeta, error) {
 		ci.BackupDir = snapKey
 	}
 	defer debug.FreeOSMemory()
-	if err := rcloneSync.Sync(sctx, opts.RemoteFs, lfs, false); err != nil {
-		return nil, err
+	obs := startRclonePhaseObserver(stats)
+	syncErr := rcloneSync.Sync(sctx, opts.RemoteFs, lfs, false)
+	syncScan, syncCompare, syncTransfer := obs.finish()
+	metrics.Stages.Scan = preScanDur + syncScan
+	metrics.Stages.Compare = syncCompare
+	metrics.Stages.Transfer = syncTransfer
+	if syncErr != nil {
+		return nil, syncErr
 	}
+
+	commitStart := time.Now()
 	nextRev := max(localMeta.Revision, remoteMeta.Revision) + 1
 	newMeta := &ProjectMeta{
 		Revision:   nextRev,
 		LastDevice: opts.DeviceName,
 		UpdatedAt:  time.Now().UTC().Format(time.RFC3339),
 	}
-	if err := WriteRemoteMeta(ctx, opts.RemoteFs, newMeta); err != nil {
+	if err := WriteRemoteMetaSafe(ctx, opts.RemoteFs, newMeta, remoteMeta); err != nil {
+		metrics.Stages.Commit = time.Since(commitStart)
 		return nil, err
 	}
 	localCopy := *newMeta
 	localCopy.SyncedAt = time.Now().UTC().Format(time.RFC3339)
 	if err := WriteLocalMeta(opts.LocalDir, &localCopy); err != nil {
+		metrics.Stages.Commit = time.Since(commitStart)
 		return nil, err
 	}
+	metrics.Stages.Commit = time.Since(commitStart)
 	return newMeta, nil
 }
 
 func Pull(ctx context.Context, opts SyncOptions) (*ProjectMeta, error) {
-	sctx, ci, lfs, stopStats, err := prepareSync(ctx, opts)
+	tStart := time.Now()
+	sctx, ci, lfs, stats, stopStats, err := prepareSync(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
 	defer stopStats()
 
+	metrics := SyncMetrics{
+		Action:      "pull",
+		Project:     opts.ProjectName,
+		ConnSummary: opts.ConnSummary,
+		Retries:     opts.ConnectRetries,
+	}
+	defer func() {
+		if opts.OnMetrics != nil {
+			collectRcloneMetrics(&metrics, stats, opts.ConnectRetries)
+			metrics.finalize(time.Since(tStart))
+			opts.OnMetrics(metrics)
+		}
+	}()
+
+	preScanStart := time.Now()
 	localMeta, err := ReadLocalMeta(opts.LocalDir)
 	if err != nil {
 		return nil, err
@@ -355,6 +465,8 @@ func Pull(ctx context.Context, opts SyncOptions) (*ProjectMeta, error) {
 	if err := CheckPullSafety(ctx, opts.LocalDir, lfs, filter.GetConfig(sctx), localMeta, remoteMeta, opts.Force); err != nil {
 		return nil, err
 	}
+	preScanDur := time.Since(preScanStart)
+
 	trashDir, err := LocalTrashDir(opts.ProjectName)
 	if err != nil {
 		return nil, err
@@ -365,13 +477,23 @@ func Pull(ctx context.Context, opts SyncOptions) (*ProjectMeta, error) {
 	}()
 	ci.BackupDir = trashDir
 	defer debug.FreeOSMemory()
-	if err := rcloneSync.Sync(sctx, lfs, opts.RemoteFs, false); err != nil {
-		return nil, err
+	obs := startRclonePhaseObserver(stats)
+	syncErr := rcloneSync.Sync(sctx, lfs, opts.RemoteFs, false)
+	syncScan, syncCompare, syncTransfer := obs.finish()
+	metrics.Stages.Scan = preScanDur + syncScan
+	metrics.Stages.Compare = syncCompare
+	metrics.Stages.Transfer = syncTransfer
+	if syncErr != nil {
+		return nil, syncErr
 	}
+
+	commitStart := time.Now()
 	localCopy := *remoteMeta
 	localCopy.SyncedAt = time.Now().UTC().Format(time.RFC3339)
 	if err := WriteLocalMeta(opts.LocalDir, &localCopy); err != nil {
+		metrics.Stages.Commit = time.Since(commitStart)
 		return nil, err
 	}
+	metrics.Stages.Commit = time.Since(commitStart)
 	return remoteMeta, nil
 }

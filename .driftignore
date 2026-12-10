@@ -1,0 +1,2 @@
+# Allow Drift to sync local cross-device memory while keeping it gitignored for GitHub
+!PROJECT_MEMORY.md

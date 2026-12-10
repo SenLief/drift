@@ -13,6 +13,8 @@ import (
 var DefaultExcludeRules = []string{
 	"- .drift/**",
 	"- .agsync/**",
+	"- **/.drift-tmp-*",
+	"- .drift-tmp-*",
 	"- .DS_Store",
 	"- Thumbs.db",
 	"- desktop.ini",
@@ -65,6 +67,26 @@ func expandIgnorePattern(raw string) []string {
 	return []string{prefix + line, prefix + line + "/**"}
 }
 
+func loadIgnoreFile(path string) ([]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	var rules []string
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		rules = append(rules, expandIgnorePattern(sc.Text())...)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return rules, nil
+}
+
 func BuildFilter(localRoot string, ignoreGit bool, extra []string) (*filter.Filter, error) {
 	opt := filter.Opt
 	rules := append([]string{}, DefaultExcludeRules...)
@@ -74,20 +96,21 @@ func BuildFilter(localRoot string, ignoreGit bool, extra []string) (*filter.Filt
 	for _, pat := range extra {
 		rules = append(rules, expandIgnorePattern(pat)...)
 	}
-	gitignorePath := filepath.Join(localRoot, ".gitignore")
-	f, err := os.Open(gitignorePath)
-	if err == nil {
-		defer f.Close()
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			rules = append(rules, expandIgnorePattern(sc.Text())...)
-		}
-		if scanErr := sc.Err(); scanErr != nil {
-			return nil, scanErr
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	// .driftignore takes precedence over .gitignore (first-match-wins in rclone filters),
+	// allowing repos to force-sync gitignored local files (e.g. "!PROJECT_MEMORY.md")
+	// or exclude extra paths from Drift without modifying .gitignore.
+	driftIgnoreRules, err := loadIgnoreFile(filepath.Join(localRoot, ".driftignore"))
+	if err != nil {
 		return nil, err
 	}
+	rules = append(rules, driftIgnoreRules...)
+
+	gitignoreRules, err := loadIgnoreFile(filepath.Join(localRoot, ".gitignore"))
+	if err != nil {
+		return nil, err
+	}
+	rules = append(rules, gitignoreRules...)
+
 	opt.FilterRule = rules
 	return filter.NewFilter(&opt)
 }

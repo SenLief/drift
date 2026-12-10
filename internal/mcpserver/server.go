@@ -19,12 +19,12 @@ import (
 	"github.com/drift/drift/internal/remote"
 	"github.com/drift/drift/internal/syncer"
 	"github.com/drift/drift/internal/tunnel"
+	"github.com/drift/drift/internal/version"
 )
 
 const (
 	protocolVersion = "2024-11-05"
 	serverName      = "drift"
-	serverVersion   = "1.0.0"
 	EnvAPIKey       = "DRIFT_MCP_KEY"
 	LegacyEnvAPIKey = "AGSYNC_MCP_KEY"
 )
@@ -205,7 +205,7 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 				},
 				"serverInfo": map[string]any{
 					"name":    serverName,
-					"version": serverVersion,
+					"version": version.Plain(),
 				},
 				"instructions": "Use Drift MCP tools to inspect, link, push, pull, and bi-directionally sync project files & AI memory directories, or send files/text over LAN & Tailcat P2P Drop. Always inspect conflict responses before passing force=true.",
 			},

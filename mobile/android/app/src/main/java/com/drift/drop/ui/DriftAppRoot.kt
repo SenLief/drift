@@ -1,0 +1,137 @@
+package com.drift.drop.ui
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import com.drift.drop.data.DriftRepository
+import com.drift.drop.ui.components.OfferApprovalDialog
+import com.drift.drop.ui.screens.ReceiveScreen
+import com.drift.drop.ui.screens.SendScreen
+import com.drift.drop.ui.screens.SettingsScreen
+import com.drift.drop.ui.theme.DriftTheme
+import kotlinx.coroutines.launch
+
+@Composable
+fun DriftAppRoot(
+    repo: DriftRepository,
+    onRequestNotificationPermission: () -> Unit,
+) {
+    val settings by repo.settings.collectAsState()
+    val recvState by repo.receiverState.collectAsState()
+    val pendingOffer by repo.pendingOffer.collectAsState()
+
+    var currentTab by rememberSaveable { mutableIntStateOf(0) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
+
+    LaunchedEffect(repo) {
+        repo.toastEvents.collect { msg ->
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(repo) {
+        repo.incomingTabEvents.collect { tab ->
+            currentTab = tab
+        }
+    }
+
+    val showToast: (String) -> Unit = { msg ->
+        coroutineScope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    DriftTheme(themeMode = settings.themeMode) {
+        Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            bottomBar = {
+                NavigationBar {
+                    NavigationBarItem(
+                        selected = currentTab == 0,
+                        onClick = { currentTab = 0 },
+                        icon = { Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = "发送") },
+                        label = { Text("发送") },
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == 1,
+                        onClick = { currentTab = 1 },
+                        icon = {
+                            BadgedBox(
+                                badge = {
+                                    if (recvState.lanRunning || recvState.tailcatRunning) {
+                                        Badge()
+                                    }
+                                },
+                            ) {
+                                Icon(Icons.Outlined.Download, contentDescription = "接收")
+                            }
+                        },
+                        label = { Text("接收") },
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == 2,
+                        onClick = { currentTab = 2 },
+                        icon = { Icon(Icons.Outlined.Settings, contentDescription = "设置") },
+                        label = { Text("设置") },
+                    )
+                }
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                when (currentTab) {
+                    0 -> SendScreen(
+                        repo = repo,
+                        onRequestNotificationPermission = onRequestNotificationPermission,
+                    )
+                    1 -> ReceiveScreen(
+                        repo = repo,
+                        onRequestNotificationPermission = onRequestNotificationPermission,
+                        onShowToast = showToast,
+                    )
+                    else -> SettingsScreen(
+                        repo = repo,
+                        onShowToast = showToast,
+                    )
+                }
+            }
+        }
+
+        pendingOffer?.let { offer ->
+            OfferApprovalDialog(
+                offer = offer,
+                onAccept = { repo.respondOffer(offer.offerId, true) },
+                onReject = { repo.respondOffer(offer.offerId, false) },
+            )
+        }
+    }
+}

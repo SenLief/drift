@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,7 +23,9 @@ import (
 	"github.com/drift/drift/internal/mcpserver"
 	"github.com/drift/drift/internal/remote"
 	"github.com/drift/drift/internal/syncer"
+	"github.com/drift/drift/internal/syncrpc"
 	"github.com/drift/drift/internal/tunnel"
+	"github.com/drift/drift/internal/version"
 	"github.com/drift/drift/internal/watcher"
 	"github.com/spf13/cobra"
 )
@@ -34,11 +39,43 @@ func main() {
 	defer remote.ClosePool()
 
 	var cfgPath string
+	var profileDir string
+	var stopProfile func()
+
 	root := &cobra.Command{
-		Use:   "drift",
-		Short: "Drift - Pure-Go P2P file sync, auto-sync drive & LAN/cross-network drop",
+		Use:     "drift",
+		Short:   "Drift - Pure-Go P2P file sync, auto-sync drive & LAN/cross-network drop",
+		Version: version.Full(),
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			if !cmd.Flags().Changed("profile") {
+				return nil
+			}
+			dir := strings.TrimSpace(profileDir)
+			if dir == "" {
+				dir = "profiles"
+			}
+			stop, err := startProfiling(dir, cmd.Name())
+			if err != nil {
+				return err
+			}
+			stopProfile = stop
+			return nil
+		},
 	}
 	root.PersistentFlags().StringVarP(&cfgPath, "config", "c", config.DefaultConfigPath(), "path to drift.yaml")
+	root.PersistentFlags().StringVar(&profileDir, "profile", "", "write CPU and heap pprof profiles to directory (default ./profiles when passed without value)")
+	if f := root.PersistentFlags().Lookup("profile"); f != nil {
+		f.NoOptDefVal = "profiles"
+	}
+
+	versionCmd := &cobra.Command{
+		Use:   "version",
+		Short: "Print the Drift version",
+		Run: func(cmd *cobra.Command, args []string) {
+			fmt.Printf("drift %s\n", version.Full())
+		},
+	}
+	root.AddCommand(versionCmd)
 
 	var forceInit bool
 	initCmd := &cobra.Command{
@@ -78,6 +115,10 @@ func main() {
 			defer stop()
 
 			extraTCP := map[uint16]func(net.Conn){}
+			syncRPCLn := drop.NewChanListener()
+			syncRPCSrv := syncrpc.NewServer(cfg.Server.DataDir, syncrpc.AccessRW)
+			extraTCP[syncrpc.VirtualPort] = syncRPCLn.Enqueue
+
 			var dropLn *drop.ChanListener
 			var rec *drop.Receiver
 			if !disableDrop {
@@ -108,6 +149,7 @@ func main() {
 				ExtraTCP:     extraTCP,
 			})
 			if err != nil {
+				_ = syncRPCLn.Close()
 				if dropLn != nil {
 					_ = dropLn.Close()
 				}
@@ -115,6 +157,11 @@ func main() {
 			}
 
 			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = syncRPCSrv.Serve(syncRPCLn)
+			}()
 			if rec != nil && dropLn != nil {
 				wg.Add(1)
 				go func() {
@@ -123,7 +170,7 @@ func main() {
 				}()
 			}
 
-			fmt.Println("Drift SFTP Server listening.")
+			fmt.Printf("Drift SFTP Server %s listening.\n", version.Full())
 			fmt.Println("Node Public Key:", srv.PubKey.String())
 			fmt.Println("Tailcat Address:", srv.Addr)
 			if !disableDrop {
@@ -131,11 +178,13 @@ func main() {
 			}
 			<-ctx.Done()
 
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = syncRPCSrv.Shutdown(shutCtx)
 			if rec != nil {
-				shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				_ = rec.Shutdown(shutCtx)
-				cancel()
 			}
+			cancel()
+			_ = syncRPCLn.Close()
 			if dropLn != nil {
 				_ = dropLn.Close()
 			}
@@ -171,14 +220,17 @@ func main() {
 	pullCmd.Flags().BoolVar(&forcePull, "force", false, "overwrite newer local files without warning")
 	root.AddCommand(pullCmd)
 
-	root.AddCommand(&cobra.Command{
+	var forceDrive bool
+	driveCmd := &cobra.Command{
 		Use:   "drive <project>",
 		Short: "Run a single 3-way bidirectional sync drive pass",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runManualSync(cfgPath, args[0], "drive", false)
+			return runManualSync(cfgPath, args[0], "drive", forceDrive)
 		},
-	})
+	}
+	driveCmd.Flags().BoolVar(&forceDrive, "force", false, "bypass mass-delete or missing-remote-root safety guard")
+	root.AddCommand(driveCmd)
 
 	root.AddCommand(&cobra.Command{
 		Use:   "daemon",
@@ -450,15 +502,62 @@ func main() {
 	})
 	root.AddCommand(mcpCmd)
 
-	if err := root.Execute(); err != nil {
+	err := root.Execute()
+	if stopProfile != nil {
+		stopProfile()
+	}
+	if err != nil {
 		os.Exit(1)
 	}
+}
+
+func startProfiling(dir, cmdName string) (func(), error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("create profile dir %q: %w", dir, err)
+	}
+	ts := time.Now().Format("20060102-150405")
+	safeCmd := strings.NewReplacer(" ", "_", "/", "_").Replace(cmdName)
+	if safeCmd == "" {
+		safeCmd = "drift"
+	}
+	cpuPath := filepath.Join(dir, fmt.Sprintf("cpu-%s-%s.pprof", safeCmd, ts))
+	heapPath := filepath.Join(dir, fmt.Sprintf("heap-%s-%s.pprof", safeCmd, ts))
+
+	cpuFile, err := os.Create(cpuPath)
+	if err != nil {
+		return nil, fmt.Errorf("create CPU profile %q: %w", cpuPath, err)
+	}
+	if err := pprof.StartCPUProfile(cpuFile); err != nil {
+		_ = cpuFile.Close()
+		return nil, fmt.Errorf("start CPU profile: %w", err)
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			pprof.StopCPUProfile()
+			_ = cpuFile.Close()
+			fmt.Fprintf(os.Stderr, "[profile] CPU  -> %s\n", cpuPath)
+
+			runtime.GC()
+			heapFile, err := os.Create(heapPath)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[profile] heap error: %v\n", err)
+				return
+			}
+			if err := pprof.WriteHeapProfile(heapFile); err != nil {
+				fmt.Fprintf(os.Stderr, "[profile] write heap error: %v\n", err)
+			}
+			_ = heapFile.Close()
+			fmt.Fprintf(os.Stderr, "[profile] Heap -> %s\n", heapPath)
+		})
+	}, nil
 }
 
 func runDriveWorker(ctx context.Context, cfg *config.Config, proj config.ProjectConfig) {
 	backoff := 2 * time.Second
 	for {
-		sess, err := remote.OpenProject(ctx, cfg, proj, false)
+		sess, err := remote.OpenProjectDrive(ctx, cfg, proj)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -482,11 +581,21 @@ func runDriveWorker(ctx context.Context, cfg *config.Config, proj config.Project
 				DeviceName:         cfg.DeviceName,
 				LocalDir:           proj.LocalPath,
 				RemoteFs:           sess.RemoteFs,
+				OpenRemoteFs:       sess.OpenRemoteFs,
+				RemoteSubpath:      proj.RemoteSubpath,
+				SyncRPC:            sess.SyncRPC,
 				IgnoreGit:          proj.IgnoreGit,
 				ExtraIgnores:       proj.ExtraIgnores,
 				Transfers:          cfg.Drive.Transfers,
 				Checkers:           cfg.Drive.Checkers,
 				MultiThreadStreams: cfg.Drive.MultiThreadStreams,
+				MaxDeleteRatio:     cfg.Drive.MaxDeleteRatio,
+				MaxDeleteCount:     cfg.Drive.MaxDeleteCount,
+				ConnSummary:        sess.ConnSummary,
+				ConnectRetries:     sess.ConnectRetries,
+				OnMetrics: func(m syncer.SyncMetrics) {
+					fmt.Printf("[%s] %s\n", proj.Name, m.String())
+				},
 			},
 			Debounce:     time.Duration(cfg.Drive.DebounceMs) * time.Millisecond,
 			PollInterval: time.Duration(cfg.Drive.PollIntervalSec) * time.Second,
@@ -523,7 +632,14 @@ func runManualSync(cfgPath, project, action string, force bool) error {
 	ctx, stop := signalContext()
 	defer stop()
 
-	sess, err := remote.OpenProject(ctx, cfg, *proj, action == "push")
+	var (
+		sess *remote.Session
+	)
+	if action == "drive" {
+		sess, err = remote.OpenProjectDrive(ctx, cfg, *proj)
+	} else {
+		sess, err = remote.OpenProject(ctx, cfg, *proj, action == "push")
+	}
 	if err != nil {
 		return err
 	}
@@ -534,6 +650,9 @@ func runManualSync(cfgPath, project, action string, force bool) error {
 		DeviceName:         cfg.DeviceName,
 		LocalDir:           proj.LocalPath,
 		RemoteFs:           sess.RemoteFs,
+		OpenRemoteFs:       sess.OpenRemoteFs,
+		RemoteSubpath:      proj.RemoteSubpath,
+		SyncRPC:            sess.SyncRPC,
 		SnapshotRoot:       sess.SnapFs,
 		IgnoreGit:          proj.IgnoreGit,
 		ExtraIgnores:       proj.ExtraIgnores,
@@ -541,6 +660,13 @@ func runManualSync(cfgPath, project, action string, force bool) error {
 		Transfers:          cfg.Drive.Transfers,
 		Checkers:           cfg.Drive.Checkers,
 		MultiThreadStreams: cfg.Drive.MultiThreadStreams,
+		MaxDeleteRatio:     cfg.Drive.MaxDeleteRatio,
+		MaxDeleteCount:     cfg.Drive.MaxDeleteCount,
+		ConnSummary:        sess.ConnSummary,
+		ConnectRetries:     sess.ConnectRetries,
+		OnMetrics: func(m syncer.SyncMetrics) {
+			fmt.Println(m.String())
+		},
 	}
 	switch action {
 	case "push":
