@@ -20,10 +20,13 @@ func isLinkUnsupportedErr(err error) bool {
 	if !errors.As(err, &errno) {
 		return false
 	}
+	// Note: on Linux ENOTSUP and EOPNOTSUPP share the same numeric value (95),
+	// whereas on Darwin they are distinct; compare with == instead of switch cases.
+	if errno == syscall.ENOTSUP || errno == syscall.EOPNOTSUPP {
+		return true
+	}
 	switch errno {
 	case syscall.EPERM,
-		syscall.ENOTSUP,
-		syscall.EOPNOTSUPP,
 		syscall.ENOSYS,
 		syscall.EXDEV,
 		syscall.EMLINK:
@@ -31,4 +34,11 @@ func isLinkUnsupportedErr(err error) bool {
 	default:
 		return false
 	}
+}
+
+func devInoOf(fi os.FileInfo) dirDevIno {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
+		return dirDevIno{dev: uint64(st.Dev), ino: uint64(st.Ino), ok: true}
+	}
+	return dirDevIno{}
 }

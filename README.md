@@ -50,6 +50,7 @@ Drift 专为多设备开发者、NAS 用户以及 AI 工作区 / 项目记忆同
 | **macOS (Apple Silicon / arm64)** | `drift-darwin-arm64.tar.xz` | `Drift-darwin-arm64.app.zip` / `Drift-darwin-arm64.app.tar.xz` |
 | **Windows (x64 / amd64)** | `drift-windows-amd64.zip` | `drift-gui-windows-amd64.zip` |
 | **Linux (x64 / amd64)** | `drift-linux-amd64.tar.xz` | `drift-gui-linux-amd64.tar.xz` |
+| **Android (arm64-v8a)** | - | `DriftDrop-android-arm64.apk`（仅快传） |
 
 > macOS 首次打开未公证的 `.app` 时，如遇系统提示，可在「系统设置 → 隐私与安全性」中点击“仍要打开”，或执行 `xattr -dr com.apple.quarantine /Applications/Drift.app`。
 

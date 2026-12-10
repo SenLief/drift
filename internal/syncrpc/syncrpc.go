@@ -19,7 +19,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -414,13 +413,6 @@ type dirDevIno struct {
 	dev uint64
 	ino uint64
 	ok  bool
-}
-
-func devInoOf(fi os.FileInfo) dirDevIno {
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
-		return dirDevIno{dev: uint64(st.Dev), ino: uint64(st.Ino), ok: true}
-	}
-	return dirDevIno{}
 }
 
 // isInternalPrunedDir prunes ONLY deterministic internal metadata directories

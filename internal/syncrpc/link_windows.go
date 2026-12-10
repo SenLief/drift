@@ -35,3 +35,7 @@ func isLinkUnsupportedErr(err error) bool {
 		return false
 	}
 }
+
+func devInoOf(_ os.FileInfo) dirDevIno {
+	return dirDevIno{}
+}
