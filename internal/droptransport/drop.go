@@ -48,6 +48,7 @@ type PeerCheckOutcome struct {
 	Status         string        // "online", "unpaired", or "offline"
 	ActiveURL      string        // optimal endpoint to use for transfer
 	RouteKind      string        // "lan" or "tailcat"
+	ConnSummary    string        // live path summary, e.g. "局域网直连 (2ms)", "P2P 直连 ...", "DERP-hkg 中继 (45ms)"
 	Latency        time.Duration
 	PeerName       string
 	PeerLANURL     string
@@ -55,11 +56,12 @@ type PeerCheckOutcome struct {
 }
 
 type dialedDrop struct {
-	client     *http.Client
-	baseURL    string
-	reused     bool
-	invalidate func()
-	cleanup    func()
+	client      *http.Client
+	baseURL     string
+	reused      bool
+	connSummary string
+	invalidate  func()
+	cleanup     func()
 }
 
 func dialDrop(ctx context.Context, keyFile, targetURL string, timeout time.Duration) (*dialedDrop, error) {
@@ -83,10 +85,11 @@ func dialDrop(ctx context.Context, keyFile, targetURL string, timeout time.Durat
 			},
 		}
 		return &dialedDrop{
-			client:     &http.Client{Timeout: timeout, Transport: tr},
-			baseURL:    "http://tailcat.local",
-			reused:     lease.Reused,
-			invalidate: lease.Invalidate,
+			client:      &http.Client{Timeout: timeout, Transport: tr},
+			baseURL:     "http://tailcat.local",
+			reused:      lease.Reused,
+			connSummary: lease.ConnSummary,
+			invalidate:  lease.Invalidate,
 			cleanup: func() {
 				tr.CloseIdleConnections()
 				lease.Release()
@@ -100,10 +103,11 @@ func dialDrop(ctx context.Context, keyFile, targetURL string, timeout time.Durat
 		ForceAttemptHTTP2:     false,
 	}
 	return &dialedDrop{
-		client:     &http.Client{Timeout: timeout, Transport: tr},
-		baseURL:    destURL,
-		invalidate: func() {},
-		cleanup:    tr.CloseIdleConnections,
+		client:      &http.Client{Timeout: timeout, Transport: tr},
+		baseURL:     destURL,
+		connSummary: "局域网直连",
+		invalidate:  func() {},
+		cleanup:     tr.CloseIdleConnections,
 	}, nil
 }
 
@@ -193,11 +197,13 @@ func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, 
 					return PeerCheckOutcome{Status: PeerStatusUnpaired, ActiveURL: lanAddr, RouteKind: "lan"}
 				}
 				if cerr == nil {
+					lat := time.Since(start)
 					return PeerCheckOutcome{
 						Status:         PeerStatusOnline,
 						ActiveURL:      lanAddr,
 						RouteKind:      "lan",
-						Latency:        time.Since(start),
+						ConnSummary:    fmt.Sprintf("局域网直连 (%dms)", lat.Milliseconds()),
+						Latency:        lat,
 						PeerName:       res.DeviceName,
 						PeerLANURL:     res.LANURL,
 						PeerTailcatURL: res.TailcatURL,
@@ -209,10 +215,11 @@ func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, 
 		} else {
 			if ok, lat := probeTCP(ctx, lanAddr, 900*time.Millisecond); ok {
 				return PeerCheckOutcome{
-					Status:    PeerStatusOnline,
-					ActiveURL: lanAddr,
-					RouteKind: "lan",
-					Latency:   lat,
+					Status:      PeerStatusOnline,
+					ActiveURL:   lanAddr,
+					RouteKind:   "lan",
+					ConnSummary: fmt.Sprintf("局域网直连 (%dms)", lat.Milliseconds()),
+					Latency:     lat,
 				}
 			}
 		}
@@ -246,10 +253,15 @@ func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, 
 					}
 					return PeerCheckOutcome{Status: PeerStatusOffline}, false
 				}
+				cs := ProbeTailcatConnSummary(tcCtx, keyFile, tcAddr)
+				if cs == "" {
+					cs = d.connSummary
+				}
 				return PeerCheckOutcome{
 					Status:         PeerStatusOnline,
 					ActiveURL:      tcAddr,
 					RouteKind:      "tailcat",
+					ConnSummary:    cs,
 					Latency:        time.Since(start),
 					PeerName:       res.DeviceName,
 					PeerLANURL:     res.LANURL,
@@ -264,11 +276,13 @@ func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, 
 		}
 
 		if ok, lat := ProbePeer(ctx, keyFile, tcAddr); ok {
+			cs := ProbeTailcatConnSummary(ctx, keyFile, tcAddr)
 			return PeerCheckOutcome{
-				Status:    PeerStatusOnline,
-				ActiveURL: tcAddr,
-				RouteKind: "tailcat",
-				Latency:   lat,
+				Status:      PeerStatusOnline,
+				ActiveURL:   tcAddr,
+				RouteKind:   "tailcat",
+				ConnSummary: cs,
+				Latency:     lat,
 			}
 		}
 	}
@@ -314,25 +328,31 @@ func SendText(ctx context.Context, keyFile, deviceName, targetURL, text string) 
 
 // SendTextOptions configures a Drop text transfer with optional dual-path routing & pre-send verification.
 type SendTextOptions struct {
-	KeyFile     string
-	DeviceName  string
-	TargetURL   string
-	LANAddr     string
-	TailcatAddr string
-	PairToken   string
-	Self        SelfAnnounce
-	Text        string
+	KeyFile         string
+	DeviceName      string
+	TargetURL       string
+	LANAddr         string
+	TailcatAddr     string
+	PairToken       string
+	Self            SelfAnnounce
+	Text            string
+	OnRouteResolved func(PeerCheckOutcome)
 }
 
 // SendTextWithRoute verifies reachability/pairing and picks LAN fast-path or Tailcat P2P before sending text.
 func SendTextWithRoute(ctx context.Context, opts SendTextOptions) error {
 	targetURL := opts.TargetURL
+	resolved := false
 	if opts.LANAddr != "" || opts.TailcatAddr != "" {
 		outcome := ResolveAndVerifyPeer(ctx, opts.KeyFile, PeerRoute{
 			LANAddr:     opts.LANAddr,
 			TailcatAddr: opts.TailcatAddr,
 			PairToken:   opts.PairToken,
 		}, opts.Self)
+		if opts.OnRouteResolved != nil {
+			opts.OnRouteResolved(outcome)
+		}
+		resolved = true
 		switch outcome.Status {
 		case PeerStatusUnpaired:
 			return drop.ErrUnpaired
@@ -349,6 +369,18 @@ func SendTextWithRoute(ctx context.Context, opts SendTextOptions) error {
 			return false, err
 		}
 		defer d.cleanup()
+		if !resolved && opts.OnRouteResolved != nil {
+			rk := "lan"
+			if strings.HasPrefix(NormalizeAddr(targetURL), "tailcat://") {
+				rk = "tailcat"
+			}
+			opts.OnRouteResolved(PeerCheckOutcome{
+				Status:      PeerStatusOnline,
+				ActiveURL:   targetURL,
+				RouteKind:   rk,
+				ConnSummary: d.connSummary,
+			})
+		}
 		err = drop.SendTextWithToken(ctx, d.client, d.baseURL, opts.DeviceName, opts.Text, opts.PairToken)
 		if err != nil && d.reused && ctx.Err() == nil && !errors.Is(err, drop.ErrUnpaired) && !strings.Contains(err.Error(), "drop rejected:") {
 			d.invalidate()
@@ -390,18 +422,19 @@ func ProbePeer(ctx context.Context, keyFile, targetURL string) (bool, time.Durat
 
 // SendFilesOptions configures a Drop file transfer over LAN HTTP or Tailcat P2P.
 type SendFilesOptions struct {
-	KeyFile     string
-	DeviceName  string
-	TargetURL   string
-	LANAddr     string
-	TailcatAddr string
-	PairToken   string
-	Self        SelfAnnounce
-	PeerName    string
-	Paths       []string
-	Sources     []drop.SendSource
-	Pause       *drop.PauseController
-	OnProgress  func(drop.TransferProgress)
+	KeyFile         string
+	DeviceName      string
+	TargetURL       string
+	LANAddr         string
+	TailcatAddr     string
+	PairToken       string
+	Self            SelfAnnounce
+	PeerName        string
+	Paths           []string
+	Sources         []drop.SendSource
+	Pause           *drop.PauseController
+	OnProgress      func(drop.TransferProgress)
+	OnRouteResolved func(PeerCheckOutcome)
 }
 
 // SendFiles sends files, folders, or custom sources with live progress and pause/resume support.
@@ -409,12 +442,17 @@ type SendFilesOptions struct {
 // the optimal route (LAN fast-path -> Tailcat fallback).
 func SendFiles(ctx context.Context, opts SendFilesOptions) error {
 	targetURL := opts.TargetURL
+	resolved := false
 	if opts.LANAddr != "" || opts.TailcatAddr != "" {
 		outcome := ResolveAndVerifyPeer(ctx, opts.KeyFile, PeerRoute{
 			LANAddr:     opts.LANAddr,
 			TailcatAddr: opts.TailcatAddr,
 			PairToken:   opts.PairToken,
 		}, opts.Self)
+		if opts.OnRouteResolved != nil {
+			opts.OnRouteResolved(outcome)
+		}
+		resolved = true
 		switch outcome.Status {
 		case PeerStatusUnpaired:
 			return drop.ErrUnpaired
@@ -431,6 +469,18 @@ func SendFiles(ctx context.Context, opts SendFilesOptions) error {
 			return false, err
 		}
 		defer d.cleanup()
+		if !resolved && opts.OnRouteResolved != nil {
+			rk := "lan"
+			if strings.HasPrefix(NormalizeAddr(targetURL), "tailcat://") {
+				rk = "tailcat"
+			}
+			opts.OnRouteResolved(PeerCheckOutcome{
+				Status:      PeerStatusOnline,
+				ActiveURL:   targetURL,
+				RouteKind:   rk,
+				ConnSummary: d.connSummary,
+			})
+		}
 		var madeProgress atomic.Bool
 		err = drop.SendWithOptions(ctx, drop.SendOptions{
 			Client:     d.client,

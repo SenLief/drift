@@ -514,6 +514,8 @@ private fun PeerRowCard(
                     when {
                         peer.unpaired -> StatusPill("配对失效 · 点此重扫", extra.pillRedBg, extra.pillRedFg)
                         peer.online && peer.routeKind == "lan" -> StatusPill("局域网直连", extra.pillGreenBg, extra.pillGreenFg)
+                        peer.online && peer.connSummary.startsWith("P2P") -> StatusPill("P2P 直连", extra.pillGreenBg, extra.pillGreenFg)
+                        peer.online && (peer.connSummary.contains("DERP") || peer.connSummary.contains("中继")) -> StatusPill(peer.connSummary.substringBefore(" ("), extra.pillGrayBg, extra.pillGrayFg)
                         peer.online && peer.routeKind == "tailcat" -> StatusPill("跨网 P2P", extra.pillBlueBg, extra.pillBlueFg)
                         peer.isTailcat && peer.isLan -> StatusPill("智能双路", extra.pillGrayBg, extra.pillGrayFg)
                         peer.isTailcat -> StatusPill("跨网", extra.pillGrayBg, extra.pillGrayFg)

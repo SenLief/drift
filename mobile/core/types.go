@@ -160,11 +160,14 @@ type SendFilesRequest struct {
 
 // TargetResult reports per-recipient send outcome.
 type TargetResult struct {
-	Name     string `json:"name"`
-	Addr     string `json:"addr"`
-	OK       bool   `json:"ok"`
-	Unpaired bool   `json:"unpaired,omitempty"`
-	Error    string `json:"error,omitempty"`
+	Name        string `json:"name"`
+	Addr        string `json:"addr"`
+	OK          bool   `json:"ok"`
+	Unpaired    bool   `json:"unpaired,omitempty"`
+	RouteKind   string `json:"route_kind,omitempty"`
+	ConnSummary string `json:"conn_summary,omitempty"`
+	LatencyMs   int64  `json:"latency_ms,omitempty"`
+	Error       string `json:"error,omitempty"`
 }
 
 // PairedPeerDTO represents one unified saved device (LAN fast-path + Tailcat primary + mutual PairToken).
@@ -182,6 +185,7 @@ type VerifyPeerResult struct {
 	Key         string `json:"key"`
 	Status      string `json:"status"` // "online", "unpaired", or "offline"
 	RouteKind   string `json:"route_kind,omitempty"`
+	ConnSummary string `json:"conn_summary,omitempty"`
 	LatencyMs   int64  `json:"latency_ms"`
 	Name        string `json:"name,omitempty"`
 	LANAddr     string `json:"lan_addr,omitempty"`

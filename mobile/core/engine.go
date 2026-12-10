@@ -843,6 +843,7 @@ func (e *Engine) VerifyPeers(peersJSON string) (string, error) {
 			Key:         key,
 			Status:      out.Status,
 			RouteKind:   out.RouteKind,
+			ConnSummary: out.ConnSummary,
 			LatencyMs:   out.Latency.Milliseconds(),
 			Name:        out.PeerName,
 			LANAddr:     out.PeerLANURL,
@@ -1317,6 +1318,7 @@ func (e *Engine) SendText(targetsJSON string, text string) (string, error) {
 			}
 			ctx, cancel := context.WithTimeout(e.bgCtx, 35*time.Second)
 			defer cancel()
+			var resolvedRoute droptransport.PeerCheckOutcome
 			err := e.sendTextFn(ctx, droptransport.SendTextOptions{
 				KeyFile:     e.keyFile,
 				DeviceName:  cfg.DeviceName,
@@ -1326,12 +1328,18 @@ func (e *Engine) SendText(targetsJSON string, text string) (string, error) {
 				PairToken:   strings.TrimSpace(t.PairToken),
 				Self:        self,
 				Text:        text,
+				OnRouteResolved: func(out droptransport.PeerCheckOutcome) {
+					resolvedRoute = out
+				},
 			})
 			res := TargetResult{
-				Name:     name,
-				Addr:     addr,
-				OK:       err == nil,
-				Unpaired: errors.Is(err, drop.ErrUnpaired),
+				Name:        name,
+				Addr:        addr,
+				OK:          err == nil,
+				Unpaired:    errors.Is(err, drop.ErrUnpaired),
+				RouteKind:   resolvedRoute.RouteKind,
+				ConnSummary: resolvedRoute.ConnSummary,
+				LatencyMs:   resolvedRoute.Latency.Milliseconds(),
 			}
 			if err != nil {
 				if res.Unpaired {
@@ -1461,6 +1469,7 @@ func (e *Engine) StartSendFiles(reqJSON string) (string, error) {
 			wg.Add(1)
 			go func(idx int, t SendTarget) {
 				defer wg.Done()
+				var resolvedRoute droptransport.PeerCheckOutcome
 				err := e.sendFilesFn(taskCtx, droptransport.SendFilesOptions{
 					KeyFile:     e.keyFile,
 					DeviceName:  cfg.DeviceName,
@@ -1473,6 +1482,9 @@ func (e *Engine) StartSendFiles(reqJSON string) (string, error) {
 					Paths:       paths,
 					Sources:     sources,
 					Pause:       pauseCtrl,
+					OnRouteResolved: func(out droptransport.PeerCheckOutcome) {
+						resolvedRoute = out
+					},
 					OnProgress: func(p drop.TransferProgress) {
 						e.emitProgress(ProgressEvent{
 							TaskID:     taskID,
@@ -1491,8 +1503,11 @@ func (e *Engine) StartSendFiles(reqJSON string) (string, error) {
 					},
 				})
 				res := TargetResult{
-					Name:     t.Name,
-					Addr:     t.Addr,
+					Name:        t.Name,
+					Addr:        t.Addr,
+					RouteKind:   resolvedRoute.RouteKind,
+					ConnSummary: resolvedRoute.ConnSummary,
+					LatencyMs:   resolvedRoute.Latency.Milliseconds(),
 					OK:       err == nil,
 					Unpaired: errors.Is(err, drop.ErrUnpaired),
 				}

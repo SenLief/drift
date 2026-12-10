@@ -132,6 +132,9 @@ data class TargetResultDto(
     val addr: String = "",
     val ok: Boolean = false,
     val unpaired: Boolean = false,
+    @SerialName("route_kind") val routeKind: String = "",
+    @SerialName("conn_summary") val connSummary: String = "",
+    @SerialName("latency_ms") val latencyMs: Long = 0L,
     val error: String = "",
 )
 
@@ -150,6 +153,7 @@ data class VerifyPeerResultDto(
     val key: String = "",
     val status: String = "offline", // "online", "unpaired", or "offline"
     @SerialName("route_kind") val routeKind: String = "",
+    @SerialName("conn_summary") val connSummary: String = "",
     @SerialName("latency_ms") val latencyMs: Long = 0L,
     val name: String = "",
     @SerialName("lan_addr") val lanAddr: String = "",
@@ -238,6 +242,7 @@ data class PeerPresence(
     val online: Boolean = false,
     val unpaired: Boolean = false,
     val routeKind: String = "", // "lan" or "tailcat"
+    val connSummary: String = "",
     val latencyMs: Long = 0L,
 )
 
@@ -255,6 +260,7 @@ data class UnifiedPeer(
     val unpaired: Boolean = false,
     val checked: Boolean,
     val routeKind: String = "",
+    val connSummary: String = "",
     val latencyMs: Long,
 )
 

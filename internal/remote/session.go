@@ -96,12 +96,13 @@ func openProjectInternal(ctx context.Context, cfg *config.Config, proj config.Pr
 
 		idleTimeout := time.Duration(cfg.Drive.SFTPIdleTimeoutSec) * time.Second
 		target := syncer.SFTPTarget{
-			RemoteName:    "remote",
-			HostPort:      fwd.Addr(),
-			User:          cfg.Server.SSHUser,
-			SSHPrivateKey: cfg.Server.SSHKeyFile,
-			RemotePath:    proj.RemoteSubpath,
-			IdleTimeout:   idleTimeout,
+			RemoteName:               "remote",
+			HostPort:                 fwd.Addr(),
+			User:                     cfg.Server.SSHUser,
+			SSHPrivateKey:            cfg.Server.SSHKeyFile,
+			RemotePath:               proj.RemoteSubpath,
+			IdleTimeout:              idleTimeout,
+			DisableMultithreadUpload: true,
 		}
 		rpcClient := syncrpc.NewClient(syncrpc.ClientOptions{
 			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {

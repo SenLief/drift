@@ -42,7 +42,11 @@ type SFTPTarget struct {
 	SSHPrivateKey            string
 	RemotePath               string
 	IdleTimeout              time.Duration
+	// DisableMultithreadUpload is kept for compatibility; OpenSFTPFs now disables
+	// multithread_upload by default (P1 Variant 1: sftp.File.ReadFrom streaming)
+	// unless EnableMultithreadUpload is explicitly set (e.g. for A/B benchmarks).
 	DisableMultithreadUpload bool
+	EnableMultithreadUpload  bool
 }
 
 // SyncProgress reports live transfer progress for Push, Pull, and DriveSync.
@@ -139,10 +143,13 @@ func OpenSFTPFs(ctx context.Context, target SFTPTarget) (fs.Fs, error) {
 		"chunk_size":         "32k",
 		"concurrency":        "64",
 		"idle_timeout":       idleTimeout,
-		"multithread_upload": "true",
+		// P1 Variant 1: disable rclone multithread_upload by default so all SFTP
+		// uploads use sftp.File.ReadFrom's pipelined window over one SFTP session
+		// instead of spawning 4 parallel SSH sessions inside Tailcat's netstack.
+		"multithread_upload": "false",
 	}
-	if target.DisableMultithreadUpload {
-		m["multithread_upload"] = "false"
+	if target.EnableMultithreadUpload && !target.DisableMultithreadUpload {
+		m["multithread_upload"] = "true"
 	}
 	if target.SSHPrivateKey != "" {
 		m["key_file"] = target.SSHPrivateKey

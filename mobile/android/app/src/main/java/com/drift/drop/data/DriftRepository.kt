@@ -311,6 +311,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
         if (unpairedTargets.isNotEmpty()) {
             markPeersUnpaired(unpairedTargets.map { it.addr })
         }
+        applySendRouteOutcomes(okTargets)
 
         if (okTargets.isNotEmpty()) {
             val count = _pendingFiles.value.size
@@ -475,6 +476,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
                                 online = v.status == "online",
                                 unpaired = v.status == "unpaired",
                                 routeKind = v.routeKind,
+                                connSummary = v.connSummary,
                                 latencyMs = v.latencyMs,
                             )
                             if (v.status == "online") {
@@ -630,6 +632,28 @@ class DriftRepository(private val appContext: Context) : EventListener {
         _selectedTargets.value = nextSelected
     }
 
+    private fun applySendRouteOutcomes(results: List<TargetResultDto>) {
+        if (results.isEmpty()) return
+        val nextStatus = _peerStatus.value.toMutableMap()
+        var changed = false
+        for (r in results) {
+            if (r.addr.isBlank() || (r.routeKind.isBlank() && r.connSummary.isBlank())) continue
+            val prev = nextStatus[r.addr]
+            nextStatus[r.addr] = PeerPresence(
+                checked = true,
+                online = true,
+                unpaired = false,
+                routeKind = r.routeKind.ifBlank { prev?.routeKind ?: "" },
+                connSummary = r.connSummary.ifBlank { prev?.connSummary ?: "" },
+                latencyMs = if (r.latencyMs > 0L) r.latencyMs else (prev?.latencyMs ?: 0L),
+            )
+            changed = true
+        }
+        if (changed) {
+            _peerStatus.value = nextStatus
+        }
+    }
+
     private fun verifySinglePeer(sp: SavedPeer) {
         val eng = engine ?: return
         scope.launch {
@@ -650,6 +674,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
                     online = first.status == "online",
                     unpaired = first.status == "unpaired",
                     routeKind = first.routeKind,
+                    connSummary = first.connSummary,
                     latencyMs = first.latencyMs,
                 )
                 _peerStatus.value = next
@@ -811,6 +836,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
                 if (unpaired.isNotEmpty()) {
                     markPeersUnpaired(unpaired.map { it.addr })
                 }
+                applySendRouteOutcomes(ok)
 
                 if (ok.isNotEmpty()) {
                     appendHistory(
@@ -947,6 +973,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
                 unpaired = unpaired,
                 checked = st?.checked == true || matchedLan != null,
                 routeKind = routeKind,
+                connSummary = st?.connSummary ?: "",
                 latencyMs = st?.latencyMs ?: 0L,
             )
         }

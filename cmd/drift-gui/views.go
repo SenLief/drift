@@ -854,6 +854,12 @@ func (a *agsyncApp) dropPage() {
 							ui.Text("配对已失效 · 需重新扫码").Style(pillRed)
 						case p.Online && (p.RouteKind == "lan" || (p.RouteKind == "" && p.IsLAN && !p.IsTailcat)):
 							ui.Text("局域网直连 · 在线").Style(pillGreen)
+						case p.Online && p.ConnSummary != "":
+							if strings.HasPrefix(p.ConnSummary, "P2P") {
+								ui.Text(p.ConnSummary).Style(pillGreen)
+							} else {
+								ui.Text(p.ConnSummary).Style(pillGray)
+							}
 						case p.Online && (p.RouteKind == "tailcat" || p.IsTailcat):
 							ui.Text("跨网 P2P · 在线").Style(pillBlue)
 						case p.Online:

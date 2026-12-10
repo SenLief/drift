@@ -82,6 +82,50 @@ func probeConnSummary(ctx context.Context, cli *tailcat.Client, fallback string)
 	return fallback
 }
 
+// LiveConnSummary returns the latest recorded connection path summary
+// ("P2P 直连 ..." or "DERP-xxx 中继 ...") for an active pooled Tailcat tunnel,
+// without performing network I/O.
+func LiveConnSummary(keyFile, remoteAddr string) string {
+	key := poolKey{
+		keyFile:    filepath.Clean(strings.TrimSpace(keyFile)),
+		remoteAddr: strings.TrimPrefix(strings.TrimSpace(remoteAddr), "tailcat://"),
+	}
+	clientPoolMu.Lock()
+	defer clientPoolMu.Unlock()
+	if ent, ok := clientPool[key]; ok && !ent.closed && !ent.evicted {
+		return ent.connSummary
+	}
+	return ""
+}
+
+// ProbeTailcatConnSummary runs a fresh bounded DiscoPing on an existing pooled
+// Tailcat tunnel to detect live P2P <-> DERP path switches, updates the pool's
+// cached summary, and returns the latest summary.
+func ProbeTailcatConnSummary(ctx context.Context, keyFile, remoteAddr string) string {
+	key := poolKey{
+		keyFile:    filepath.Clean(strings.TrimSpace(keyFile)),
+		remoteAddr: strings.TrimPrefix(strings.TrimSpace(remoteAddr), "tailcat://"),
+	}
+	clientPoolMu.Lock()
+	ent, ok := clientPool[key]
+	if !ok || ent.closed || ent.evicted {
+		clientPoolMu.Unlock()
+		return ""
+	}
+	cli, cur := ent.cli, ent.connSummary
+	clientPoolMu.Unlock()
+
+	refreshed := probeConnSummary(ctx, cli, cur)
+	if refreshed != "" && refreshed != cur {
+		clientPoolMu.Lock()
+		if !ent.closed {
+			ent.connSummary = refreshed
+		}
+		clientPoolMu.Unlock()
+	}
+	return refreshed
+}
+
 // AcquireTailcat returns a shared, pre-warmed tailcat.Client for (keyFile, remoteAddr).
 // Sharing one WireGuard/netstack engine across concurrent callers dramatically cuts RSS,
 // prevents DERP same-key collisions, and keeps P2P connections warm.

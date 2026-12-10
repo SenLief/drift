@@ -290,6 +290,7 @@ func (h *tailcatSFTPHarness) openFsWithTarget(tb testing.TB, ctx context.Context
 		User:                     "drift",
 		RemotePath:               remoteSubpath,
 		DisableMultithreadUpload: disableMT,
+		EnableMultithreadUpload:  !disableMT,
 	})
 	if err != nil {
 		_ = fwd.Close()

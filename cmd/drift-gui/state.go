@@ -148,11 +148,12 @@ func projectCardKey(p config.ProjectConfig) string {
 }
 
 type peerPresence struct {
-	Checked   bool
-	Online    bool
-	Unpaired  bool
-	RouteKind string // "lan" or "tailcat"
-	Latency   time.Duration
+	Checked     bool
+	Online      bool
+	Unpaired    bool
+	RouteKind   string // "lan" or "tailcat"
+	ConnSummary string // live path summary ("局域网直连 ...", "P2P 直连 ...", "DERP-xxx 中继 ...")
+	Latency     time.Duration
 }
 
 type unifiedDropPeer struct {
@@ -170,11 +171,12 @@ type unifiedDropPeer struct {
 	Unpaired    bool
 	Checked     bool
 	RouteKind   string
+	ConnSummary string
 	LatencyMs   int64
 }
 
 func unifiedPeerKey(p unifiedDropPeer) string {
-	return fmt.Sprintf("%s|%s|%t|%t|%t|%t|%s|%d", p.Key, p.Name, p.Online, p.Unpaired, p.Checked, p.IsSaved, p.RouteKind, p.LatencyMs)
+	return fmt.Sprintf("%s|%s|%t|%t|%t|%t|%s|%s|%d", p.Key, p.Name, p.Online, p.Unpaired, p.Checked, p.IsSaved, p.RouteKind, p.ConnSummary, p.LatencyMs)
 }
 
 func truncateMiddle(s string, maxLen int) string {
@@ -2401,6 +2403,7 @@ func buildUnifiedDropPeers(saved []config.SavedPeer, lanPeers []drop.PeerInfo, s
 			item.Online = st.Online && !st.Unpaired
 			item.Unpaired = st.Unpaired
 			item.RouteKind = st.RouteKind
+			item.ConnSummary = st.ConnSummary
 			item.LatencyMs = st.Latency.Milliseconds()
 		}
 		if lan != "" {
@@ -2564,11 +2567,12 @@ func (a *agsyncApp) refreshDropPeers() {
 				}, selfAnn)
 				mu.Lock()
 				probed[primary] = peerPresence{
-					Checked:   true,
-					Online:    out.Status == droptransport.PeerStatusOnline,
-					Unpaired:  out.Status == droptransport.PeerStatusUnpaired,
-					RouteKind: out.RouteKind,
-					Latency:   out.Latency,
+					Checked:     true,
+					Online:      out.Status == droptransport.PeerStatusOnline,
+					Unpaired:    out.Status == droptransport.PeerStatusUnpaired,
+					RouteKind:   out.RouteKind,
+					ConnSummary: out.ConnSummary,
+					Latency:     out.Latency,
 				}
 				if out.Status == droptransport.PeerStatusOnline {
 					changed := false
@@ -2595,11 +2599,17 @@ func (a *agsyncApp) refreshDropPeers() {
 			}
 			ok, lat := a.probePeerFn(a.bgCtx, &cfgCopy, primary)
 			routeKind := "lan"
+			connSummary := ""
 			if strings.HasPrefix(primary, "tailcat://") {
 				routeKind = "tailcat"
+				if ok {
+					connSummary = droptransport.ProbeTailcatConnSummary(a.bgCtx, cfgCopy.Server.KeyFile, primary)
+				}
+			} else if ok {
+				connSummary = fmt.Sprintf("局域网直连 (%dms)", lat.Milliseconds())
 			}
 			mu.Lock()
-			probed[primary] = peerPresence{Checked: true, Online: ok, RouteKind: routeKind, Latency: lat}
+			probed[primary] = peerPresence{Checked: true, Online: ok, RouteKind: routeKind, ConnSummary: connSummary, Latency: lat}
 			mu.Unlock()
 		}
 
@@ -2979,6 +2989,7 @@ func (a *agsyncApp) sendPathsToTargets(paths []string, targets []unifiedDropPeer
 			}
 			var err error
 			if t.PairToken != "" || (t.LANAddr != "" && t.TailcatAddr != "") {
+				targetKey := t.Addr
 				err = droptransport.SendFiles(sendCtx, droptransport.SendFilesOptions{
 					KeyFile:     cfgCopy.Server.KeyFile,
 					DeviceName:  cfgCopy.DeviceName,
@@ -2991,6 +3002,11 @@ func (a *agsyncApp) sendPathsToTargets(paths []string, targets []unifiedDropPeer
 					Paths:       pathsCopy,
 					Pause:       pauseCtrl,
 					OnProgress:  progressFn,
+					OnRouteResolved: func(out droptransport.PeerCheckOutcome) {
+						a.runOnMain(func() {
+							a.applyPeerCheckOutcome(targetKey, out)
+						})
+					},
 				})
 			} else {
 				err = a.sendDropFn(sendCtx, &cfgCopy, t.Addr, peerLabel, pathsCopy, pauseCtrl, progressFn)
@@ -3077,6 +3093,25 @@ func (a *agsyncApp) markPeerUnpaired(addr string) {
 	a.pruneOfflineSelections()
 }
 
+func (a *agsyncApp) applyPeerCheckOutcome(primary string, out droptransport.PeerCheckOutcome) {
+	if primary == "" {
+		return
+	}
+	next := maps.Clone(a.peerStatus.Peek())
+	if next == nil {
+		next = make(map[string]peerPresence, 1)
+	}
+	next[primary] = peerPresence{
+		Checked:     true,
+		Online:      out.Status == droptransport.PeerStatusOnline,
+		Unpaired:    out.Status == droptransport.PeerStatusUnpaired,
+		RouteKind:   out.RouteKind,
+		ConnSummary: out.ConnSummary,
+		Latency:     out.Latency,
+	}
+	a.peerStatus.Set(next)
+}
+
 func (a *agsyncApp) appendDropHistory(item dropHistoryItem) {
 	if item.Time == "" {
 		item.Time = time.Now().Format("15:04:05")
@@ -3154,6 +3189,7 @@ func (a *agsyncApp) sendDropTextToTargets(text string, targets []unifiedDropPeer
 		defer a.bgWG.Done()
 		results := fanOutDropTargets(a.bgCtx, targetsCopy, func(tgt unifiedDropPeer) error {
 			if tgt.PairToken != "" || (tgt.LANAddr != "" && tgt.TailcatAddr != "") {
+				targetKey := tgt.Addr
 				return droptransport.SendTextWithRoute(a.bgCtx, droptransport.SendTextOptions{
 					KeyFile:     cfgCopy.Server.KeyFile,
 					DeviceName:  cfgCopy.DeviceName,
@@ -3163,6 +3199,11 @@ func (a *agsyncApp) sendDropTextToTargets(text string, targets []unifiedDropPeer
 					PairToken:   tgt.PairToken,
 					Self:        selfAnn,
 					Text:        textCopy,
+					OnRouteResolved: func(out droptransport.PeerCheckOutcome) {
+						a.runOnMain(func() {
+							a.applyPeerCheckOutcome(targetKey, out)
+						})
+					},
 				})
 			}
 			return a.sendDropTextFn(a.bgCtx, &cfgCopy, tgt.Addr, textCopy)
