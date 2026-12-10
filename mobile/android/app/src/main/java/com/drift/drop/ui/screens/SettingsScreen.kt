@@ -46,7 +46,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.drift.core.Driftcore
+import com.drift.core.driftcore.Driftcore
 import com.drift.drop.BuildConfig
 import com.drift.drop.data.DriftRepository
 import com.drift.drop.data.ThemeMode
