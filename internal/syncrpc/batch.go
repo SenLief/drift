@@ -78,6 +78,7 @@ type BatchFileResult struct {
 // BatchPutResponse is returned by POST /v1/sync/batch-put.
 type BatchPutResponse struct {
 	Results []BatchFileResult `json:"results"`
+	FsyncMS float64           `json:"fsync_ms,omitempty"`
 }
 
 // BatchGetRequest is sent to POST /v1/sync/batch-get.
@@ -256,6 +257,42 @@ func syncRootDir(root *os.Root, dir string) {
 	}
 	_ = f.Sync()
 	_ = f.Close()
+}
+
+func (s *Server) noLinkCacheKey(scanRoot *os.Root, subpath, parentDir string) string {
+	dir := parentDir
+	if dir == "" {
+		dir = "."
+	}
+	if fi, err := scanRoot.Stat(dir); err == nil {
+		if di := devInoOf(fi); di.ok {
+			return fmt.Sprintf("dev:%d", di.dev)
+		}
+	}
+	return "dir:" + s.DataDir + "/" + subpath + "/" + dir
+}
+
+func (s *Server) isHardlinkDisabled(key string) bool {
+	s.noLinkMu.RLock()
+	disabled := s.noLinkCache[key]
+	s.noLinkMu.RUnlock()
+	return disabled
+}
+
+func (s *Server) markHardlinkDisabled(key string) {
+	s.noLinkMu.Lock()
+	if s.noLinkCache == nil {
+		s.noLinkCache = make(map[string]bool)
+	}
+	s.noLinkCache[key] = true
+	s.noLinkMu.Unlock()
+}
+
+func (s *Server) doLink(root *os.Root, oldname, newname string) error {
+	if s.linkFn != nil {
+		return s.linkFn(root, oldname, newname)
+	}
+	return root.Link(oldname, newname)
 }
 
 type stagedPut struct {
@@ -459,6 +496,8 @@ func (s *Server) handleBatchPut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 2: Concurrently fsync all staged temp files, close, and set mtime.
+	var fsyncDur time.Duration
+	tFsyncFiles0 := time.Now()
 	sem := make(chan struct{}, fsyncWorkers)
 	var wg sync.WaitGroup
 	syncErrs := make([]error, len(staged))
@@ -493,8 +532,12 @@ func (s *Server) handleBatchPut(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 	wg.Wait()
+	if !s.SkipFsync && len(staged) > 0 {
+		fsyncDur += time.Since(tFsyncFiles0)
+	}
 
-	// Step 3: Commit staged files atomically (Link for new files; Lstat+Rename for overwrites).
+	// Step 3: Commit staged files atomically (Link for new files; Lstat+Rename for overwrites
+	// or when the underlying filesystem does not support hard links).
 	touchedDirs := make(map[string]struct{})
 	for i, st := range staged {
 		if syncErrs[i] != nil {
@@ -505,23 +548,53 @@ func (s *Server) handleBatchPut(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if st.meta.ExpectAbsent && !st.meta.Force {
-			// Atomic create-if-not-exists via hard link inside os.Root (zero TOCTOU race).
-			if err := scanRoot.Link(st.tmpRel, st.rel); err != nil {
-				_ = scanRoot.Remove(st.tmpRel)
-				if errors.Is(err, os.ErrExist) {
-					results[st.idx].Status = BatchStatusConflict
-					if ci, lerr := scanRoot.Lstat(st.rel); lerr == nil {
-						results[st.idx].CurrentVer = fileVersionToken(ci)
-						results[st.idx].Size = ci.Size()
-						results[st.idx].ModTimeSec = ci.ModTime().UTC().Unix()
+			cacheKey := s.noLinkCacheKey(scanRoot, subpath, st.parentDir)
+			useRenameFallback := s.isHardlinkDisabled(cacheKey)
+			if !useRenameFallback {
+				// Atomic create-if-not-exists via hard link inside os.Root (zero TOCTOU race).
+				if err := s.doLink(scanRoot, st.tmpRel, st.rel); err != nil {
+					if errors.Is(err, os.ErrExist) {
+						_ = scanRoot.Remove(st.tmpRel)
+						results[st.idx].Status = BatchStatusConflict
+						if ci, lerr := scanRoot.Lstat(st.rel); lerr == nil {
+							results[st.idx].CurrentVer = fileVersionToken(ci)
+							results[st.idx].Size = ci.Size()
+							results[st.idx].ModTimeSec = ci.ModTime().UTC().Unix()
+						}
+						continue
+					}
+					if isLinkUnsupportedErr(err) {
+						s.markHardlinkDisabled(cacheKey)
+						useRenameFallback = true
+					} else {
+						_ = scanRoot.Remove(st.tmpRel)
+						results[st.idx].Status = BatchStatusError
+						results[st.idx].Error = err.Error()
+						continue
 					}
 				} else {
+					_ = scanRoot.Remove(st.tmpRel)
+				}
+			}
+			if useRenameFallback {
+				// Durable fallback on filesystems without hardlink support (exFAT/FAT, some SMB/NFS):
+				// keep the already-fsynced temp file and commit via Lstat(absent) + Rename so a power
+				// loss can never leave a named-but-empty/corrupt file at st.rel (unlike O_EXCL direct write).
+				if ci, lerr := scanRoot.Lstat(st.rel); lerr == nil {
+					_ = scanRoot.Remove(st.tmpRel)
+					results[st.idx].Status = BatchStatusConflict
+					results[st.idx].CurrentVer = fileVersionToken(ci)
+					results[st.idx].Size = ci.Size()
+					results[st.idx].ModTimeSec = ci.ModTime().UTC().Unix()
+					continue
+				}
+				if err := scanRoot.Rename(st.tmpRel, st.rel); err != nil {
+					_ = scanRoot.Remove(st.tmpRel)
 					results[st.idx].Status = BatchStatusError
 					results[st.idx].Error = err.Error()
+					continue
 				}
-				continue
 			}
-			_ = scanRoot.Remove(st.tmpRel)
 		} else {
 			// Overwrite path: re-check ver before atomic Rename.
 			// Remaining race window: a microsecond TOCTOU window exists between Lstat and
@@ -561,14 +634,19 @@ func (s *Server) handleBatchPut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 4: fsync each touched directory once.
-	if !s.SkipFsync {
+	if !s.SkipFsync && len(touchedDirs) > 0 {
+		tFsyncDirs0 := time.Now()
 		for dir := range touchedDirs {
 			syncRootDir(scanRoot, dir)
 		}
+		fsyncDur += time.Since(tFsyncDirs0)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(BatchPutResponse{Results: results})
+	_ = json.NewEncoder(w).Encode(BatchPutResponse{
+		Results: results,
+		FsyncMS: float64(fsyncDur) / float64(time.Millisecond),
+	})
 }
 
 func (s *Server) handleBatchGet(w http.ResponseWriter, r *http.Request) {

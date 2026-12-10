@@ -154,7 +154,14 @@ func OpenSFTPFs(ctx context.Context, target SFTPTarget) (fs.Fs, error) {
 	if cleanPath == "." {
 		cleanPath = ""
 	}
-	return reg.NewFs(ctx, remoteName, cleanPath, cfg)
+	f, err := reg.NewFs(ctx, remoteName, cleanPath, cfg)
+	if err != nil {
+		return nil, err
+	}
+	// Pre-warm rclone sftp.(*Fs).Hashes() before concurrent operations.Copy workers
+	// fan out; rclone v1.76 lazily initializes its hash set without a mutex.
+	_ = f.Hashes()
+	return f, nil
 }
 
 // ShutdownFs gracefully closes backend resources (such as SFTP connection pools) if supported.

@@ -13,16 +13,23 @@ Drift 专为多设备开发者、NAS 用户以及 AI 工作区 / 项目记忆同
 ## 核心特性
 
 - **手动同步（Push / Pull）**：
-  - 并发多线程 SFTP 传输、实时进度与速度显示、随时暂停与断点续传。
-  - **版本锁与覆盖冲突保护**：推送前检测远端是否有更新版本，拉取前检测本地是否有未推送改动，防止误覆盖；推送自动生成远端快照（`_snapshots/`），拉取自动备份本地旧文件到回收站。
-  - 支持 `.gitignore` 与项目级自定义忽略规则（支持文件、目录与通配符）。
-- **自动双向同步盘（Sync Drive）**：
-  - 基于 `fsnotify` 防抖监听 + 定期远端轮询的三路增量双向同步，支持删除传播与冲突副本保留。
-  - **独立项目粒度控制**：每个同步盘项目可单独暂停/恢复，不影响其他项目的长连接。
-  - **远端项目发现**：新设备可直接扫描中心节点已有的同步项目并一键关联到本地目录。
-- **极速快传（LAN & Tailcat P2P Drop）**：
-  - **局域网按需扫描**（类似 LocalSend，不常驻后台轮询）+ **常用设备管理**（支持局域网 IP 与跨网 `tailcat://` 地址），统一展示在线状态与延迟。
+  - 并发 SFTP 传输（大文件走 `sftp.File.ReadFrom` 全窗口流式写入）、实时进度与速度显示、随时暂停与断点续传。
+  - **版本锁与覆盖冲突保护**：推送前检测远端是否有更新版本，拉取前检测本地是否有未推送改动，防止误覆盖；推送自动生成远端快照（`_snapshots/`），拉取自动备份本地旧文件到回收站；`.drift/meta.json` 采用原地安全写入与损坏回退。
+  - 支持 `.driftignore` 与 `.gitignore`（`.driftignore` 优先级更高，可用 `!PROJECT_MEMORY.md` 放行被 Git 忽略的跨端记忆文件）以及项目级自定义忽略规则。
+- **自动双向同步盘（Sync Drive）与 SyncRPC 加速引擎**：
+  - 基于 `fsnotify` 防抖监听 + 定期远端轮询的三路增量双向同步，支持并发扫描与受控并发传输、删除传播与冲突副本保留。
+  - **SyncRPC 加速通道（Tailcat 虚拟端口 7778，零 rclone 依赖）**：
+    - **Manifest RPC**：服务端通过 `os.Root` 按目录 fd 一次性遍历并返回流式 gzip NDJSON 清单，大幅缩短 5,000+ 文件增量轮询扫描耗时（不支持的老服务端自动回退 `snapshotFs`）。
+    - **Batch Small-File RPC**：`< 256 KiB` 小文件走 `batch-put` / `batch-get` / `batch-delete` 打包流式传输，内置 `fsync` 持久化、版本令牌 CAS 冲突校验、原子硬链接创建（在 exFAT/FAT/SMB 等不支持硬链接的文件系统上自动按挂载点缓存并回退安全 `Lstat + Rename`）。
+  - **大批量删除与远端根目录丢失保护**：单次待删超过阈值或非首次同步远端根目录缺失时自动暂停拦截，防止误删本地文件（支持 `--force` 人工确认覆盖）。
+  - **独立项目粒度控制 & 远端项目发现**：每个同步盘项目可单独暂停/恢复；新设备可直接扫描中心节点已有项目一键关联。
+- **极速快传（LAN & Tailcat P2P Drop + Android 端）**：
+  - **双通道智能择路**：局域网极速直连优先，不通时自动回退 Tailcat P2P / DERP 跨网传输；支持**扫码双向配对**与解除配对校验。
   - 支持**多文件 / 文件夹队列批量发送**、**多台在线设备并发群发**、**纯文本 / 剪贴板快传**，以及字节级断点续传与同名文件自动防覆盖重命名。
+  - 提供轻量级 **Android 原生客户端（`mobile/android` + `mobile/core`）**，支持快传收发、扫码配对与系统分享菜单。
+- **可观测性与真机基准测试**：
+  - 每次同步记录 `Scan → Compare → Transfer → Commit` 分阶段耗时、文件数/字节数、传输速率、连接模式（直连/DERP 中继）与服务端 `fsync` 耗时。
+  - 内置 `drift bench` 真机测量命令与全局 `--profile`（CPU/heap pprof）开关。
 - **AI 控制接口（MCP Server）**：
   - 内置标准 stdio **Model Context Protocol (MCP)** 服务，支持 Antigravity、Claude Desktop、Cursor 等 AI 客户端直接读写项目配置、发现远端项目、执行 Push / Pull / Drive 同步与 P2P 快传。
   - **强制密钥鉴权（Fail-Closed）**：所有 MCP 请求必须携带 `DRIFT_MCP_KEY`（常量时间校验），支持一键重置密钥并使旧会话立即失效。
@@ -82,10 +89,13 @@ GitHub Actions 会在发布新版本时自动构建并推送 `linux/amd64` 镜�
 ## CLI 常用命令
 
 ```bash
+# 查看当前版本（与 GitHub Release 标签一致）
+drift version
+
 # 初始化默认配置（~/.config/drift/drift.yaml，自动兼容旧版 agsync.yaml）
 drift init
 
-# 启动中心服务端（内置 Tailcat SFTP + 跨网 P2P 快传接收）
+# 启动中心服务端（内置 Tailcat SFTP + SyncRPC 7778 + 跨网 P2P 快传接收）
 drift serve --config /path/to/drift.yaml
 
 # 发现中心节点上已有的同步项目
@@ -95,9 +105,12 @@ drift remote-ls
 drift push <project>
 drift pull <project>
 
-# 单次或常驻自动双向同步盘
+# 单次或常驻自动双向同步盘（加 --profile 可输出 CPU/heap pprof）
 drift drive <project>
 drift daemon
+
+# 真机同步性能基准测试（报告连接模式、RTT、各阶段耗时与服务端 fsync 耗时）
+drift bench
 
 # 局域网 / 跨网 P2P 快传（文件、文件夹或文本）
 drift drop serve
@@ -147,8 +160,11 @@ go test -race ./...
 # 编译 CLI 与 GUI（默认启用 Tailscale 裁剪标签与 -s -w 压缩）
 make build
 
-# 打包 macOS Drift.app 与 LZFSE 压缩安装包 Drift.dmg
+# 打包 macOS Drift.app 与 LZFSE 压缩安装包 Drift.dmg（arm64）
 make build-macos-app
+
+# 编译 Android 端 Go 内核（driftcore.aar）与 Release APK（arm64-v8a）
+bash ./scripts/build-android-apk.sh release
 ```
 
 ### 通过 GitHub Actions 自动发布 Release 与 Docker 镜像

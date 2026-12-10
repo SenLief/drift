@@ -383,6 +383,9 @@ func (h *diagOSHandler) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 }
 
 func TestDiagnoseSFTPConcurrencyWindowAndRPCs(t *testing.T) {
+	if os.Getenv("DRIFT_RUN_DIAG") == "" {
+		t.Skip("set DRIFT_RUN_DIAG=1 to run SFTP wire diagnostic probe")
+	}
 	ctx := context.Background()
 
 	// === Part A: Trace EVERY SFTP RPC for a single 4 KiB file upload ===
@@ -617,6 +620,9 @@ func (w *wireInFlightTracker) Write(p []byte) (int, error) {
 }
 
 func TestDiagnoseSecondCeilingAndMetaRPC(t *testing.T) {
+	if os.Getenv("DRIFT_RUN_DIAG") == "" {
+		t.Skip("set DRIFT_RUN_DIAG=1 to run SFTP second-ceiling diagnostic probe")
+	}
 	ctx := context.Background()
 
 	// Experiment A: Raw pkg/sftp Client -> pipelinedDelayConn(80ms) -> pkg/sftp RequestServer (NO SSH, NO rclone).

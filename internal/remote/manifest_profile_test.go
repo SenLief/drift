@@ -17,6 +17,9 @@ import (
 )
 
 func TestProfileNoChangePollManifest(t *testing.T) {
+	if os.Getenv("DRIFT_RUN_DIAG") == "" {
+		t.Skip("set DRIFT_RUN_DIAG=1 to run manifest profiling harness")
+	}
 	ctx := context.Background()
 	srvData := t.TempDir()
 	projDir := filepath.Join(srvData, "prof5k")
@@ -122,32 +125,43 @@ func TestProfileNoChangePollManifest(t *testing.T) {
 	_ = gzw.Close()
 	encodeGzipDur := time.Since(tEnc0)
 
-	// 2c. Pure client gunzip + JSON decode + BuildFilter.Include + map build.
+	// 2c. Pure client BuildFilter compile vs gunzip+JSON decode vs flt.Include.
+	tBuildFlt0 := time.Now()
 	flt, err := syncer.BuildFilter(projDir, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tDec0 := time.Now()
+	buildFilterDur := time.Since(tBuildFlt0)
+
+	tDecOnly0 := time.Now()
 	gzr, err := gzip.NewReader(bytes.NewReader(gzBuf.Bytes()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	dec := json.NewDecoder(gzr)
-	m := make(map[string]syncer.FileSig, len(entries))
+	decoded := make([]syncrpc.ManifestEntry, 0, len(entries))
 	for {
 		var e syncrpc.ManifestEntry
 		if err := dec.Decode(&e); err != nil {
 			break
 		}
+		decoded = append(decoded, e)
+	}
+	_ = gzr.Close()
+	decodeOnlyDur := time.Since(tDecOnly0)
+
+	tFilterOnly0 := time.Now()
+	m := make(map[string]syncer.FileSig, len(decoded))
+	for _, e := range decoded {
 		if flt.Include(e.Rel, e.Size, time.Unix(e.ModTime, 0).UTC(), nil) {
 			m[e.Rel] = syncer.FileSig{Size: e.Size, ModTimeSec: e.ModTime}
 		}
 	}
-	_ = gzr.Close()
-	decodeFilterDur := time.Since(tDec0)
+	filterOnlyDur := time.Since(tFilterOnly0)
+	decodeFilterDur := decodeOnlyDur + filterOnlyDur
 
-	// 2d. End-to-end FetchManifest at 0ms, 10ms, 80ms RTT + CPU pprof over 20 runs at 0ms.
-	profPath := "/Users/janz/.gemini/antigravity/brain/e501a54d-6b35-4c44-b5ba-3084550dfc4f/scratch/manifest_cpu.pprof"
+	// 2d. End-to-end FetchManifest at 0ms, 10ms, 80ms RTT + CPU pprof over 10 runs at 0ms.
+	profPath := filepath.Join(t.TempDir(), "manifest_cpu.pprof")
 	pf, err := os.Create(profPath)
 	if err != nil {
 		t.Fatal(err)
@@ -220,7 +234,10 @@ func TestProfileNoChangePollManifest(t *testing.T) {
 	t.Logf("=== 5,000-file / 200-subdir NoChangePoll Breakdown ===")
 	t.Logf("  Server pure os.Root walk+Lstat : %v (%d entries)", serverWalkDur, len(entries))
 	t.Logf("  Server NDJSON + gzip encode    : %v (gzip size = %d bytes = %.1f KiB)", encodeGzipDur, gzBuf.Len(), float64(gzBuf.Len())/1024)
-	t.Logf("  Client gunzip + JSON + filter  : %v (kept = %d)", decodeFilterDur, len(m))
+	t.Logf("  Client BuildFilter compile     : %v", buildFilterDur)
+	t.Logf("  Client gunzip + JSON decode    : %v (decoded = %d)", decodeOnlyDur, len(decoded))
+	t.Logf("  Client flt.Include x5000 + map : %v (kept = %d)", filterOnlyDur, len(m))
+	t.Logf("  Client decode + filter total   : %v", decodeFilterDur)
 	t.Logf("  Client local snapshotFs(lfs)   : %v", localSnapDur)
 	t.Logf("  FetchManifest E2E (0ms RTT)    : %v (avg of %d)", sum0ms/runs, runs)
 	t.Logf("  FetchManifest E2E (10ms RTT)   : %v (avg of 5)", e2e10)

@@ -148,15 +148,20 @@ type Server struct {
 	srv       *http.Server
 	reapStop  chan struct{}
 	reapOnce  sync.Once
+
+	noLinkMu    sync.RWMutex
+	noLinkCache map[string]bool
+	linkFn      func(root *os.Root, oldname, newname string) error
 }
 
 // NewServer creates a SyncRPC HTTP server rooted at dataDir with the given AccessMode.
 func NewServer(dataDir string, mode AccessMode) *Server {
 	s := &Server{
-		DataDir:  dataDir,
-		Mode:     mode,
-		mux:      http.NewServeMux(),
-		reapStop: make(chan struct{}),
+		DataDir:     dataDir,
+		Mode:        mode,
+		mux:         http.NewServeMux(),
+		reapStop:    make(chan struct{}),
+		noLinkCache: make(map[string]bool),
 	}
 	s.mux.HandleFunc("/v1/capabilities", s.handleCapabilities)
 	s.mux.HandleFunc("/v1/sync/manifest", s.handleManifest)
@@ -425,8 +430,8 @@ func isInternalPrunedDir(relPath string) bool {
 	return relPath == ".drift" || relPath == ".agsync"
 }
 
-func walkRootManifest(ctx context.Context, root *os.Root, emit func(ManifestEntry) error, onUnknownDir func(string)) error {
-	rootInfo, err := root.Stat(".")
+func walkRootManifest(ctx context.Context, scanRoot *os.Root, emit func(ManifestEntry) error, onUnknownDir func(string)) error {
+	rootInfo, err := scanRoot.Stat(".")
 	if err != nil {
 		return err
 	}
@@ -434,28 +439,31 @@ func walkRootManifest(ctx context.Context, root *os.Root, emit func(ManifestEntr
 	if id := devInoOf(rootInfo); id.ok {
 		activeAncestors[id] = true
 	}
-	return walkDirRecursive(ctx, root, ".", "", activeAncestors, emit, onUnknownDir)
+	return walkDirRecursive(ctx, scanRoot, scanRoot, "", activeAncestors, emit, onUnknownDir)
 }
 
-func walkDirRecursive(ctx context.Context, root *os.Root, dirRel, prefix string, activeAncestors map[dirDevIno]bool, emit func(ManifestEntry) error, onUnknownDir func(string)) error {
+// walkDirRecursive opens each directory once via dirRoot.Open(".") and reads all
+// FileInfo entries in a single Readdir(-1) call, eliminating O(depth) per-file
+// openat/Lstat amplification while preserving full os.Root path confinement.
+func walkDirRecursive(ctx context.Context, scanRoot, dirRoot *os.Root, prefix string, activeAncestors map[dirDevIno]bool, emit func(ManifestEntry) error, onUnknownDir func(string)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	f, err := root.Open(dirRel)
+	f, err := dirRoot.Open(".")
 	if err != nil {
 		return fmt.Errorf("open dir %q: %w", prefix, err)
 	}
-	entries, err := f.ReadDir(-1)
+	infos, err := f.Readdir(-1)
 	_ = f.Close()
 	if err != nil {
 		return fmt.Errorf("readdir %q: %w", prefix, err)
 	}
 
-	for _, de := range entries {
+	for _, info := range infos {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		name := de.Name()
+		name := info.Name()
 		if strings.HasPrefix(name, TempFilePrefix) {
 			continue
 		}
@@ -467,27 +475,18 @@ func walkDirRecursive(ctx context.Context, root *os.Root, dirRel, prefix string,
 			continue
 		}
 
-		// Lstat entry (equivalent to tailcat's Readdir which returns lstat FileInfo).
-		info, lerr := root.Lstat(rel)
-		if lerr != nil {
-			// File vanished between ReadDir and Lstat -> skip cleanly.
-			if errors.Is(lerr, os.ErrNotExist) {
-				continue
-			}
-			return fmt.Errorf("lstat %q: %w", rel, lerr)
-		}
-
 		// Mirror rclone/backend/sftp List() symlink handling:
-		// If entry is not a regular file and not a dir (e.g. symlink), Stat inside os.Root.
-		// If Stat succeeds, use target's FileInfo (file or dir); if Stat fails (broken or
-		// escapes os.Root), keep the original Lstat info as a file entry without following outside root.
+		// Only non-regular, non-dir entries (symlinks) need a Stat against scanRoot
+		// so intra-root relative symlinks (including "..") resolve identically to
+		// tailcat.FileService while any symlink escaping scanRoot fails closed.
+		fromSymlink := false
 		if !info.Mode().IsRegular() && !info.IsDir() {
-			targetInfo, serr := root.Stat(rel)
+			targetInfo, serr := scanRoot.Stat(rel)
 			if serr == nil {
 				info = targetInfo
+				fromSymlink = true
 			}
-			// If serr != nil (broken symlink or symlink escaping os.Root), keep lstat info
-			// so it matches rclone/backend/sftp's `info = oldInfo` behavior.
+			// If serr != nil (broken or escaping scanRoot), keep original Lstat info.
 		}
 
 		if info.IsDir() {
@@ -500,15 +499,34 @@ func walkDirRecursive(ctx context.Context, root *os.Root, dirRel, prefix string,
 				}
 				continue
 			}
+
+			var (
+				subRoot *os.Root
+				oerr    error
+			)
+			if fromSymlink {
+				subRoot, oerr = scanRoot.OpenRoot(rel)
+			} else {
+				subRoot, oerr = dirRoot.OpenRoot(name)
+			}
+			if oerr != nil {
+				if errors.Is(oerr, os.ErrNotExist) {
+					// Directory vanished concurrently between Readdir and OpenRoot -> skip.
+					continue
+				}
+				return fmt.Errorf("open dir %q: %w", rel, oerr)
+			}
+
 			if id.ok {
 				activeAncestors[id] = true
 			}
-			err := walkDirRecursive(ctx, root, rel, rel, activeAncestors, emit, onUnknownDir)
+			werr := walkDirRecursive(ctx, scanRoot, subRoot, rel, activeAncestors, emit, onUnknownDir)
+			_ = subRoot.Close()
 			if id.ok {
 				delete(activeAncestors, id)
 			}
-			if err != nil {
-				return err
+			if werr != nil {
+				return werr
 			}
 			continue
 		}
@@ -648,6 +666,32 @@ func (c *Client) SupportsBatchGet(ctx context.Context) bool {
 // SupportsBatchDelete returns true if the server advertises batch_delete_v1.
 func (c *Client) SupportsBatchDelete(ctx context.Context) bool {
 	return c.probeCapabilities(ctx)["batch_delete_v1"]
+}
+
+// Ping measures a single HTTP round-trip latency against GET /v1/capabilities
+// over the client's transport (useful for real-device RTT measurement).
+func (c *Client) Ping(ctx context.Context) (time.Duration, error) {
+	if c == nil {
+		return 0, errors.New("syncrpc: nil client")
+	}
+	pctx, cancel := context.WithTimeout(ctx, c.probeTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, c.baseURL+"/v1/capabilities", nil)
+	if err != nil {
+		return 0, err
+	}
+	t0 := time.Now()
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("syncrpc ping status %d", resp.StatusCode)
+	}
+	return time.Since(t0), nil
 }
 
 // FetchManifest requests a streamed, gzip-compressed NDJSON manifest for subpath

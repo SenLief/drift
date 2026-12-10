@@ -117,6 +117,9 @@ func runBatchPutRPC(
 
 		var firstErr error
 		mu.Lock()
+		if resp.FsyncMS > 0 {
+			metrics.ServerFsync += time.Duration(resp.FsyncMS * float64(time.Millisecond))
+		}
 		for _, r := range resp.Results {
 			switch r.Status {
 			case syncrpc.BatchStatusOK:

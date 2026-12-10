@@ -231,6 +231,7 @@ func main() {
 	}
 	driveCmd.Flags().BoolVar(&forceDrive, "force", false, "bypass mass-delete or missing-remote-root safety guard")
 	root.AddCommand(driveCmd)
+	root.AddCommand(newBenchCommand(&cfgPath))
 
 	root.AddCommand(&cobra.Command{
 		Use:   "daemon",

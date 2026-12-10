@@ -72,7 +72,8 @@ type SyncMetrics struct {
 
 	ConnMode         ConnMode
 	ConnSummary      string
-	RemoteScanSource string // "manifest" or "snapshot_fs"
+	RemoteScanSource string        // "manifest" or "snapshot_fs"
+	ServerFsync      time.Duration // Cumulative server-side fsync duration reported by SyncRPC batch-put.
 
 	// Retries counts transport/session retries plus rclone retryable transfer errors.
 	Retries int
