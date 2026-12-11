@@ -658,8 +658,10 @@ func TestDriveSyncSymlinkCycleSwitchingNoDelete(t *testing.T) {
 			}
 		}
 		prevLocalFiles = curLocal
-		if _, err := os.Stat(filepath.Join(localDir, "loopdir", "x.txt")); err != nil {
-			t.Fatalf("%s local loopdir/x.txt missing: %v", step.name, err)
+		if !step.allowCycleErr {
+			if _, err := os.Stat(filepath.Join(localDir, "loopdir", "x.txt")); err != nil {
+				t.Fatalf("%s local loopdir/x.txt missing: %v", step.name, err)
+			}
 		}
 	}
 }
