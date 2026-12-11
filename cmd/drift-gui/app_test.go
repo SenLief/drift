@@ -809,8 +809,35 @@ func TestDropQRModal(t *testing.T) {
 	if app.qrModalBitmap.Peek() == nil {
 		t.Fatal("expected decoded QR bitmap to be non-nil")
 	}
+	// Verify the QR bitmap renders razor-sharp pure black/white modules (no bilinear gray blur).
+	bmp := app.qrModalBitmap.Peek()
+	bw, bh := bmp.Size()
+	if bw < 220 || bw > 296 || bw != bh {
+		t.Fatalf("expected square QR bitmap in 220..296 DIP, got %dx%d", bw, bh)
+	}
+	qrImg := ui.Render(func() {
+		ui.Image(bmp)
+	}, bw, bh, 2)
+	var blackPx, whitePx, grayPx int
+	b := qrImg.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			c := qrImg.RGBAAt(x, y)
+			switch {
+			case c.R == 0 && c.G == 0 && c.B == 0:
+				blackPx++
+			case c.R == 255 && c.G == 255 && c.B == 255:
+				whitePx++
+			default:
+				grayPx++
+			}
+		}
+	}
+	if blackPx == 0 || whitePx == 0 || grayPx != 0 {
+		t.Fatalf("expected crisp pure black/white QR render, got black=%d white=%d gray=%d", blackPx, whitePx, grayPx)
+	}
 	payload := app.qrModalPayload.Peek()
-	if !strings.HasPrefix(payload, "drift://pair?") || !strings.Contains(payload, "MacStudio") || !strings.Contains(payload, "lan=http") || !strings.Contains(payload, "tcDemoAddr123") || !strings.Contains(payload, "code=") {
+	if !strings.HasPrefix(payload, "drift://pair?") || !strings.Contains(payload, "MacStudio") || !strings.Contains(payload, "lan=http") || !strings.Contains(payload, "tc=tcDemoAddr123") || !strings.Contains(payload, "code=") {
 		t.Fatalf("unexpected pairing QR payload: %q", payload)
 	}
 

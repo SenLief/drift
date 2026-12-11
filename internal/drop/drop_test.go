@@ -130,6 +130,20 @@ func TestChanListenerAndDiscoverySorting(t *testing.T) {
 	if len(peers) != 2 || peers[0].DeviceName != "alpha" || peers[1].DeviceName != "zeta" {
 		t.Fatalf("unexpected sorted peers: %+v", peers)
 	}
+
+	// Verify recordPeer change detection & pruneStale expiration notification
+	snap, changed := d.recordPeer(PeerInfo{DeviceName: "alpha", NodeKey: "k1", LANAddr: "192.168.1.5", Port: 7777})
+	if !changed || len(snap) != 2 {
+		t.Fatalf("expected change on new LANAddr, changed=%v len=%d", changed, len(snap))
+	}
+	_, changed = d.recordPeer(PeerInfo{DeviceName: "alpha", NodeKey: "k1", LANAddr: "192.168.1.5", Port: 7777})
+	if changed {
+		t.Fatal("expected duplicate peer heartbeat without metadata change to report changed=false")
+	}
+	prunedSnap, removed := d.pruneStale()
+	if !removed || len(prunedSnap) != 2 {
+		t.Fatalf("expected expired peer pruned, removed=%v len=%d", removed, len(prunedSnap))
+	}
 }
 
 func TestDropPauseResumeAndProgress(t *testing.T) {

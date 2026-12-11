@@ -2135,17 +2135,32 @@ func (a *agsyncApp) refreshOpenPairingQR() {
 	a.renderQRModal("扫码双向配对", "已同时包含局域网直连与跨网 P2P，手机扫码即完成双向配对", payload)
 }
 
+func qrModuleScale(modules int) int {
+	if modules <= 0 {
+		return 4
+	}
+	scale := 268 / modules
+	if scale < 1 {
+		scale = 1
+	}
+	if (scale+1)*modules <= 292 {
+		scale++
+	}
+	return scale
+}
+
 func (a *agsyncApp) renderQRModal(title, subtitle, payload string) {
-	pngBytes, err := qrcode.Encode(payload, qrcode.Medium, 280)
+	// Screen-displayed QR codes suffer from density/aliasing rather than physical
+	// damage; Low error correction cuts 2+ QR versions vs Medium, and an exact
+	// integer pixel scale per module with Pixelated() guarantees zero blur on
+	// both 1x and HiDPI screens (and auto-resizes cleanly on QR refresh).
+	qr, err := qrcode.New(payload, qrcode.Low)
 	if err != nil {
 		a.toastError("生成二维码失败: " + err.Error())
 		return
 	}
-	bmp, err := ui.DecodeBitmap(pngBytes)
-	if err != nil {
-		a.toastError("渲染二维码失败: " + err.Error())
-		return
-	}
+	scale := qrModuleScale(len(qr.Bitmap()))
+	bmp := ui.NewBitmap(qr.Image(-scale)).Pixelated()
 	a.qrModalTitle.Set(title)
 	a.qrModalSubtitle.Set(subtitle)
 	a.qrModalPayload.Set(payload)

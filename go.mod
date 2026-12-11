@@ -8,6 +8,7 @@ require (
 	github.com/rclone/rclone v1.76.0
 	github.com/spf13/cobra v1.10.2
 	github.com/tailscale/tailcat v0.8.0
+	golang.org/x/net v0.65.0
 	gopkg.in/yaml.v3 v3.0.1
 	tailscale.com v1.105.0-pre.0.20261118173401-6a92f86aceb2
 )
@@ -96,7 +97,6 @@ require (
 	golang.org/x/image v0.49.0 // indirect
 	golang.org/x/mobile v0.0.0-20261210021432-8278c22f72ca // indirect
 	golang.org/x/mod v0.44.0 // indirect
-	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/term v0.49.0 // indirect

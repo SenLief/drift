@@ -1257,19 +1257,21 @@ func (a *agsyncApp) savedPeerModal() {
 
 func (a *agsyncApp) dropQRModal() {
 	ui.Dialog(a.qrModalOpen, func(panel ui.Element) {
-		panel.Style(s.Of(s.Width(380), s.Gap(14), s.Align(s.Center)))
+		panel.Style(s.Of(s.Width(400), s.Gap(14), s.Align(s.Center)))
 		ui.Text(func() string { return a.qrModalTitle.Get() }).Style(modalTitle)
 		ui.Text(func() string { return a.qrModalSubtitle.Get() }).Style(mutedText)
 
 		ui.Show(func() bool { return a.qrModalBitmap.Get() != nil }, func() {
 			ui.Box().Style(s.Of(
-				s.Padding(12),
+				s.Padding(14),
 				s.Radius(14),
 				s.Background(s.Hex("#ffffff")),
 				s.BorderWidth(1),
 				s.BorderColor(s.Palette.Border),
 			)).Children(func() {
-				ui.Image(func() ui.ImageSource { return a.qrModalBitmap.Get() }).Style(s.Of(s.Width(220), s.Height(220)))
+				// Bitmap is pre-scaled to an exact integer multiple of QR modules (244-292 DIP);
+				// letting ui.Image use its natural size keeps 1:1/2:1 crispness even across refreshes.
+				ui.Image(func() ui.ImageSource { return a.qrModalBitmap.Get() })
 			})
 		})
 

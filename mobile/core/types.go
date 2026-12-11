@@ -32,6 +32,7 @@ type EventListener interface {
 	OnSendFinished(resultJSON string)
 	OnPeerPaired(peerJSON string)
 	OnPeerUpdated(peerJSON string)
+	OnLANPeersChanged(peersJSON string)
 	OnLog(level string, source string, message string)
 }
 

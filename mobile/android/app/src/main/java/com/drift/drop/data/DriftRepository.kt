@@ -11,6 +11,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,12 +23,16 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class DriftRepository(private val appContext: Context) : EventListener {
@@ -45,6 +51,13 @@ class DriftRepository(private val appContext: Context) : EventListener {
     private var networkMonitor: NetworkMonitor? = null
     private var activeTempCleanup: (() -> Unit)? = null
     private var offerTimeoutJob: Job? = null
+    private var fgDiscoveryLock: WifiManager.MulticastLock? = null
+    private val fgDiscMutex = Mutex()
+    private val isAppForeground = AtomicBoolean(false)
+    private val hasInitialRefresh = AtomicBoolean(false)
+
+    @Volatile
+    private var lastRefreshAtMs: Long = 0L
 
     @Volatile
     private var lastReceivePeerName: String = ""
@@ -74,6 +87,12 @@ class DriftRepository(private val appContext: Context) : EventListener {
 
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+
+    private val _probingPeers = MutableStateFlow<Set<String>>(emptySet())
+    val probingPeers: StateFlow<Set<String>> = _probingPeers.asStateFlow()
+
+    private val _lanAutoDiscoveryActive = MutableStateFlow(false)
+    val lanAutoDiscoveryActive: StateFlow<Boolean> = _lanAutoDiscoveryActive.asStateFlow()
 
     private val _isPairing = MutableStateFlow(false)
     val isPairing: StateFlow<Boolean> = _isPairing.asStateFlow()
@@ -126,6 +145,9 @@ class DriftRepository(private val appContext: Context) : EventListener {
             networkMonitor = NetworkMonitor(appContext) { snap ->
                 scope.launch {
                     runCatching { eng.updateNetworkState(json.encodeToString(snap)) }
+                    if (snap.networkChanged && isAppForeground.get()) {
+                        refreshPeers(userInitiated = false)
+                    }
                 }
             }.also { it.start() }
         } catch (t: Throwable) {
@@ -168,18 +190,35 @@ class DriftRepository(private val appContext: Context) : EventListener {
 
     private fun syncTrustedPeersToCore(eng: Engine?, peers: List<SavedPeer>) {
         if (eng == null) return
-        val dtos = peers.map { sp ->
-            PairedPeerDto(
-                key = sp.primaryAddr(),
-                name = sp.name,
-                addr = sp.primaryAddr(),
-                lanAddr = sp.lanAddr,
-                tailcatAddr = sp.tailcatAddr,
-                pairToken = sp.pairToken,
-            )
-        }
+        val dtos = peers.map { it.toPairedPeerDto() }
         runCatching { eng.setTrustedPeers(json.encodeToString(dtos)) }
     }
+
+    private fun pushNetworkSnapshot(eng: Engine) {
+        networkMonitor?.currentSnapshot(false)?.let { snap ->
+            runCatching { eng.updateNetworkState(json.encodeToString(snap)) }
+        }
+    }
+
+    private fun SavedPeer.toPairedPeerDto(): PairedPeerDto {
+        val primary = primaryAddr()
+        return PairedPeerDto(
+            key = primary,
+            name = name,
+            addr = primary,
+            lanAddr = lanAddr,
+            tailcatAddr = tailcatAddr,
+            pairToken = pairToken,
+        )
+    }
+
+    private fun PairedPeerDto.toSavedPeer(): SavedPeer = SavedPeer(
+        name = name.ifBlank { addr },
+        addr = tailcatAddr.ifBlank { lanAddr.ifBlank { addr } },
+        lanAddr = lanAddr,
+        tailcatAddr = tailcatAddr,
+        pairToken = pairToken,
+    )
 
     // --- Go EventListener callbacks ---
 
@@ -268,27 +307,41 @@ class DriftRepository(private val appContext: Context) : EventListener {
 
     override fun onPeerPaired(peerJSON: String) {
         val dto = runCatching { json.decodeFromString<PairedPeerDto>(peerJSON) }.getOrNull() ?: return
-        val sp = SavedPeer(
-            name = dto.name.ifBlank { dto.addr },
-            addr = dto.tailcatAddr.ifBlank { dto.lanAddr.ifBlank { dto.addr } },
-            lanAddr = dto.lanAddr,
-            tailcatAddr = dto.tailcatAddr,
-            pairToken = dto.pairToken,
-        )
+        val sp = dto.toSavedPeer()
         upsertUnifiedPeer(sp, markOnline = true, routeKind = if (sp.lanAddr.isNotBlank()) "lan" else "tailcat")
         emitToast("已与 ${sp.name} 完成双向配对")
     }
 
     override fun onPeerUpdated(peerJSON: String) {
         val dto = runCatching { json.decodeFromString<PairedPeerDto>(peerJSON) }.getOrNull() ?: return
-        val sp = SavedPeer(
-            name = dto.name.ifBlank { dto.addr },
-            addr = dto.tailcatAddr.ifBlank { dto.lanAddr.ifBlank { dto.addr } },
-            lanAddr = dto.lanAddr,
-            tailcatAddr = dto.tailcatAddr,
-            pairToken = dto.pairToken,
-        )
-        upsertUnifiedPeer(sp, markOnline = false, routeKind = "")
+        upsertUnifiedPeer(dto.toSavedPeer(), markOnline = false, routeKind = "")
+    }
+
+    override fun onLANPeersChanged(peersJSON: String) {
+        val found = runCatching { json.decodeFromString<List<PeerDto>>(peersJSON) }.getOrNull() ?: return
+        val prevAddrs = _lanPeers.value.map { it.addr }.toSet()
+        val nextAddrs = found.map { it.addr }.toSet()
+        _lanPeers.value = found
+
+        val savedSnap = _savedPeers.value
+        val statusSnap = _peerStatus.value
+        for (sp in savedSnap) {
+            val lanUrl = sp.effectiveLanAddr()
+            if (lanUrl.isBlank()) continue
+            val st = statusSnap[sp.primaryAddr()]
+            if (lanUrl in nextAddrs && lanUrl !in prevAddrs) {
+                // Saved peer just appeared on LAN: fast-verify (or flip online) immediately.
+                if (st?.unpaired != true && st?.online != true) {
+                    verifySinglePeer(sp, notifyUser = false)
+                }
+            } else if (lanUrl in prevAddrs && lanUrl !in nextAddrs) {
+                // Saved peer disappeared from LAN beacons: re-verify so it falls back to Tailcat or shows offline.
+                if (st?.online == true && st.routeKind == "lan") {
+                    verifySinglePeer(sp, notifyUser = false)
+                }
+            }
+        }
+        reconcileSelectedTargets()
     }
 
     override fun onSendFinished(resultJSON: String) {
@@ -311,6 +364,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
         if (unpairedTargets.isNotEmpty()) {
             markPeersUnpaired(unpairedTargets.map { it.addr })
         }
+        markPeersOfflineIfUnreachable(failTargets)
         applySendRouteOutcomes(okTargets)
 
         if (okTargets.isNotEmpty()) {
@@ -360,9 +414,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
         scope.launch {
             if (enabled) {
                 DropTransferService.ensureRunning(appContext)
-                networkMonitor?.currentSnapshot(false)?.let { snap ->
-                    runCatching { eng.updateNetworkState(json.encodeToString(snap)) }
-                }
+                pushNetworkSnapshot(eng)
                 runCatching { eng.startReceiver() }
                     .onFailure { emitToast("开启快传接收失败: ${it.message}") }
             } else {
@@ -378,9 +430,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
         }
         scope.launch {
             DropTransferService.ensureRunning(appContext)
-            networkMonitor?.currentSnapshot(false)?.let { snap ->
-                runCatching { eng.updateNetworkState(json.encodeToString(snap)) }
-            }
+            pushNetworkSnapshot(eng)
             val qr = runCatching {
                 json.decodeFromString<PairingQrDto>(eng.generatePairingQR())
             }.onFailure {
@@ -425,104 +475,124 @@ class DriftRepository(private val appContext: Context) : EventListener {
         }
     }
 
-    fun refreshPeers() {
+    fun onAppForegrounded() {
+        isAppForeground.set(true)
+        syncForegroundLanDiscovery()
+        val now = System.currentTimeMillis()
+        val firstStart = hasInitialRefresh.compareAndSet(false, true)
+        if (firstStart || now - lastRefreshAtMs >= 15_000L) {
+            refreshPeers(userInitiated = false)
+        }
+    }
+
+    fun onAppBackgrounded() {
+        isAppForeground.set(false)
+        _lanAutoDiscoveryActive.value = false
+        syncForegroundLanDiscovery()
+    }
+
+    private fun syncForegroundLanDiscovery() {
+        val eng = engine ?: return
+        scope.launch {
+            fgDiscMutex.withLock {
+                if (isAppForeground.get()) {
+                    val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                    val lock = fgDiscoveryLock ?: wifi.createMulticastLock("drift-lan-autodisc").apply {
+                        setReferenceCounted(false)
+                        fgDiscoveryLock = this
+                    }
+                    runCatching { if (!lock.isHeld) lock.acquire() }
+                    pushNetworkSnapshot(eng)
+                    runCatching { eng.startLANDiscovery() }
+                    _lanAutoDiscoveryActive.value = true
+                } else {
+                    runCatching { eng.stopLANDiscovery() }
+                    runCatching {
+                        if (fgDiscoveryLock?.isHeld == true) {
+                            fgDiscoveryLock?.release()
+                        }
+                    }
+                    _lanAutoDiscoveryActive.value = false
+                }
+            }
+        }
+    }
+
+    fun refreshPeers(userInitiated: Boolean = false) {
         val eng = engine ?: return
         if (_isScanning.value) return
         _isScanning.value = true
 
         scope.launch {
-            val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val tempLock = wifi.createMulticastLock("drift-scan-once").apply {
-                setReferenceCounted(false)
+            val needTempLock = fgDiscoveryLock?.isHeld != true
+            val tempLock = if (needTempLock) {
+                val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                wifi.createMulticastLock("drift-scan-once").apply {
+                    setReferenceCounted(false)
+                    runCatching { acquire() }
+                }
+            } else {
+                null
             }
-            runCatching { tempLock.acquire() }
             try {
-                networkMonitor?.currentSnapshot(false)?.let { snap ->
-                    runCatching { eng.updateNetworkState(json.encodeToString(snap)) }
-                }
+                pushNetworkSnapshot(eng)
 
-                // 1. On-demand LAN multicast scan burst (2.5s)
-                runCatching {
-                    val peersJson = eng.scanLANPeers(2500L)
-                    val found = json.decodeFromString<List<PeerDto>>(peersJson)
-                    _lanPeers.value = found
-                }.onFailure {
-                    appendLog("err", "LAN", "局域网扫描失败: ${it.message}")
-                }
-
-                // 2. Verify all saved peers using Strategy B smart routing + pairing revocation check
+                // Run LAN multicast scan burst and saved-peer verification concurrently for faster feedback.
                 val savedSnap = _savedPeers.value
-                if (savedSnap.isNotEmpty()) {
-                    val reqDtos = savedSnap.map { sp ->
-                        PairedPeerDto(
-                            key = sp.primaryAddr(),
-                            name = sp.name,
-                            addr = sp.primaryAddr(),
-                            lanAddr = sp.lanAddr,
-                            tailcatAddr = sp.tailcatAddr,
-                            pairToken = sp.pairToken,
-                        )
+                coroutineScope {
+                    val lanJob = async {
+                        runCatching {
+                            val peersJson = eng.scanLANPeers(2500L)
+                            val found = json.decodeFromString<List<PeerDto>>(peersJson)
+                            _lanPeers.value = found
+                        }.onFailure {
+                            appendLog("err", "LAN", "局域网扫描失败: ${it.message}")
+                        }
                     }
-                    runCatching {
-                        val resJson = eng.verifyPeers(json.encodeToString(reqDtos))
-                        val verified = json.decodeFromString<List<VerifyPeerResultDto>>(resJson)
-                        val nextStatus = _peerStatus.value.toMutableMap()
-                        var savedList = _savedPeers.value
-                        var savedMutated = false
 
-                        for (v in verified) {
-                            nextStatus[v.key] = PeerPresence(
-                                checked = true,
-                                online = v.status == "online",
-                                unpaired = v.status == "unpaired",
-                                routeKind = v.routeKind,
-                                connSummary = v.connSummary,
-                                latencyMs = v.latencyMs,
-                            )
-                            if (v.status == "online") {
-                                savedList = savedList.map { sp ->
-                                    if (sp.primaryAddr() == v.key) {
-                                        val newName = v.name.ifBlank { sp.name }
-                                        val newLan = v.lanAddr.ifBlank { sp.lanAddr }
-                                        val newTc = v.tailcatAddr.ifBlank { sp.tailcatAddr }
-                                        val newPrimary = newTc.ifBlank { newLan.ifBlank { sp.addr } }
-                                        if (newName != sp.name || newLan != sp.lanAddr || newTc != sp.tailcatAddr) {
-                                            savedMutated = true
-                                            sp.copy(name = newName, addr = newPrimary, lanAddr = newLan, tailcatAddr = newTc)
-                                        } else {
-                                            sp
-                                        }
-                                    } else {
-                                        sp
-                                    }
-                                }
+                    val verifyJob = async {
+                        if (savedSnap.isNotEmpty()) {
+                            val reqDtos = savedSnap.map { it.toPairedPeerDto() }
+                            runCatching {
+                                val resJson = eng.verifyPeers(json.encodeToString(reqDtos))
+                                val verified = json.decodeFromString<List<VerifyPeerResultDto>>(resJson)
+                                applyVerifyResults(eng, verified)
+                            }.onFailure {
+                                appendLog("err", "Probe", "探测常用设备失败: ${it.message}")
                             }
                         }
-                        _peerStatus.value = nextStatus
-                        if (savedMutated) {
-                            _savedPeers.value = savedList
-                            prefs.saveSavedPeers(savedList)
-                            syncTrustedPeersToCore(eng, savedList)
-                        }
                     }
+
+                    lanJob.await()
+                    verifyJob.await()
                 }
 
-                val all = unifiedPeers.value
-                val validSelected = _selectedTargets.value.filter { addr ->
-                    all.any { it.addr == addr && it.online && !it.unpaired }
-                }.toSet()
-                if (validSelected.isNotEmpty()) {
-                    _selectedTargets.value = validSelected
-                } else {
-                    all.firstOrNull { it.online && !it.unpaired }?.let { first ->
-                        _selectedTargets.value = setOf(first.addr)
-                    }
+                lastRefreshAtMs = System.currentTimeMillis()
+                val all = reconcileSelectedTargets()
+                if (userInitiated) {
+                    val onlineCount = all.count { it.online && !it.unpaired }
+                    emitToast(
+                        if (onlineCount > 0) "刷新完成：发现 $onlineCount 台在线设备"
+                        else "刷新完成：暂未发现在线设备",
+                    )
                 }
             } finally {
-                runCatching { if (tempLock.isHeld) tempLock.release() }
+                runCatching { if (tempLock?.isHeld == true) tempLock.release() }
                 _isScanning.value = false
             }
         }
+    }
+
+    fun probePeer(peer: UnifiedPeer) {
+        val sp = _savedPeers.value.firstOrNull { it.primaryAddr() == peer.key || it.addr == peer.addr }
+            ?: SavedPeer(
+                name = peer.name,
+                addr = peer.addr,
+                lanAddr = peer.lanAddr,
+                tailcatAddr = peer.tailcatAddr,
+                pairToken = peer.pairToken,
+            )
+        verifySinglePeer(sp, notifyUser = true)
     }
 
     fun addSavedPeer(name: String, rawAddr: String): String? {
@@ -564,18 +634,9 @@ class DriftRepository(private val appContext: Context) : EventListener {
         scope.launch {
             try {
                 DropTransferService.ensureRunning(appContext)
-                networkMonitor?.currentSnapshot(false)?.let { snap ->
-                    runCatching { eng.updateNetworkState(json.encodeToString(snap)) }
-                }
+                pushNetworkSnapshot(eng)
                 val pairedJson = eng.pairByQR(rawQr)
-                val dto = json.decodeFromString<PairedPeerDto>(pairedJson)
-                val sp = SavedPeer(
-                    name = dto.name.ifBlank { dto.addr },
-                    addr = dto.tailcatAddr.ifBlank { dto.lanAddr.ifBlank { dto.addr } },
-                    lanAddr = dto.lanAddr,
-                    tailcatAddr = dto.tailcatAddr,
-                    pairToken = dto.pairToken,
-                )
+                val sp = json.decodeFromString<PairedPeerDto>(pairedJson).toSavedPeer()
                 val routeKind = if (sp.lanAddr.isNotBlank()) "lan" else "tailcat"
                 upsertUnifiedPeer(sp, markOnline = true, routeKind = routeKind)
                 if (sp.pairToken.isNotBlank()) {
@@ -622,65 +683,170 @@ class DriftRepository(private val appContext: Context) : EventListener {
 
     private fun markPeersUnpaired(addrs: List<String>) {
         if (addrs.isEmpty()) return
-        val nextStatus = _peerStatus.value.toMutableMap()
-        var nextSelected = _selectedTargets.value
-        for (a in addrs) {
-            nextStatus[a] = PeerPresence(checked = true, online = false, unpaired = true)
-            nextSelected = nextSelected - a
+        _peerStatus.update { cur ->
+            cur.toMutableMap().apply {
+                for (a in addrs) {
+                    this[a] = PeerPresence(checked = true, online = false, unpaired = true)
+                }
+            }
         }
-        _peerStatus.value = nextStatus
-        _selectedTargets.value = nextSelected
+        _selectedTargets.update { it - addrs.toSet() }
     }
 
     private fun applySendRouteOutcomes(results: List<TargetResultDto>) {
-        if (results.isEmpty()) return
-        val nextStatus = _peerStatus.value.toMutableMap()
-        var changed = false
-        for (r in results) {
-            if (r.addr.isBlank() || (r.routeKind.isBlank() && r.connSummary.isBlank())) continue
-            val prev = nextStatus[r.addr]
-            nextStatus[r.addr] = PeerPresence(
-                checked = true,
-                online = true,
-                unpaired = false,
-                routeKind = r.routeKind.ifBlank { prev?.routeKind ?: "" },
-                connSummary = r.connSummary.ifBlank { prev?.connSummary ?: "" },
-                latencyMs = if (r.latencyMs > 0L) r.latencyMs else (prev?.latencyMs ?: 0L),
-            )
-            changed = true
-        }
-        if (changed) {
-            _peerStatus.value = nextStatus
+        val valid = results.filter { it.addr.isNotBlank() && (it.routeKind.isNotBlank() || it.connSummary.isNotBlank()) }
+        if (valid.isEmpty()) return
+        _peerStatus.update { cur ->
+            cur.toMutableMap().apply {
+                for (r in valid) {
+                    val prev = this[r.addr]
+                    this[r.addr] = PeerPresence(
+                        checked = true,
+                        online = true,
+                        unpaired = false,
+                        routeKind = r.routeKind.ifBlank { prev?.routeKind ?: "" },
+                        connSummary = r.connSummary.ifBlank { prev?.connSummary ?: "" },
+                        latencyMs = if (r.latencyMs > 0L) r.latencyMs else (prev?.latencyMs ?: 0L),
+                    )
+                }
+            }
         }
     }
 
-    private fun verifySinglePeer(sp: SavedPeer) {
-        val eng = engine ?: return
-        scope.launch {
-            val dto = PairedPeerDto(
-                key = sp.primaryAddr(),
-                name = sp.name,
-                addr = sp.primaryAddr(),
-                lanAddr = sp.lanAddr,
-                tailcatAddr = sp.tailcatAddr,
-                pairToken = sp.pairToken,
-            )
-            runCatching {
-                val resJson = eng.verifyPeers(json.encodeToString(listOf(dto)))
-                val first = json.decodeFromString<List<VerifyPeerResultDto>>(resJson).firstOrNull() ?: return@runCatching
-                val next = _peerStatus.value.toMutableMap()
-                next[first.key] = PeerPresence(
-                    checked = true,
-                    online = first.status == "online",
-                    unpaired = first.status == "unpaired",
-                    routeKind = first.routeKind,
-                    connSummary = first.connSummary,
-                    latencyMs = first.latencyMs,
-                )
-                _peerStatus.value = next
-                if (first.status == "online" && _selectedTargets.value.isEmpty()) {
-                    _selectedTargets.value = setOf(first.key)
+    private fun markPeersOfflineIfUnreachable(failed: List<TargetResultDto>) {
+        val offlineAddrs = failed.filter { r ->
+            !r.ok && !r.unpaired && r.addr.isNotBlank() &&
+                !r.error.contains("rejected", ignoreCase = true) &&
+                !r.error.contains("拒绝")
+        }.map { it.addr }
+        if (offlineAddrs.isEmpty()) return
+        _peerStatus.update { cur ->
+            cur.toMutableMap().apply {
+                for (a in offlineAddrs) {
+                    val prev = this[a]
+                    this[a] = PeerPresence(
+                        checked = true,
+                        online = false,
+                        unpaired = false,
+                        routeKind = prev?.routeKind ?: "",
+                    )
                 }
+            }
+        }
+        _selectedTargets.update { it - offlineAddrs.toSet() }
+    }
+
+    private fun applyVerifyResults(eng: Engine, verified: List<VerifyPeerResultDto>) {
+        if (verified.isEmpty()) return
+        val statusUpdates = mutableMapOf<String, PeerPresence>()
+        val removedKeys = mutableSetOf<String>()
+        var savedList = _savedPeers.value
+        var savedMutated = false
+
+        for (v in verified) {
+            val presence = PeerPresence(
+                checked = true,
+                online = v.status == "online",
+                unpaired = v.status == "unpaired",
+                routeKind = v.routeKind,
+                connSummary = v.connSummary,
+                latencyMs = v.latencyMs,
+            )
+            statusUpdates[v.key] = presence
+            if (v.status == "online") {
+                savedList = savedList.map { sp ->
+                    if (sp.primaryAddr() == v.key) {
+                        val newName = v.name.ifBlank { sp.name }
+                        val newLan = v.lanAddr.ifBlank { sp.lanAddr }
+                        val newTc = v.tailcatAddr.ifBlank { sp.tailcatAddr }
+                        val newPrimary = newTc.ifBlank { newLan.ifBlank { sp.addr } }
+                        if (newName != sp.name || newLan != sp.lanAddr || newTc != sp.tailcatAddr) {
+                            savedMutated = true
+                            if (newPrimary != v.key) {
+                                removedKeys += v.key
+                                statusUpdates[newPrimary] = presence
+                            }
+                            sp.copy(name = newName, addr = newPrimary, lanAddr = newLan, tailcatAddr = newTc)
+                        } else {
+                            sp
+                        }
+                    } else {
+                        sp
+                    }
+                }
+            }
+        }
+        _peerStatus.update { cur ->
+            cur.toMutableMap().apply {
+                removedKeys.forEach(::remove)
+                putAll(statusUpdates)
+            }
+        }
+        if (savedMutated) {
+            _savedPeers.value = savedList
+            prefs.saveSavedPeers(savedList)
+            syncTrustedPeersToCore(eng, savedList)
+        }
+    }
+
+    private fun reconcileSelectedTargets(preferredAddr: String? = null): List<UnifiedPeer> {
+        val all = buildUnifiedPeers(_savedPeers.value, _lanPeers.value, _peerStatus.value)
+        _selectedTargets.update { cur ->
+            val validSelected = cur.filter { addr ->
+                all.any { it.addr == addr && it.online && !it.unpaired }
+            }.toSet()
+            when {
+                preferredAddr != null && all.any { it.addr == preferredAddr && it.online && !it.unpaired } ->
+                    validSelected + preferredAddr
+                validSelected.isNotEmpty() -> validSelected
+                else -> all.firstOrNull { it.online && !it.unpaired }?.let { setOf(it.addr) } ?: emptySet()
+            }
+        }
+        return all
+    }
+
+    private fun verifySinglePeer(sp: SavedPeer, notifyUser: Boolean = false) {
+        val eng = engine ?: return
+        val key = sp.primaryAddr()
+        var started = false
+        _probingPeers.update { cur ->
+            if (key in cur) {
+                cur
+            } else {
+                started = true
+                cur + key
+            }
+        }
+        if (!started) return
+        scope.launch {
+            try {
+                pushNetworkSnapshot(eng)
+                runCatching {
+                    val resJson = eng.verifyPeers(json.encodeToString(listOf(sp.toPairedPeerDto())))
+                    val first = json.decodeFromString<List<VerifyPeerResultDto>>(resJson).firstOrNull() ?: return@runCatching
+                    applyVerifyResults(eng, listOf(first))
+                    val resolvedKey = _savedPeers.value
+                        .firstOrNull { it.primaryAddr() == first.key || it.lanAddr == first.key }
+                        ?.primaryAddr() ?: first.key
+                    reconcileSelectedTargets(preferredAddr = if (first.status == "online") resolvedKey else null)
+                    if (notifyUser) {
+                        val label = first.name.ifBlank { sp.name }
+                        when (first.status) {
+                            "online" -> {
+                                val via = first.connSummary.ifBlank {
+                                    if (first.routeKind == "lan") "局域网直连" else "跨网 P2P"
+                                }
+                                emitToast("$label 已上线 ($via)")
+                            }
+                            "unpaired" -> emitToast("$label 已移除配对，请重新扫码")
+                            else -> emitToast("$label 当前离线或未开启接收服务")
+                        }
+                    }
+                }.onFailure {
+                    if (notifyUser) emitToast("探测 ${sp.name} 失败: ${it.message}")
+                }
+            } finally {
+                _probingPeers.update { it - key }
             }
         }
     }
@@ -836,6 +1002,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
                 if (unpaired.isNotEmpty()) {
                     markPeersUnpaired(unpaired.map { it.addr })
                 }
+                markPeersOfflineIfUnreachable(fail)
                 applySendRouteOutcomes(ok)
 
                 if (ok.isNotEmpty()) {
@@ -915,7 +1082,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
             source = source,
             message = message,
         )
-        _logs.value = (listOf(entry) + _logs.value).take(200)
+        _logs.update { (listOf(entry) + it).take(200) }
     }
 
     private fun emitToast(msg: String) {
@@ -933,12 +1100,8 @@ class DriftRepository(private val appContext: Context) : EventListener {
 
         for (sp in saved) {
             val primary = sp.primaryAddr()
-            val lanUrl = sp.lanAddr.ifBlank {
-                if (primary.startsWith("http://") || primary.startsWith("https://")) primary else ""
-            }
-            val tcUrl = sp.tailcatAddr.ifBlank {
-                if (primary.startsWith("tailcat://")) primary else ""
-            }
+            val lanUrl = sp.effectiveLanAddr()
+            val tcUrl = sp.effectiveTailcatAddr()
             val st = statusMap[primary]
             val matchedLan = if (lanUrl.isNotBlank()) lanByAddr[lanUrl] else lanByAddr[primary]
             if (matchedLan != null) {
@@ -948,13 +1111,16 @@ class DriftRepository(private val appContext: Context) : EventListener {
             val unpaired = st?.unpaired == true
             val online = when {
                 unpaired -> false
-                st?.checked == true -> st.online
+                st?.online == true -> true
+                matchedLan != null && sp.pairToken.isBlank() -> true
+                st?.checked == true -> false
                 matchedLan != null -> true
                 else -> false
             }
             val routeKind = when {
-                st?.routeKind?.isNotBlank() == true -> st.routeKind
+                st?.online == true && st.routeKind.isNotBlank() -> st.routeKind
                 matchedLan != null -> "lan"
+                st?.routeKind?.isNotBlank() == true -> st.routeKind
                 tcUrl.isNotBlank() -> "tailcat"
                 else -> "lan"
             }

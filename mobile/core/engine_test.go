@@ -31,6 +31,7 @@ type testListener struct {
 	progress     chan ProgressEvent
 	paired       chan PairedPeerDTO
 	updated      chan PairedPeerDTO
+	lanPeers     chan []PeerDTO
 	progressHook func(ProgressEvent)
 	logs         []string
 }
@@ -44,6 +45,7 @@ func newTestListener() *testListener {
 		progress: make(chan ProgressEvent, 128),
 		paired:   make(chan PairedPeerDTO, 8),
 		updated:  make(chan PairedPeerDTO, 8),
+		lanPeers: make(chan []PeerDTO, 16),
 	}
 }
 
@@ -111,6 +113,16 @@ func (l *testListener) OnPeerUpdated(peerJSON string) {
 	var ev PairedPeerDTO
 	if err := json.Unmarshal([]byte(peerJSON), &ev); err == nil {
 		l.updated <- ev
+	}
+}
+
+func (l *testListener) OnLANPeersChanged(peersJSON string) {
+	var ev []PeerDTO
+	if err := json.Unmarshal([]byte(peersJSON), &ev); err == nil {
+		select {
+		case l.lanPeers <- ev:
+		default:
+		}
 	}
 }
 
@@ -679,6 +691,47 @@ func TestBidirectionalPairingAndRevocation(t *testing.T) {
 	if len(res) != 1 || res[0].OK || !res[0].Unpaired {
 		t.Fatalf("expected Unpaired=true after desktop removed phone, got %+v", res)
 	}
+}
+
+func TestForegroundLANDiscoveryLifecycleAndWiFiIfIndex(t *testing.T) {
+	idx := resolveWiFiIfIndex(NetworkSnapshot{
+		WiFiIPv4: "192.168.50.10",
+		Interfaces: []NetworkInterfaceDTO{
+			{Name: "rmnet_data0", Index: 3, IsUp: true, Multicast: true, Addrs: []string{"10.0.0.2/32"}},
+			{Name: "wlan0", Index: 17, IsUp: true, Multicast: true, Addrs: []string{"192.168.50.10/24"}},
+		},
+	})
+	if idx != 17 {
+		t.Fatalf("expected wifiIfIndex=17, got %d", idx)
+	}
+
+	// Fallback to wlan* when WiFiIPv4 is empty
+	idx2 := resolveWiFiIfIndex(NetworkSnapshot{
+		Interfaces: []NetworkInterfaceDTO{
+			{Name: "lo", Index: 1, IsUp: true, Loopback: true, Multicast: false, Addrs: []string{"127.0.0.1/8"}},
+			{Name: "wlan0", Index: 22, IsUp: true, Multicast: true, Addrs: []string{"fe80::1/64"}},
+		},
+	})
+	if idx2 != 22 {
+		t.Fatalf("expected fallback wlan0 ifIndex=22, got %d", idx2)
+	}
+
+	tmp := t.TempDir()
+	eng := mustNewEngine(t, EngineConfig{
+		DataDir:    filepath.Join(tmp, "data"),
+		ReceiveDir: filepath.Join(tmp, "recv"),
+		DeviceName: "Android-AutoDisc",
+	}, newTestListener())
+
+	// Idempotent start / trigger / scan reuse / stop must not race or deadlock.
+	eng.StartLANDiscovery()
+	eng.StartLANDiscovery()
+	if peersJSON, err := eng.ScanLANPeers(80); err != nil || !strings.HasPrefix(peersJSON, "[") {
+		t.Fatalf("ScanLANPeers while foreground discovery active failed: %q err=%v", peersJSON, err)
+	}
+	_ = eng.UpdateNetworkState(`{"wifi_ipv4":"192.168.50.10","interfaces":[{"name":"wlan0","index":17,"is_up":true,"multicast":true,"addrs":["192.168.50.10/24"]}]}`)
+	eng.StopLANDiscovery()
+	eng.StopLANDiscovery()
 }
 
 func itoa(n int) string {

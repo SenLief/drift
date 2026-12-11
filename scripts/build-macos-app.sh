@@ -62,8 +62,52 @@ cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "${APP_DIR}"
+SIGNED_FIXED=0
+if [ -n "${DRIFT_MACOS_PEM_PATH:-}" ]; then
+  if ! command -v rcodesign >/dev/null 2>&1; then
+    echo "error: DRIFT_MACOS_PEM_PATH is set but rcodesign is not installed" >&2
+    exit 1
+  fi
+  rcodesign sign --pem-file "${DRIFT_MACOS_PEM_PATH}" --timestamp-url none "${APP_DIR}"
+  SIGNED_FIXED=1
+elif [ -n "${DRIFT_MACOS_P12_PATH:-}" ] && command -v rcodesign >/dev/null 2>&1; then
+  TMP_PEM="$(mktemp)"
+  TMP_PASS="$(mktemp)"
+  trap 'rm -f "${TMP_PEM}" "${TMP_PASS}"' EXIT
+  chmod 600 "${TMP_PEM}" "${TMP_PASS}"
+  printf '%s' "${DRIFT_MACOS_P12_PASSWORD:-}" > "${TMP_PASS}"
+  if ! openssl pkcs12 -in "${DRIFT_MACOS_P12_PATH}" -nodes -passin "file:${TMP_PASS}" -out "${TMP_PEM}" 2>/dev/null; then
+    openssl pkcs12 -legacy -in "${DRIFT_MACOS_P12_PATH}" -nodes -passin "file:${TMP_PASS}" -out "${TMP_PEM}"
+  fi
+  rcodesign sign --pem-file "${TMP_PEM}" --timestamp-url none "${APP_DIR}"
+  rm -f "${TMP_PEM}" "${TMP_PASS}"
+  trap - EXIT
+  SIGNED_FIXED=1
+elif command -v codesign >/dev/null 2>&1; then
+  IDENTITY="${DRIFT_MACOS_SIGN_IDENTITY:-}"
+  if [ -z "${IDENTITY}" ] && command -v security >/dev/null 2>&1; then
+    # Auto-detect the local fixed Drift signing certificate if imported into macOS Keychain.
+    if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Drift Code Signing"'; then
+      IDENTITY="Drift Code Signing"
+    fi
+  fi
+  if [ -n "${IDENTITY}" ]; then
+    codesign --force --deep --sign "${IDENTITY}" "${APP_DIR}"
+    SIGNED_FIXED=1
+  elif [ "${DRIFT_REQUIRE_MACOS_SIGNING:-0}" = "1" ]; then
+    echo "error: DRIFT_REQUIRE_MACOS_SIGNING=1 but no fixed macOS signing certificate is configured" >&2
+    exit 1
+  else
+    echo "warning: using ad-hoc signature for ${APP_DIR}; run ./scripts/init-signing-keys.sh for fixed signing" >&2
+    codesign --force --deep --sign - "${APP_DIR}"
+  fi
+elif [ "${DRIFT_REQUIRE_MACOS_SIGNING:-0}" = "1" ]; then
+  echo "error: DRIFT_REQUIRE_MACOS_SIGNING=1 but neither rcodesign nor codesign is available" >&2
+  exit 1
+fi
+
+if [ "${SIGNED_FIXED}" = "1" ]; then
+  echo "Signed ${APP_DIR} with fixed certificate"
 fi
 
 # Touch bundle root so Finder immediately refreshes the AppIcon cache.

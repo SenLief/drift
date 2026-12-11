@@ -1,9 +1,45 @@
+import org.gradle.api.GradleException
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
+
+val keystoreProps = Properties().apply {
+    val propsFile = rootProject.file("keystore.properties")
+    if (propsFile.isFile) {
+        propsFile.inputStream().use { load(it) }
+    }
+}
+
+fun signingSetting(envKey: String, propKey: String): String =
+    System.getenv(envKey)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: keystoreProps.getProperty(propKey)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: ""
+
+val releaseStorePathRaw = signingSetting("DRIFT_ANDROID_KEYSTORE_PATH", "storeFile")
+val releaseStoreFile = releaseStorePathRaw.takeIf { it.isNotEmpty() }?.let { raw ->
+    val expanded = if (raw.startsWith("~/")) {
+        System.getProperty("user.home") + raw.removePrefix("~")
+    } else {
+        raw
+    }
+    val f = file(expanded)
+    if (f.isAbsolute) f else rootProject.file(expanded)
+}
+val releaseStorePassword = signingSetting("DRIFT_ANDROID_STORE_PASSWORD", "storePassword")
+val releaseKeyAlias = signingSetting("DRIFT_ANDROID_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = signingSetting("DRIFT_ANDROID_KEY_PASSWORD", "keyPassword")
+val requireReleaseSigning = System.getenv("DRIFT_REQUIRE_RELEASE_SIGNING") == "1" ||
+    (findProperty("requireReleaseSigning")?.toString()?.equals("true", ignoreCase = true) == true)
+val hasReleaseSigning = releaseStoreFile != null &&
+    releaseStoreFile.isFile &&
+    releaseStorePassword.isNotEmpty() &&
+    releaseKeyAlias.isNotEmpty() &&
+    releaseKeyPassword.isNotEmpty()
 
 val driftVersionRaw = (findProperty("driftVersion") as String?)
     ?.trim()
@@ -39,11 +75,35 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = when {
+                hasReleaseSigning -> signingConfigs.getByName("release")
+                requireReleaseSigning -> throw GradleException(
+                    "Release signing is required (DRIFT_REQUIRE_RELEASE_SIGNING=1), but Android keystore configuration is missing or storeFile does not exist ($releaseStorePathRaw). " +
+                        "Configure DRIFT_ANDROID_KEYSTORE_PATH / DRIFT_ANDROID_STORE_PASSWORD / DRIFT_ANDROID_KEY_ALIAS / DRIFT_ANDROID_KEY_PASSWORD or mobile/android/keystore.properties.",
+                )
+                else -> {
+                    logger.warn("WARNING: Release keystore not configured; falling back to debug signing. Run ./scripts/init-signing-keys.sh for fixed upgradeable signing.")
+                    signingConfigs.getByName("debug")
+                }
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

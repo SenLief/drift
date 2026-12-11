@@ -1,13 +1,17 @@
 package com.drift.drop.ui.components
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.util.Size
+import android.view.MotionEvent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
@@ -18,6 +22,7 @@ import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -52,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -67,20 +74,26 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.EncodeHintType
-import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.min
 
-fun generateQrBitmap(content: String, sizePx: Int = 480): Bitmap? {
+fun generateQrBitmap(content: String, sizePx: Int = 0): Bitmap? {
     if (content.isBlank()) return null
     return runCatching {
         val hints = mapOf(
             EncodeHintType.CHARACTER_SET to "UTF-8",
+            EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.L,
             EncodeHintType.MARGIN to 2,
         )
+        // sizePx == 0 yields a crisp 1px-per-module bitmap drawn with FilterQuality.None.
         val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
         val w = matrix.width
         val h = matrix.height
@@ -133,9 +146,10 @@ fun QrCodeDialog(
                         Image(
                             bitmap = bmp.asImageBitmap(),
                             contentDescription = "配对二维码",
+                            filterQuality = FilterQuality.None,
                             modifier = Modifier
                                 .padding(12.dp)
-                                .size(220.dp),
+                                .size(240.dp),
                         )
                     }
                 }
@@ -229,19 +243,34 @@ fun QrScannerDialog(
     }
 }
 
+@SuppressLint("ClickableViewAccessibility")
 @Composable
 private fun CameraQrPreview(
     onScanned: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     val handled = remember { AtomicBoolean(false) }
     val boundProvider = remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    val boundCamera = remember { mutableStateOf<Camera?>(null) }
+    var zoomRatio by remember { mutableFloatStateOf(1f) }
+
+    fun applyZoom(target: Float) {
+        val cam = boundCamera.value ?: return
+        val zs = cam.cameraInfo.zoomState.value
+        val clamped = if (zs != null) {
+            target.coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
+        } else {
+            target
+        }
+        zoomRatio = clamped
+        runCatching { cam.cameraControl.setZoomRatio(clamped) }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
+            boundCamera.value = null
             runCatching { boundProvider.value?.unbindAll() }
             boundProvider.value = null
             cameraExecutor.shutdown()
@@ -256,15 +285,18 @@ private fun CameraQrPreview(
                 val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                 cameraProviderFuture.addListener(
                     {
+                        if (cameraExecutor.isShutdown) return@addListener
                         val cameraProvider = runCatching { cameraProviderFuture.get() }.getOrNull() ?: return@addListener
                         boundProvider.value = cameraProvider
                         val preview = Preview.Builder().build().also {
                             it.surfaceProvider = previewView.surfaceProvider
                         }
+                        // High-density pairing QR codes (Version 9-12) need >= 720p portrait width
+                        // so each module gets 6-10+ camera pixels even when scanning computer screens.
                         val resSelector = ResolutionSelector.Builder()
                             .setResolutionStrategy(
                                 ResolutionStrategy(
-                                    Size(640, 480),
+                                    Size(1280, 720),
                                     ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
                                 ),
                             )
@@ -279,7 +311,7 @@ private fun CameraQrPreview(
                             }
                         }
                         analysis.setAnalyzer(cameraExecutor, analyzer)
-                        runCatching {
+                        val camera = runCatching {
                             cameraProvider.unbindAll()
                             cameraProvider.bindToLifecycle(
                                 lifecycleOwner,
@@ -287,6 +319,34 @@ private fun CameraQrPreview(
                                 preview,
                                 analysis,
                             )
+                        }.getOrNull()
+                        boundCamera.value = camera
+
+                        if (camera != null) {
+                            // Trigger an initial center focus lock once the preview surface is laid out.
+                            previewView.post {
+                                if (previewView.width > 0 && previewView.height > 0) {
+                                    val pt = previewView.meteringPointFactory.createPoint(
+                                        previewView.width / 2f,
+                                        previewView.height / 2f,
+                                    )
+                                    val action = FocusMeteringAction.Builder(pt)
+                                        .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                        .build()
+                                    runCatching { camera.cameraControl.startFocusAndMetering(action) }
+                                }
+                            }
+                            // Allow tap-to-focus anywhere on the camera preview.
+                            previewView.setOnTouchListener { _, event ->
+                                if (event.action == MotionEvent.ACTION_UP) {
+                                    val pt = previewView.meteringPointFactory.createPoint(event.x, event.y)
+                                    val action = FocusMeteringAction.Builder(pt)
+                                        .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                        .build()
+                                    runCatching { camera.cameraControl.startFocusAndMetering(action) }
+                                }
+                                true
+                            }
                         }
                     },
                     ContextCompat.getMainExecutor(ctx),
@@ -328,18 +388,47 @@ private fun CameraQrPreview(
                 .border(2.5.dp, Color(0xFF60A5FA), RoundedCornerShape(18.dp)),
         )
 
-        Text(
-            text = "支持扫描桌面端或另一台手机上的局域网 / Tailcat 收件二维码",
-            color = Color(0xDDFFFFFF),
-            style = MaterialTheme.typography.bodySmall,
-            textAlign = TextAlign.Center,
+        // Zoom controls + tip
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(horizontal = 28.dp, vertical = 52.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color(0x88000000))
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-        )
+                .padding(horizontal = 28.dp, vertical = 44.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0x88000000))
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            ) {
+                listOf(1f to "1×", 1.5f to "1.5×", 2f to "2×").forEach { (ratio, label) ->
+                    val active = kotlin.math.abs(zoomRatio - ratio) < 0.15f
+                    Text(
+                        text = label,
+                        color = if (active) Color.Black else Color.White,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (active) Color(0xFF93C5FD) else Color.Transparent)
+                            .clickable { applyZoom(ratio) }
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                    )
+                }
+            }
+            Text(
+                text = "请将二维码置于框内 · 轻点画面可重新对焦，偏远或近距虚焦时可切换 1.5×/2×",
+                color = Color(0xDDFFFFFF),
+                style = MaterialTheme.typography.bodySmall,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0x88000000))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            )
+        }
     }
 }
 
@@ -347,22 +436,22 @@ private class ZxingQrAnalyzer(
     private val onResult: (String) -> Unit,
 ) : ImageAnalysis.Analyzer {
 
-    private val reader = MultiFormatReader().apply {
-        setHints(
-            mapOf(
-                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                DecodeHintType.TRY_HARDER to true,
-            ),
-        )
-    }
+    private val reader = QRCodeReader()
+    private val hints = mapOf(
+        DecodeHintType.TRY_HARDER to true,
+        DecodeHintType.ALSO_INVERTED to true,
+        DecodeHintType.CHARACTER_SET to "UTF-8",
+    )
 
     private var rawBuf = ByteArray(0)
     private var tightBuf = ByteArray(0)
+    private var frameCounter = 0
 
     override fun analyze(image: ImageProxy) {
         try {
             val plane = image.planes.firstOrNull() ?: return
             val buffer = plane.buffer
+            buffer.rewind()
             val remaining = buffer.remaining()
             if (rawBuf.size < remaining) {
                 rawBuf = ByteArray(remaining)
@@ -372,23 +461,59 @@ private class ZxingQrAnalyzer(
             val width = image.width
             val height = image.height
             val rowStride = plane.rowStride
-            val data = if (rowStride == width) {
+            val pixelStride = plane.pixelStride
+            val data = if (rowStride == width && pixelStride == 1) {
                 rawBuf
             } else {
                 val needed = width * height
                 if (tightBuf.size < needed) {
                     tightBuf = ByteArray(needed)
                 }
-                for (y in 0 until height) {
-                    val srcPos = y * rowStride
-                    if (srcPos + width <= remaining) {
-                        System.arraycopy(rawBuf, srcPos, tightBuf, y * width, width)
+                if (pixelStride == 1) {
+                    for (y in 0 until height) {
+                        val srcPos = y * rowStride
+                        if (srcPos + width <= remaining) {
+                            System.arraycopy(rawBuf, srcPos, tightBuf, y * width, width)
+                        }
+                    }
+                } else {
+                    for (y in 0 until height) {
+                        val rowStart = y * rowStride
+                        val dstRow = y * width
+                        for (x in 0 until width) {
+                            val idx = rowStart + x * pixelStride
+                            if (idx < remaining) {
+                                tightBuf[dstRow + x] = rawBuf[idx]
+                            }
+                        }
                     }
                 }
                 tightBuf
             }
 
-            val source = PlanarYUVLuminanceSource(
+            // Pass 1 & 2: center square crop matching the viewfinder (excludes surrounding screen UI clutter).
+            val cropSide = (min(width, height) * 0.78f).toInt().coerceAtLeast(1)
+            val cropLeft = (width - cropSide) / 2
+            val cropTop = (height - cropSide) / 2
+            val centerSource = PlanarYUVLuminanceSource(
+                data,
+                width,
+                height,
+                cropLeft,
+                cropTop,
+                cropSide,
+                cropSide,
+                false,
+            )
+            val centerText = tryDecode(centerSource, useHybrid = true)
+                ?: tryDecode(centerSource, useHybrid = false)
+            if (!centerText.isNullOrBlank()) {
+                onResult(centerText)
+                return
+            }
+
+            // Pass 3: full-frame fallback (alternating Hybrid / GlobalHistogram across frames).
+            val fullSource = PlanarYUVLuminanceSource(
                 data,
                 width,
                 height,
@@ -398,16 +523,27 @@ private class ZxingQrAnalyzer(
                 height,
                 false,
             )
-            val bitmap = BinaryBitmap(HybridBinarizer(source))
-            val text = reader.decodeWithState(bitmap).text
-            if (!text.isNullOrBlank()) {
-                onResult(text)
+            val useHybridFull = (frameCounter++ and 1) == 0
+            val fullText = tryDecode(fullSource, useHybrid = useHybridFull)
+            if (!fullText.isNullOrBlank()) {
+                onResult(fullText)
             }
         } catch (_: Exception) {
             // Expected when no QR code is present in the frame.
         } finally {
             reader.reset()
             image.close()
+        }
+    }
+
+    private fun tryDecode(source: PlanarYUVLuminanceSource, useHybrid: Boolean): String? {
+        return try {
+            val binarizer = if (useHybrid) HybridBinarizer(source) else GlobalHistogramBinarizer(source)
+            reader.decode(BinaryBitmap(binarizer), hints).text
+        } catch (_: Exception) {
+            null
+        } finally {
+            reader.reset()
         }
     }
 }

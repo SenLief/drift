@@ -46,7 +46,10 @@ func BuildPairingQR(deviceName, lanURL, tailcatURL, pairCode string) string {
 		q.Set("lan", lan)
 	}
 	if tc := NormalizeAddr(tailcatURL); tc != "" {
-		q.Set("tc", tc)
+		// Store bare "tc..." without the redundant "tailcat://" scheme to save 16
+		// percent-encoded characters and lower the QR code version; ParsePeerQR
+		// restores "tailcat://" via NormalizeAddr (100% compatible with older builds).
+		q.Set("tc", strings.TrimPrefix(tc, "tailcat://"))
 	}
 	if code := strings.TrimSpace(pairCode); code != "" {
 		q.Set("code", code)

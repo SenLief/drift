@@ -15,6 +15,15 @@ tailcat_key*.json
 docker/config/
 docker/data/
 
+# Release signing keys & local signing configs (NEVER commit!)
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+mobile/android/keystore.properties
+signing/
+
 # Local memory & handoff docs
 PROJECT_MEMORY.md
 

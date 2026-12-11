@@ -97,13 +97,6 @@ data class PeerDto(
 )
 
 @Serializable
-data class ProbeResultDto(
-    val addr: String = "",
-    val online: Boolean = false,
-    @SerialName("latency_ms") val latencyMs: Long = 0L,
-)
-
-@Serializable
 data class SendTargetDto(
     val name: String,
     val addr: String,
@@ -196,14 +189,6 @@ data class NetworkSnapshotDto(
     @SerialName("network_changed") val networkChanged: Boolean = false,
 )
 
-@Serializable
-data class ParsedQrPeerDto(
-    val name: String = "",
-    @SerialName("lan_url") val lanUrl: String = "",
-    @SerialName("tailcat_url") val tailcatUrl: String = "",
-    @SerialName("preferred_addr") val preferredAddr: String = "",
-)
-
 // --- Android App Persistent & UI Models ---
 
 @Serializable
@@ -235,6 +220,16 @@ data class SavedPeer(
 ) {
     fun primaryAddr(): String =
         tailcatAddr.ifBlank { lanAddr.ifBlank { addr } }
+
+    fun effectiveLanAddr(): String = lanAddr.ifBlank {
+        val primary = primaryAddr()
+        if (primary.startsWith("http://") || primary.startsWith("https://")) primary else ""
+    }
+
+    fun effectiveTailcatAddr(): String = tailcatAddr.ifBlank {
+        val primary = primaryAddr()
+        if (primary.startsWith("tailcat://")) primary else ""
+    }
 }
 
 data class PeerPresence(

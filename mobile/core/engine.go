@@ -45,8 +45,16 @@ type Engine struct {
 	dropKey string
 	nodeKey string
 
-	netMu    sync.RWMutex
-	wifiIPv4 string
+	netMu       sync.RWMutex
+	wifiIPv4    string
+	wifiIfIndex int
+
+	// Foreground LAN auto-discovery (active only while app is in foreground)
+	fgDiscMu     sync.Mutex
+	fgDiscGen    uint64
+	fgDisc       *drop.Discovery
+	fgDiscCancel context.CancelFunc
+	fgDiscWG     sync.WaitGroup
 
 	listener EventListener
 
@@ -961,10 +969,14 @@ func (e *Engine) StartLANReceiver() error {
 
 func (e *Engine) runLANAnnouncer(ctx context.Context, port int, localIP string, cfg EngineConfig) {
 	defer e.lanWG.Done()
+	e.netMu.RLock()
+	wifiIfIdx := e.wifiIfIndex
+	e.netMu.RUnlock()
 	disc := drop.NewDiscovery(drop.PeerInfo{
 		DeviceName: cfg.DeviceName,
 		NodeKey:    e.nodeKey,
 		LANAddr:    localIP,
+		LANIfIndex: wifiIfIdx,
 		Port:       port,
 	}, cfg.MulticastAddr)
 	if err := disc.Run(ctx); err != nil && ctx.Err() == nil {
@@ -1145,33 +1157,7 @@ func (e *Engine) StopTailcatReceiver() {
 	e.emitReceiverState()
 }
 
-// ScanLANPeers runs an on-demand LAN multicast scan and returns a JSON array of PeerDTO.
-func (e *Engine) ScanLANPeers(timeoutMs int) (string, error) {
-	if timeoutMs <= 0 {
-		timeoutMs = defaultScanTimeoutMs
-	}
-	cfg := e.getConfig()
-	e.recvMu.Lock()
-	activePort := e.lanPort
-	e.recvMu.Unlock()
-	if activePort <= 0 {
-		activePort = cfg.Port
-	}
-
-	e.netMu.RLock()
-	wifiIP := e.wifiIPv4
-	e.netMu.RUnlock()
-
-	peers, err := drop.ScanOnce(e.bgCtx, drop.PeerInfo{
-		DeviceName: cfg.DeviceName,
-		NodeKey:    e.nodeKey,
-		LANAddr:    wifiIP,
-		Port:       activePort,
-	}, cfg.MulticastAddr, time.Duration(timeoutMs)*time.Millisecond)
-	if err != nil {
-		return "", err
-	}
-
+func peerInfosToDTOs(peers []drop.PeerInfo) []PeerDTO {
 	dtos := make([]PeerDTO, 0, len(peers))
 	for _, p := range peers {
 		if p.LANAddr == "" || p.Port <= 0 {
@@ -1185,7 +1171,166 @@ func (e *Engine) ScanLANPeers(timeoutMs int) (string, error) {
 			Addr:       fmt.Sprintf("http://%s:%d", p.LANAddr, p.Port),
 		})
 	}
-	b, err := json.Marshal(dtos)
+	return dtos
+}
+
+// StartLANDiscovery starts (or triggers a fresh probe on) continuous foreground LAN
+// auto-discovery. Discovered and expired peers are pushed live via EventListener.OnLANPeersChanged.
+// Call StopLANDiscovery when the app enters the background to avoid battery drain.
+func (e *Engine) StartLANDiscovery() {
+	e.fgDiscMu.Lock()
+	if e.fgDisc != nil && e.fgDiscCancel != nil {
+		disc := e.fgDisc
+		e.fgDiscMu.Unlock()
+		disc.TriggerProbe()
+		return
+	}
+	e.startLANDiscoveryLocked()
+	e.fgDiscMu.Unlock()
+}
+
+func (e *Engine) startLANDiscoveryLocked() {
+	cfg := e.getConfig()
+	e.netMu.RLock()
+	wifiIP := e.wifiIPv4
+	wifiIfIdx := e.wifiIfIndex
+	e.netMu.RUnlock()
+
+	e.fgDiscGen++
+	gen := e.fgDiscGen
+	discCtx, discCancel := context.WithCancel(e.bgCtx)
+	disc := drop.NewDiscovery(drop.PeerInfo{
+		DeviceName: cfg.DeviceName,
+		NodeKey:    e.nodeKey,
+		LANAddr:    wifiIP,
+		LANIfIndex: wifiIfIdx,
+		Port:       cfg.Port,
+	}, cfg.MulticastAddr)
+	disc.ProbeOnly = true
+	disc.OnChange = func(peers []drop.PeerInfo) {
+		e.fgDiscMu.Lock()
+		stale := e.fgDiscGen != gen
+		e.fgDiscMu.Unlock()
+		if stale || e.listener == nil {
+			return
+		}
+		b, err := json.Marshal(peerInfosToDTOs(peers))
+		if err == nil {
+			e.listener.OnLANPeersChanged(string(b))
+		}
+	}
+	e.fgDisc = disc
+	e.fgDiscCancel = discCancel
+	e.fgDiscWG.Add(1)
+
+	go func() {
+		defer e.fgDiscWG.Done()
+		if err := disc.Run(discCtx); err != nil && discCtx.Err() == nil && e.bgCtx.Err() == nil {
+			e.fgDiscMu.Lock()
+			if e.fgDiscGen == gen {
+				e.fgDisc = nil
+				e.fgDiscCancel = nil
+			}
+			e.fgDiscMu.Unlock()
+			e.emitLog("err", "LAN", "局域网自动发现异常: "+err.Error())
+		}
+	}()
+}
+
+func (e *Engine) restartLANDiscoveryIfActive() {
+	e.fgDiscMu.Lock()
+	cancel := e.fgDiscCancel
+	if cancel == nil {
+		e.fgDiscMu.Unlock()
+		return
+	}
+	e.fgDiscGen++
+	gen := e.fgDiscGen
+	e.fgDisc = nil
+	e.fgDiscCancel = nil
+	e.fgDiscMu.Unlock()
+
+	cancel()
+	e.fgDiscWG.Wait()
+
+	e.fgDiscMu.Lock()
+	if e.bgCtx.Err() == nil && e.fgDiscGen == gen && e.fgDiscCancel == nil {
+		e.startLANDiscoveryLocked()
+	}
+	e.fgDiscMu.Unlock()
+}
+
+// StopLANDiscovery stops foreground LAN auto-discovery and closes its multicast socket.
+func (e *Engine) StopLANDiscovery() {
+	e.fgDiscMu.Lock()
+	e.fgDiscGen++
+	cancel := e.fgDiscCancel
+	e.fgDisc = nil
+	e.fgDiscCancel = nil
+	e.fgDiscMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	e.fgDiscWG.Wait()
+}
+
+// ScanLANPeers runs an on-demand LAN multicast scan and returns a JSON array of PeerDTO.
+// When foreground LAN auto-discovery is already active, it reuses that socket via TriggerProbe
+// instead of binding a duplicate multicast listener.
+func (e *Engine) ScanLANPeers(timeoutMs int) (string, error) {
+	if timeoutMs <= 0 {
+		timeoutMs = defaultScanTimeoutMs
+	}
+	window := time.Duration(timeoutMs) * time.Millisecond
+
+	e.fgDiscMu.Lock()
+	fg := e.fgDisc
+	e.fgDiscMu.Unlock()
+	if fg != nil {
+		fg.TriggerProbe()
+		timer := time.NewTimer(window)
+		select {
+		case <-e.bgCtx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		b, err := json.Marshal(peerInfosToDTOs(fg.Peers()))
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+
+	cfg := e.getConfig()
+	e.recvMu.Lock()
+	lanRunning := e.lanLn != nil
+	activePort := e.lanPort
+	e.recvMu.Unlock()
+	if !lanRunning {
+		// Pass Port=0 so ScanOnce runs in ProbeOnly mode without falsely advertising a closed receiver.
+		activePort = 0
+	} else if activePort <= 0 {
+		activePort = cfg.Port
+	}
+
+	e.netMu.RLock()
+	wifiIP := e.wifiIPv4
+	wifiIfIdx := e.wifiIfIndex
+	e.netMu.RUnlock()
+
+	peers, err := drop.ScanOnce(e.bgCtx, drop.PeerInfo{
+		DeviceName: cfg.DeviceName,
+		NodeKey:    e.nodeKey,
+		LANAddr:    wifiIP,
+		LANIfIndex: wifiIfIdx,
+		Port:       activePort,
+	}, cfg.MulticastAddr, window)
+	if err != nil {
+		return "", err
+	}
+
+	b, err := json.Marshal(peerInfosToDTOs(peers))
 	if err != nil {
 		return "", err
 	}
@@ -1574,6 +1719,33 @@ func (e *Engine) CancelSend(taskID string) bool {
 	return true
 }
 
+func resolveWiFiIfIndex(snap NetworkSnapshot) int {
+	wifiIP := strings.TrimSpace(snap.WiFiIPv4)
+	if wifiIP != "" {
+		for _, ifi := range snap.Interfaces {
+			if ifi.Index <= 0 {
+				continue
+			}
+			for _, raw := range ifi.Addrs {
+				host := strings.TrimSpace(strings.SplitN(raw, "/", 2)[0])
+				if host == wifiIP {
+					return ifi.Index
+				}
+			}
+		}
+	}
+	for _, ifi := range snap.Interfaces {
+		if ifi.Index <= 0 || !ifi.IsUp || ifi.Loopback || !ifi.Multicast {
+			continue
+		}
+		lower := strings.ToLower(strings.TrimSpace(ifi.Name))
+		if strings.HasPrefix(lower, "wlan") || strings.HasPrefix(lower, "wifi") || strings.HasPrefix(lower, "eth") {
+			return ifi.Index
+		}
+	}
+	return 0
+}
+
 // UpdateNetworkState pushes OS network interface / Wi-Fi IPv4 / default route changes
 // from Android ConnectivityManager (or iOS NWPathMonitor) into Go & Tailscale netmon.
 func (e *Engine) UpdateNetworkState(snapshotJSON string) error {
@@ -1584,9 +1756,12 @@ func (e *Engine) UpdateNetworkState(snapshotJSON string) error {
 	applyPlatformNetworkSnapshot(snap)
 
 	wifiIP := strings.TrimSpace(snap.WiFiIPv4)
+	wifiIfIdx := resolveWiFiIfIndex(snap)
 	e.netMu.Lock()
 	prevIP := e.wifiIPv4
+	prevIfIdx := e.wifiIfIndex
 	e.wifiIPv4 = wifiIP
+	e.wifiIfIndex = wifiIfIdx
 	e.netMu.Unlock()
 
 	if snap.NetworkChanged {
@@ -1594,8 +1769,10 @@ func (e *Engine) UpdateNetworkState(snapshotJSON string) error {
 		e.emitLog("info", "Net", fmt.Sprintf("网络状态变更 (if=%s wifi=%s)", snap.DefaultIfName, wifiIP))
 	}
 
-	// If LAN receiver is active and Wi-Fi IP changed, refresh displayed LAN URL and restart multicast announcer.
-	if wifiIP != prevIP {
+	netBindingChanged := wifiIP != prevIP || wifiIfIdx != prevIfIdx
+
+	// If LAN receiver is active and Wi-Fi IP/interface changed, refresh displayed LAN URL and restart multicast announcer.
+	if netBindingChanged {
 		e.recvMu.Lock()
 		lanActive := e.lanLn != nil
 		port := e.lanPort
@@ -1616,6 +1793,9 @@ func (e *Engine) UpdateNetworkState(snapshotJSON string) error {
 		if lanActive {
 			e.emitReceiverState()
 		}
+
+		// Also rebind foreground LAN auto-discovery to the new Wi-Fi interface if active.
+		e.restartLANDiscoveryIfActive()
 	}
 	return nil
 }
@@ -1650,6 +1830,7 @@ func (e *Engine) Shutdown() {
 	}
 	e.offerMu.Unlock()
 
+	e.StopLANDiscovery()
 	e.StopLANReceiver()
 	e.StopTailcatReceiver()
 	e.bgWG.Wait()
