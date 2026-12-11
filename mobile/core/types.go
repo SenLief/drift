@@ -44,9 +44,12 @@ type EngineConfig struct {
 	Port           int      `json:"port,omitempty"`
 	MulticastAddr  string   `json:"multicast_addr,omitempty"`
 	AutoAccept     bool     `json:"auto_accept"`
-	AllowPeers     []string `json:"allow_peers,omitempty"`
-	PresharedKey   string   `json:"preshared_key,omitempty"`
-	DERPMapJSON    string   `json:"derp_map_json,omitempty"`
+	AllowPeers         []string        `json:"allow_peers,omitempty"`
+	PresharedKey       string          `json:"preshared_key,omitempty"`
+	UseCustomDERP      bool            `json:"use_custom_derp,omitempty"`
+	DERPFallbackPublic bool            `json:"derp_fallback_public,omitempty"`
+	CustomDERPNodes    []drop.DERPNode `json:"custom_derp_nodes,omitempty"`
+	DERPMapJSON        string          `json:"derp_map_json,omitempty"`
 	MemLimitMB     int      `json:"mem_limit_mb,omitempty"`
 	IdleGraceSec   int      `json:"idle_grace_sec,omitempty"`
 	OfferTimeoutMs int      `json:"offer_timeout_ms,omitempty"`
@@ -63,6 +66,7 @@ type ReceiverState struct {
 	TailcatBusy    bool   `json:"tailcat_busy"`
 	TailcatURL     string `json:"tailcat_url,omitempty"`
 	TailcatError   string `json:"tailcat_error,omitempty"`
+	ActiveDERP     string `json:"active_derp,omitempty"`
 	AutoAccept     bool   `json:"auto_accept"`
 	DeviceName     string `json:"device_name"`
 	ReceiveDir     string `json:"receive_dir"`
@@ -173,29 +177,32 @@ type TargetResult struct {
 
 // PairedPeerDTO represents one unified saved device (LAN fast-path + Tailcat primary + mutual PairToken).
 type PairedPeerDTO struct {
-	Key         string `json:"key"`
-	Name        string `json:"name"`
-	Addr        string `json:"addr"`
-	LANAddr     string `json:"lan_addr,omitempty"`
-	TailcatAddr string `json:"tailcat_addr,omitempty"`
-	PairToken   string `json:"pair_token,omitempty"`
+	Key         string          `json:"key"`
+	Name        string          `json:"name"`
+	Addr        string          `json:"addr"`
+	LANAddr     string          `json:"lan_addr,omitempty"`
+	TailcatAddr string          `json:"tailcat_addr,omitempty"`
+	PairToken   string          `json:"pair_token,omitempty"`
+	DERPNodes   []drop.DERPNode `json:"derp_nodes,omitempty"`
 }
 
 // VerifyPeerResult reports online/unpaired/offline status, active route, and refreshed peer addresses.
 type VerifyPeerResult struct {
-	Key         string `json:"key"`
-	Status      string `json:"status"` // "online", "unpaired", or "offline"
-	RouteKind   string `json:"route_kind,omitempty"`
-	ConnSummary string `json:"conn_summary,omitempty"`
-	LatencyMs   int64  `json:"latency_ms"`
-	Name        string `json:"name,omitempty"`
-	LANAddr     string `json:"lan_addr,omitempty"`
-	TailcatAddr string `json:"tailcat_addr,omitempty"`
+	Key         string          `json:"key"`
+	Status      string          `json:"status"` // "online", "unpaired", or "offline"
+	RouteKind   string          `json:"route_kind,omitempty"`
+	ConnSummary string          `json:"conn_summary,omitempty"`
+	LatencyMs   int64           `json:"latency_ms"`
+	Name        string          `json:"name,omitempty"`
+	LANAddr     string          `json:"lan_addr,omitempty"`
+	TailcatAddr string          `json:"tailcat_addr,omitempty"`
+	DERPNodes   []drop.DERPNode `json:"derp_nodes,omitempty"`
 }
 
 // PairingQRDTO is returned by Engine.GeneratePairingQR.
 type PairingQRDTO struct {
 	QRPayload    string `json:"qr_payload"`
+	LANQRPayload string `json:"lan_qr_payload,omitempty"`
 	PairCode     string `json:"pair_code"`
 	LANURL       string `json:"lan_url,omitempty"`
 	TailcatURL   string `json:"tailcat_url,omitempty"`

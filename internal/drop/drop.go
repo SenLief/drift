@@ -34,36 +34,52 @@ const (
 // pairing token and requires scanning a fresh pairing QR code.
 var ErrUnpaired = errors.New("peer removed pairing: please scan QR code to pair again")
 
+// DERPNode describes a single custom DERP relay server entry shared across
+// config, pairing exchange, and sender-side failover.
+type DERPNode struct {
+	Name             string `yaml:"name,omitempty" json:"name,omitempty"`
+	Host             string `yaml:"host" json:"host"`
+	DERPPort         int    `yaml:"derp_port,omitempty" json:"derp_port,omitempty"`
+	STUNPort         int    `yaml:"stun_port,omitempty" json:"stun_port,omitempty"`
+	IPv4             string `yaml:"ipv4,omitempty" json:"ipv4,omitempty"`
+	InsecureForTests bool   `yaml:"insecure_for_tests,omitempty" json:"insecure_for_tests,omitempty"`
+	Disabled         bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`
+}
+
 type PairRequest struct {
-	PairCode       string `json:"pair_code"`
-	PeerName       string `json:"peer_name"`
-	PeerLANURL     string `json:"peer_lan_url,omitempty"`
-	PeerTailcatURL string `json:"peer_tailcat_url,omitempty"`
-	PairToken      string `json:"pair_token"`
+	PairCode       string     `json:"pair_code"`
+	PeerName       string     `json:"peer_name"`
+	PeerLANURL     string     `json:"peer_lan_url,omitempty"`
+	PeerTailcatURL string     `json:"peer_tailcat_url,omitempty"`
+	PairToken      string     `json:"pair_token"`
+	DERPNodes      []DERPNode `json:"derp_nodes,omitempty"`
 }
 
 type PairResponse struct {
-	Accepted   bool   `json:"accepted"`
-	Reason     string `json:"reason,omitempty"`
-	DeviceName string `json:"device_name,omitempty"`
-	LANURL     string `json:"lan_url,omitempty"`
-	TailcatURL string `json:"tailcat_url,omitempty"`
-	PairToken  string `json:"pair_token,omitempty"`
+	Accepted   bool       `json:"accepted"`
+	Reason     string     `json:"reason,omitempty"`
+	DeviceName string     `json:"device_name,omitempty"`
+	LANURL     string     `json:"lan_url,omitempty"`
+	TailcatURL string     `json:"tailcat_url,omitempty"`
+	PairToken  string     `json:"pair_token,omitempty"`
+	DERPNodes  []DERPNode `json:"derp_nodes,omitempty"`
 }
 
 type PairCheckRequest struct {
-	PairToken      string `json:"pair_token"`
-	PeerName       string `json:"peer_name,omitempty"`
-	PeerLANURL     string `json:"peer_lan_url,omitempty"`
-	PeerTailcatURL string `json:"peer_tailcat_url,omitempty"`
+	PairToken      string     `json:"pair_token"`
+	PeerName       string     `json:"peer_name,omitempty"`
+	PeerLANURL     string     `json:"peer_lan_url,omitempty"`
+	PeerTailcatURL string     `json:"peer_tailcat_url,omitempty"`
+	DERPNodes      []DERPNode `json:"derp_nodes,omitempty"`
 }
 
 type PairCheckResponse struct {
-	Valid      bool   `json:"valid"`
-	Reason     string `json:"reason,omitempty"`
-	DeviceName string `json:"device_name,omitempty"`
-	LANURL     string `json:"lan_url,omitempty"`
-	TailcatURL string `json:"tailcat_url,omitempty"`
+	Valid      bool       `json:"valid"`
+	Reason     string     `json:"reason,omitempty"`
+	DeviceName string     `json:"device_name,omitempty"`
+	LANURL     string     `json:"lan_url,omitempty"`
+	TailcatURL string     `json:"tailcat_url,omitempty"`
+	DERPNodes  []DERPNode `json:"derp_nodes,omitempty"`
 }
 
 var uploadBufPool = sync.Pool{

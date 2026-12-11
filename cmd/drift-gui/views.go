@@ -7,6 +7,7 @@ import (
 
 	"github.com/drift/drift/internal/config"
 	"github.com/drift/drift/internal/remote"
+	"github.com/drift/drift/internal/tunnel"
 	"github.com/drift/drift/internal/version"
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -547,7 +548,7 @@ func (a *agsyncApp) dropPage() {
 			})
 			ui.Spacer()
 			ui.Row().Style(hRowNoShrink).Children(func() {
-				ui.Button("配对二维码").OnClick(func() { a.openDropQR("all") })
+				ui.Button("配对二维码").OnClick(func() { a.openDropQR("auto") })
 				ui.Switch(a.dropUnifiedOn, "开启快传接收")
 			})
 		})
@@ -884,7 +885,7 @@ func (a *agsyncApp) dropPage() {
 				ui.Row().Style(hRowNoShrink).Children(func() {
 					if p.Unpaired {
 						ui.Button("重新扫码").OnClick(func() {
-							a.openDropQR("all")
+							a.openDropQR("auto")
 						})
 					} else if p.Online {
 						ui.Button("单独发送").Disabled(a.dropSending).OnClick(func() {
@@ -1118,6 +1119,106 @@ func (a *agsyncApp) settingsPage() {
 
 	ui.Column().Style(cardStyle).Children(func() {
 		ui.Row().Style(headerRow).Children(func() {
+			ui.Column().Style(growCol).Children(func() {
+				ui.Text("自定义中继服务器 (DERP)").Style(sectionTitle)
+				ui.Text(func() string {
+					return "当前快传接收中继：" + a.activeDERPLabel.Get()
+				}).Style(mutedText)
+			})
+			ui.Button(func() string {
+				if a.setDERPProbing.Get() {
+					return "测速中…"
+				}
+				return "全部测速"
+			}).OnClick(a.probeAllCustomDERPNodes)
+		})
+
+		formFieldRow("启用自建 DERP", func() {
+			ui.Switch(a.setUseCustomDERP, "关闭时使用官方公用 DERP（下方节点列表会保留）")
+		})
+		ui.Show(func() bool { return a.setUseCustomDERP.Get() }, func() {
+			formFieldRow("自动回退公用", func() {
+				ui.Switch(a.setDERPFallbackPublic, "全部自建节点不可达时自动回退至官方公用 DERP")
+			})
+		})
+
+		ui.Dynamic(func() {
+			nodes := a.setDERPNodes.Get()
+			probes := a.setDERPProbeResults.Get()
+			if len(nodes) == 0 {
+				ui.Text("暂未配置自建 DERP 节点；可添加多台独立 DERP 实现自动测速选优与容灾切换。").Style(mutedText)
+				return
+			}
+			ui.Column().Style(s.Of(s.Gap(8))).Children(func() {
+				for i, n := range nodes {
+					idx := i
+					node := n
+					key := tunnel.DERPNodeKey(node)
+					pr, hasProbe := probes[key]
+					title := node.Name
+					if title == "" {
+						title = node.Host
+					}
+					port := node.DERPPort
+					if port <= 0 {
+						port = 443
+					}
+					stun := node.STUNPort
+					if stun == 0 {
+						stun = 3478
+					}
+					sub := fmt.Sprintf("%s:%d · STUN %d", node.Host, port, stun)
+					if node.InsecureForTests {
+						sub += " · 跳过TLS校验"
+					}
+					statusText := "已启用"
+					if node.Disabled {
+						statusText = "已停用"
+					} else if hasProbe {
+						if pr.OK {
+							statusText = fmt.Sprintf("%dms", pr.LatencyMs)
+						} else {
+							statusText = "不可达"
+						}
+					}
+					ui.Row().Style(s.Of(
+						s.Align(s.Center),
+						s.Gap(10),
+						s.Padding(8, 10),
+						s.Radius(8),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Border),
+					)).Children(func() {
+						ui.Column().Style(growCol).Children(func() {
+							ui.Text(title).Style(bodyText)
+							ui.Text(sub).Style(monoSmall)
+						})
+						ui.Text(statusText).Style(mutedText)
+						toggleLabel := "停用"
+						if node.Disabled {
+							toggleLabel = "启用"
+						}
+						ui.Button(toggleLabel).OnClick(func() { a.toggleCustomDERPNode(idx) })
+						ui.Button("删除").OnClick(func() { a.removeCustomDERPNode(idx) })
+					})
+				}
+			})
+		})
+
+		ui.Row().Style(s.Of(s.Gap(8), s.Align(s.Center))).Children(func() {
+			ui.TextInput(a.derpFormName).Placeholder("备注（如 香港-1）").Style(s.Width(130))
+			ui.TextInput(a.derpFormHost).Placeholder("主机名或 IP（如 derp.example.com）").Style(growFlex)
+			ui.TextInput(a.derpFormPort).Placeholder("443").Style(s.Width(72))
+			ui.TextInput(a.derpFormSTUN).Placeholder("3478").Style(s.Width(72))
+			ui.Button("+ 添加节点").OnClick(a.addCustomDERPNode)
+		})
+		formFieldRow("自签证书选项", func() {
+			ui.Switch(a.derpFormInsecure, "新增节点跳过 TLS 证书校验（仅自签证书使用）")
+		})
+	})
+
+	ui.Column().Style(cardStyle).Children(func() {
+		ui.Row().Style(headerRow).Children(func() {
 			ui.Row().Style(hRowNoShrink).Children(func() {
 				ui.Text("AI 集成 (MCP Server)").Style(sectionTitle)
 				ui.Text(func() string {
@@ -1257,8 +1358,24 @@ func (a *agsyncApp) savedPeerModal() {
 
 func (a *agsyncApp) dropQRModal() {
 	ui.Dialog(a.qrModalOpen, func(panel ui.Element) {
-		panel.Style(s.Of(s.Width(400), s.Gap(14), s.Align(s.Center)))
+		panel.Style(s.Of(s.Width(420), s.Gap(14), s.Align(s.Center)))
 		ui.Text(func() string { return a.qrModalTitle.Get() }).Style(modalTitle)
+
+		ui.Row().Style(s.Of(s.Gap(8), s.Align(s.Center))).Children(func() {
+			ui.Button(func() string {
+				if a.qrModalMode.Get() == 0 {
+					return "✓ 局域网极简码（推荐）"
+				}
+				return "局域网极简码"
+			}).OnClick(func() { a.switchDropQRMode(0) })
+			ui.Button(func() string {
+				if a.qrModalMode.Get() == 1 {
+					return "✓ 跨网完整码"
+				}
+				return "跨网完整码"
+			}).OnClick(func() { a.switchDropQRMode(1) })
+		})
+
 		ui.Text(func() string { return a.qrModalSubtitle.Get() }).Style(mutedText)
 
 		ui.Show(func() bool { return a.qrModalBitmap.Get() != nil }, func() {

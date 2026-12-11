@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/drift/drift/internal/drop"
+	"github.com/drift/drift/internal/tunnel"
 )
 
 // PeerStatus values returned by ResolveAndVerifyPeer.
@@ -32,14 +33,16 @@ type PeerRoute struct {
 	LANAddr     string
 	TailcatAddr string
 	PairToken   string
+	DERPNodes   []drop.DERPNode
 }
 
 // SelfAnnounce carries our own current endpoints when checking pairing status so the peer
-// can refresh our latest LAN IP or Tailcat address seamlessly.
+// can refresh our latest LAN IP, Tailcat address, and backup DERP list seamlessly.
 type SelfAnnounce struct {
 	DeviceName string
 	LANURL     string
 	TailcatURL string
+	DERPNodes  []drop.DERPNode
 }
 
 // PeerCheckOutcome reports reachability, mutual pairing validity, optimal active route
@@ -53,6 +56,7 @@ type PeerCheckOutcome struct {
 	PeerName       string
 	PeerLANURL     string
 	PeerTailcatURL string
+	PeerDERPNodes  []drop.DERPNode
 }
 
 type dialedDrop struct {
@@ -190,6 +194,7 @@ func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, 
 					PeerName:       self.DeviceName,
 					PeerLANURL:     self.LANURL,
 					PeerTailcatURL: self.TailcatURL,
+					DERPNodes:      self.DERPNodes,
 				})
 				d.cleanup()
 				cancel()
@@ -207,6 +212,7 @@ func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, 
 						PeerName:       res.DeviceName,
 						PeerLANURL:     res.LANURL,
 						PeerTailcatURL: res.TailcatURL,
+						PeerDERPNodes:  res.DERPNodes,
 					}
 				}
 			} else {
@@ -225,64 +231,95 @@ func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, 
 		}
 	}
 
-	// 2. Tailcat P2P fallback (auto LAN P2P direct via Disco, or cross-network P2P / DERP)
+	// 2. Tailcat P2P fallback (auto LAN P2P direct via Disco, or cross-network P2P / DERP).
+	// If primary tcAddr fails and the peer has backup custom DERP nodes, synthesize
+	// failover tc... addresses by swapping ConnInfo.Region without requiring re-pairing.
 	if tcAddr != "" {
-		if token != "" {
-			checkTC := func() (PeerCheckOutcome, bool) {
-				tcCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-				defer cancel()
-				start := time.Now()
-				d, err := dialDrop(tcCtx, keyFile, tcAddr, 6*time.Second)
-				if err != nil {
-					return PeerCheckOutcome{Status: PeerStatusOffline}, false
-				}
-				defer d.cleanup()
-				res, cerr := drop.CheckPair(tcCtx, d.client, d.baseURL, drop.PairCheckRequest{
-					PairToken:      token,
-					PeerName:       self.DeviceName,
-					PeerLANURL:     self.LANURL,
-					PeerTailcatURL: self.TailcatURL,
-				})
-				if errors.Is(cerr, drop.ErrUnpaired) {
-					return PeerCheckOutcome{Status: PeerStatusUnpaired, ActiveURL: tcAddr, RouteKind: "tailcat"}, false
-				}
-				if cerr != nil {
-					if d.reused && ctx.Err() == nil {
-						d.invalidate()
-						return PeerCheckOutcome{Status: PeerStatusOffline}, true
+		candidates := make([]string, 0, 1+len(route.DERPNodes))
+		candidates = append(candidates, tcAddr)
+		if len(route.DERPNodes) > 0 {
+			candidates = append(candidates, tunnel.BuildBackupTailcatAddrs(tcAddr, route.DERPNodes)...)
+		}
+
+		for idx, candTC := range candidates {
+			if ctx.Err() != nil {
+				break
+			}
+			dialTimeout := 6 * time.Second
+			if idx > 0 {
+				dialTimeout = 5 * time.Second
+			}
+			if token != "" {
+				checkTC := func() (PeerCheckOutcome, bool) {
+					tcCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+					defer cancel()
+					start := time.Now()
+					d, err := dialDrop(tcCtx, keyFile, candTC, dialTimeout)
+					if err != nil {
+						return PeerCheckOutcome{Status: PeerStatusOffline}, false
 					}
-					return PeerCheckOutcome{Status: PeerStatusOffline}, false
+					defer d.cleanup()
+					res, cerr := drop.CheckPair(tcCtx, d.client, d.baseURL, drop.PairCheckRequest{
+						PairToken:      token,
+						PeerName:       self.DeviceName,
+						PeerLANURL:     self.LANURL,
+						PeerTailcatURL: self.TailcatURL,
+						DERPNodes:      self.DERPNodes,
+					})
+					if errors.Is(cerr, drop.ErrUnpaired) {
+						return PeerCheckOutcome{Status: PeerStatusUnpaired, ActiveURL: candTC, RouteKind: "tailcat"}, false
+					}
+					if cerr != nil {
+						if d.reused && ctx.Err() == nil {
+							d.invalidate()
+							return PeerCheckOutcome{Status: PeerStatusOffline}, true
+						}
+						return PeerCheckOutcome{Status: PeerStatusOffline}, false
+					}
+					cs := ProbeTailcatConnSummary(tcCtx, keyFile, candTC)
+					if cs == "" {
+						cs = d.connSummary
+					}
+					peerTC := strings.TrimSpace(res.TailcatURL)
+					if peerTC == "" && idx > 0 {
+						peerTC = candTC
+					}
+					return PeerCheckOutcome{
+						Status:         PeerStatusOnline,
+						ActiveURL:      candTC,
+						RouteKind:      "tailcat",
+						ConnSummary:    cs,
+						Latency:        time.Since(start),
+						PeerName:       res.DeviceName,
+						PeerLANURL:     res.LANURL,
+						PeerTailcatURL: peerTC,
+						PeerDERPNodes:  res.DERPNodes,
+					}, false
 				}
-				cs := ProbeTailcatConnSummary(tcCtx, keyFile, tcAddr)
-				if cs == "" {
-					cs = d.connSummary
+				out, retry := checkTC()
+				if out.Status == PeerStatusOffline && retry {
+					out, _ = checkTC()
+				}
+				if out.Status != PeerStatusOffline {
+					return out
+				}
+				continue
+			}
+
+			if ok, lat := ProbePeer(ctx, keyFile, candTC); ok {
+				cs := ProbeTailcatConnSummary(ctx, keyFile, candTC)
+				peerTC := ""
+				if idx > 0 {
+					peerTC = candTC
 				}
 				return PeerCheckOutcome{
 					Status:         PeerStatusOnline,
-					ActiveURL:      tcAddr,
+					ActiveURL:      candTC,
 					RouteKind:      "tailcat",
 					ConnSummary:    cs,
-					Latency:        time.Since(start),
-					PeerName:       res.DeviceName,
-					PeerLANURL:     res.LANURL,
-					PeerTailcatURL: res.TailcatURL,
-				}, false
-			}
-			out, retry := checkTC()
-			if out.Status == PeerStatusOffline && retry {
-				out, _ = checkTC()
-			}
-			return out
-		}
-
-		if ok, lat := ProbePeer(ctx, keyFile, tcAddr); ok {
-			cs := ProbeTailcatConnSummary(ctx, keyFile, tcAddr)
-			return PeerCheckOutcome{
-				Status:      PeerStatusOnline,
-				ActiveURL:   tcAddr,
-				RouteKind:   "tailcat",
-				ConnSummary: cs,
-				Latency:     lat,
+					Latency:        lat,
+					PeerTailcatURL: peerTC,
+				}
 			}
 		}
 	}

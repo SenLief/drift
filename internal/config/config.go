@@ -67,14 +67,26 @@ func EnsureMCPKey(cfgPath string, cfg *Config) (string, bool, error) {
 }
 
 type ServerConfig struct {
-	KeyFile     string   `yaml:"key_file"`
-	DataDir     string   `yaml:"data_dir"`
-	AllowPeers  []string `yaml:"allow_peers,omitempty"`
-	RemotePeer  string   `yaml:"remote_peer,omitempty"`
-	Preshared   string   `yaml:"preshared_key,omitempty"`
-	DERPMapJSON string   `yaml:"derp_map_json,omitempty"`
-	SSHUser     string   `yaml:"ssh_user,omitempty"`
-	SSHKeyFile  string   `yaml:"ssh_private_key,omitempty"`
+	KeyFile            string          `yaml:"key_file"`
+	DataDir            string          `yaml:"data_dir"`
+	AllowPeers         []string        `yaml:"allow_peers,omitempty"`
+	RemotePeer         string          `yaml:"remote_peer,omitempty"`
+	Preshared          string          `yaml:"preshared_key,omitempty"`
+	UseCustomDERP      bool            `yaml:"use_custom_derp,omitempty"`
+	DERPFallbackPublic bool            `yaml:"derp_fallback_public,omitempty"`
+	CustomDERPNodes    []drop.DERPNode `yaml:"custom_derp_nodes,omitempty"`
+	DERPMapJSON        string          `yaml:"derp_map_json,omitempty"`
+	SSHUser            string          `yaml:"ssh_user,omitempty"`
+	SSHKeyFile         string          `yaml:"ssh_private_key,omitempty"`
+}
+
+// EffectiveUseCustomDERP reports whether custom DERP is active (supporting legacy
+// configs that only populated derp_map_json before use_custom_derp existed).
+func (s ServerConfig) EffectiveUseCustomDERP() bool {
+	if s.UseCustomDERP {
+		return true
+	}
+	return len(s.CustomDERPNodes) == 0 && strings.TrimSpace(s.DERPMapJSON) != ""
 }
 
 type DriveConfig struct {
@@ -91,11 +103,12 @@ type DriveConfig struct {
 }
 
 type SavedPeer struct {
-	Name        string `yaml:"name" json:"name"`
-	Addr        string `yaml:"addr,omitempty" json:"addr,omitempty"`
-	LANAddr     string `yaml:"lan_addr,omitempty" json:"lan_addr,omitempty"`
-	TailcatAddr string `yaml:"tailcat_addr,omitempty" json:"tailcat_addr,omitempty"`
-	PairToken   string `yaml:"pair_token,omitempty" json:"pair_token,omitempty"`
+	Name        string          `yaml:"name" json:"name"`
+	Addr        string          `yaml:"addr,omitempty" json:"addr,omitempty"`
+	LANAddr     string          `yaml:"lan_addr,omitempty" json:"lan_addr,omitempty"`
+	TailcatAddr string          `yaml:"tailcat_addr,omitempty" json:"tailcat_addr,omitempty"`
+	PairToken   string          `yaml:"pair_token,omitempty" json:"pair_token,omitempty"`
+	DERPNodes   []drop.DERPNode `yaml:"derp_nodes,omitempty" json:"derp_nodes,omitempty"`
 }
 
 // PrimaryAddr returns the stable primary identifier/address for a SavedPeer

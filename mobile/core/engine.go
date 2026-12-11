@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -79,9 +80,10 @@ type Engine struct {
 	tcSrv    *tunnel.DropServer
 	tcLn     *drop.ChanListener
 	tcBusy   bool
-	tcURL    string
-	tcErr    string
-	tcWG     sync.WaitGroup
+	tcURL      string
+	tcErr      string
+	activeDERP string
+	tcWG       sync.WaitGroup
 
 	// Pending async offer approvals (offerID -> decision channel)
 	offerMu       sync.Mutex
@@ -290,6 +292,7 @@ func (e *Engine) snapshotReceiverState() ReceiverState {
 		TailcatBusy:    e.tcBusy,
 		TailcatURL:     e.tcURL,
 		TailcatError:   e.tcErr,
+		ActiveDERP:     e.activeDERP,
 		AutoAccept:     e.autoAccept.Load(),
 		DeviceName:     cfg.DeviceName,
 		ReceiveDir:     cfg.ReceiveDir,
@@ -542,12 +545,46 @@ func (e *Engine) SetTrustedPeers(peersJSON string) error {
 	return nil
 }
 
+func (e *Engine) effectiveDERPConfig() tunnel.CustomDERPConfig {
+	cfg := e.getConfig()
+	enabled := cfg.UseCustomDERP || (len(cfg.CustomDERPNodes) == 0 && strings.TrimSpace(cfg.DERPMapJSON) != "")
+	return tunnel.CustomDERPConfig{
+		Enabled:          enabled,
+		FallbackToPublic: cfg.DERPFallbackPublic,
+		Nodes:            append([]drop.DERPNode(nil), cfg.CustomDERPNodes...),
+		LegacyMapJSON:    cfg.DERPMapJSON,
+	}
+}
+
+func (e *Engine) activeCustomDERPNodes() []drop.DERPNode {
+	cfg := e.effectiveDERPConfig()
+	if !cfg.Enabled {
+		return nil
+	}
+	return tunnel.EnabledDERPNodes(cfg.Nodes)
+}
+
+// ProbeDERPNodes probes a JSON array of drop.DERPNode concurrently and returns JSON []tunnel.DERPProbeResult.
+func (e *Engine) ProbeDERPNodes(nodesJSON string) (string, error) {
+	var nodes []drop.DERPNode
+	if err := json.Unmarshal([]byte(nodesJSON), &nodes); err != nil {
+		return "", fmt.Errorf("invalid DERP nodes JSON: %w", err)
+	}
+	results := tunnel.ProbeDERPNodes(e.bgCtx, nodes)
+	b, err := json.Marshal(results)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 func (e *Engine) selfAnnounce() droptransport.SelfAnnounce {
 	st := e.snapshotReceiverState()
 	return droptransport.SelfAnnounce{
 		DeviceName: st.DeviceName,
 		LANURL:     st.LANURL,
 		TailcatURL: st.TailcatURL,
+		DERPNodes:  e.activeCustomDERPNodes(),
 	}
 }
 
@@ -594,8 +631,13 @@ func (e *Engine) GeneratePairingQR() (string, error) {
 	e.pairMu.Unlock()
 
 	payload := drop.BuildPairingQR(st.DeviceName, st.LANURL, st.TailcatURL, code)
+	lanPayload := ""
+	if st.LANURL != "" {
+		lanPayload = drop.BuildLANPairingQR(st.DeviceName, st.LANURL, code)
+	}
 	out := PairingQRDTO{
 		QRPayload:    payload,
+		LANQRPayload: lanPayload,
 		PairCode:     code,
 		LANURL:       st.LANURL,
 		TailcatURL:   st.TailcatURL,
@@ -646,6 +688,7 @@ func (e *Engine) handleIncomingPair(req drop.PairRequest) drop.PairResponse {
 		LANAddr:     lan,
 		TailcatAddr: tc,
 		PairToken:   tok,
+		DERPNodes:   tunnel.EnabledDERPNodes(req.DERPNodes),
 	}
 	e.pairMu.Lock()
 	e.trustedPeers[tok] = peer
@@ -665,6 +708,7 @@ func (e *Engine) handleIncomingPair(req drop.PairRequest) drop.PairResponse {
 		LANURL:     st.LANURL,
 		TailcatURL: st.TailcatURL,
 		PairToken:  tok,
+		DERPNodes:  e.activeCustomDERPNodes(),
 	}
 }
 
@@ -688,6 +732,10 @@ func (e *Engine) handleIncomingPairCheck(req drop.PairCheckRequest) drop.PairChe
 			peer.Key = tc
 			changed = true
 		}
+		if incomingDERP := tunnel.EnabledDERPNodes(req.DERPNodes); len(incomingDERP) > 0 && !slices.Equal(incomingDERP, peer.DERPNodes) {
+			peer.DERPNodes = incomingDERP
+			changed = true
+		}
 		if changed {
 			e.trustedPeers[tok] = peer
 		}
@@ -708,6 +756,7 @@ func (e *Engine) handleIncomingPairCheck(req drop.PairCheckRequest) drop.PairChe
 		DeviceName: st.DeviceName,
 		LANURL:     st.LANURL,
 		TailcatURL: st.TailcatURL,
+		DERPNodes:  e.activeCustomDERPNodes(),
 	}
 }
 
@@ -763,6 +812,7 @@ func (e *Engine) PairByQR(rawQR string) (string, error) {
 		PeerLANURL:     self.LANURL,
 		PeerTailcatURL: self.TailcatURL,
 		PairToken:      pairToken,
+		DERPNodes:      self.DERPNodes,
 	})
 	if err != nil {
 		return "", err
@@ -799,6 +849,7 @@ func (e *Engine) PairByQR(rawQR string) (string, error) {
 		LANAddr:     lan,
 		TailcatAddr: tc,
 		PairToken:   finalTok,
+		DERPNodes:   tunnel.EnabledDERPNodes(resp.DERPNodes),
 	}
 	e.pairMu.Lock()
 	e.trustedPeers[finalTok] = peer
@@ -842,6 +893,7 @@ func (e *Engine) VerifyPeers(peersJSON string) (string, error) {
 			LANAddr:     lan,
 			TailcatAddr: tc,
 			PairToken:   strings.TrimSpace(p.PairToken),
+			DERPNodes:   p.DERPNodes,
 		}, self)
 		key := p.Key
 		if key == "" {
@@ -856,6 +908,7 @@ func (e *Engine) VerifyPeers(peersJSON string) (string, error) {
 			Name:        out.PeerName,
 			LANAddr:     out.PeerLANURL,
 			TailcatAddr: out.PeerTailcatURL,
+			DERPNodes:   out.PeerDERPNodes,
 		}
 	}
 
@@ -1014,16 +1067,7 @@ func (e *Engine) StopLANReceiver() {
 // Status updates (tailcat_busy, tailcat_url, tailcat_error) are delivered via OnReceiverStateChanged.
 func (e *Engine) StartTailcatReceiver() error {
 	cfg := e.getConfig()
-	region, err := tunnel.ParseDERPRegion(cfg.DERPMapJSON)
-	if err != nil {
-		msg := "DERP 配置无效: " + err.Error()
-		e.recvMu.Lock()
-		e.tcErr = msg
-		e.recvMu.Unlock()
-		e.emitLog("err", "Tailcat", msg)
-		e.emitReceiverState()
-		return err
-	}
+	derpCfg := e.effectiveDERPConfig()
 
 	e.recvMu.Lock()
 	if e.tcSrv != nil || e.tcBusy {
@@ -1051,11 +1095,10 @@ func (e *Engine) StartTailcatReceiver() error {
 	e.emitLog("info", "Tailcat", "正在启动跨网 P2P 接收服务…")
 	e.emitReceiverState()
 
-	opts := tunnel.DropServerOptions{
+	baseOpts := tunnel.DropServerOptions{
 		KeyFile:      e.dropKey,
 		AllowPeers:   cfg.AllowPeers,
 		PresharedKey: cfg.PresharedKey,
-		Region:       region,
 		VirtualPort:  drop.VirtualPort,
 		OnConn:       tcLn.Enqueue,
 	}
@@ -1063,6 +1106,30 @@ func (e *Engine) StartTailcatReceiver() error {
 	e.bgWG.Add(1)
 	go func() {
 		defer e.bgWG.Done()
+		sel, derr := tunnel.SelectBestDERPRegion(tcCtx, derpCfg)
+		if derr != nil {
+			_ = tcLn.Close()
+			e.recvMu.Lock()
+			stale := e.tcGen != gen
+			if !stale {
+				e.tcCancel = nil
+				e.tcLn = nil
+				e.tcBusy = false
+				e.tcErr = "DERP 配置无效: " + derr.Error()
+			}
+			e.recvMu.Unlock()
+			e.maybeShutdownReceiver()
+			if !stale {
+				e.emitLog("err", "Tailcat", "DERP 配置无效: "+derr.Error())
+			}
+			e.emitReceiverState()
+			return
+		}
+		if sel.Warning != "" {
+			e.emitLog("info", "Tailcat", sel.Warning)
+		}
+		opts := baseOpts
+		opts.Region = sel.Region
 		ds, err := e.startTailcatFn(tcCtx, opts)
 		if err != nil {
 			_ = tcLn.Close()
@@ -1098,6 +1165,7 @@ func (e *Engine) StartTailcatReceiver() error {
 		e.tcBusy = false
 		e.tcURL = "tailcat://" + string(ds.Addr)
 		e.tcErr = ""
+		e.activeDERP = sel.Label
 		e.tcWG.Add(1)
 		tcURL := e.tcURL
 		e.recvMu.Unlock()

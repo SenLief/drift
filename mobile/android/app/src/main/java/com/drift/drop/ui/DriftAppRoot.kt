@@ -7,8 +7,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -16,6 +18,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -46,6 +49,7 @@ fun DriftAppRoot(
     val settings by repo.settings.collectAsState()
     val recvState by repo.receiverState.collectAsState()
     val pendingOffer by repo.pendingOffer.collectAsState()
+    val pendingDerpSync by repo.pendingDerpSync.collectAsState()
 
     var currentTab by rememberSaveable { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -151,6 +155,32 @@ fun DriftAppRoot(
                 offer = offer,
                 onAccept = { repo.respondOffer(offer.offerId, true) },
                 onReject = { repo.respondOffer(offer.offerId, false) },
+            )
+        }
+
+        pendingDerpSync?.let { offer ->
+            val preview = offer.nodes.take(3).joinToString("、") {
+                it.name.ifBlank { "${it.host}:${it.derpPort}" }
+            }
+            AlertDialog(
+                onDismissRequest = { repo.dismissPendingDerpSync() },
+                title = { Text("同步对方自建 DERP？") },
+                text = {
+                    Text(
+                        "检测到「${offer.peerName}」配置了 ${offer.nodes.size} 台自建 DERP（$preview）。\n" +
+                            "是否同步到本机并启用自建 DERP，实现双向高速中继与自动容灾？",
+                    )
+                },
+                confirmButton = {
+                    Button(onClick = { repo.acceptPendingDerpSync() }) {
+                        Text("同步并启用")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { repo.dismissPendingDerpSync() }) {
+                        Text("暂不同步")
+                    }
+                },
             )
         }
     }

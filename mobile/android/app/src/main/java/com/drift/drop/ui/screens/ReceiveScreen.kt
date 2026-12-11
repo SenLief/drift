@@ -46,6 +46,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.drift.drop.data.DriftRepository
+import com.drift.drop.data.PairingQrDto
 import com.drift.drop.data.TransferHistoryItem
 import com.drift.drop.data.formatBytes
 import com.drift.drop.ui.components.DriftCard
@@ -70,7 +71,7 @@ fun ReceiveScreen(
     val history by repo.history.collectAsState()
     val context = LocalContext.current
     val extra = LocalDriftColors.current
-    var qrModalState by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    var qrModalState by remember { mutableStateOf<PairingQrDto?>(null) }
     var generatingQr by remember { mutableStateOf(false) }
 
     LazyColumn(
@@ -202,11 +203,7 @@ fun ReceiveScreen(
                             repo.generatePairingQr { qr ->
                                 generatingQr = false
                                 if (qr != null) {
-                                    qrModalState = Triple(
-                                        "本机配对二维码",
-                                        "另一台设备扫码即完成双向配对（5 分钟内有效）",
-                                        qr.qrPayload,
-                                    )
+                                    qrModalState = qr
                                 }
                             }
                         },
@@ -320,14 +317,15 @@ fun ReceiveScreen(
         }
     }
 
-    qrModalState?.let { (title, subtitle, payload) ->
+    qrModalState?.let { qr ->
         QrCodeDialog(
-            title = title,
-            subtitle = subtitle,
-            payload = payload,
+            title = "本机配对二维码",
+            subtitle = "另一台设备扫码即完成双向配对（5 分钟内有效）",
+            payload = qr.qrPayload,
+            lanPayload = qr.lanQrPayload,
             onDismiss = { qrModalState = null },
-            onCopy = {
-                copyTextToClipboard(context, "Drift Pairing QR", payload)
+            onCopy = { copied ->
+                copyTextToClipboard(context, "Drift Pairing QR", copied)
                 onShowToast("已复制二维码配对地址")
             },
         )

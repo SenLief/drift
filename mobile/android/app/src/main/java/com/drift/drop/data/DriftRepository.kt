@@ -97,6 +97,15 @@ class DriftRepository(private val appContext: Context) : EventListener {
     private val _isPairing = MutableStateFlow(false)
     val isPairing: StateFlow<Boolean> = _isPairing.asStateFlow()
 
+    private val _pendingDerpSync = MutableStateFlow<PendingDerpSyncOffer?>(null)
+    val pendingDerpSync: StateFlow<PendingDerpSyncOffer?> = _pendingDerpSync.asStateFlow()
+
+    private val _derpProbeResults = MutableStateFlow<Map<String, DerpProbeResultDto>>(emptyMap())
+    val derpProbeResults: StateFlow<Map<String, DerpProbeResultDto>> = _derpProbeResults.asStateFlow()
+
+    private val _isProbingDerp = MutableStateFlow(false)
+    val isProbingDerp: StateFlow<Boolean> = _isProbingDerp.asStateFlow()
+
     private val _pendingFiles = MutableStateFlow<List<PendingSendItem>>(emptyList())
     val pendingFiles: StateFlow<List<PendingSendItem>> = _pendingFiles.asStateFlow()
 
@@ -184,6 +193,9 @@ class DriftRepository(private val appContext: Context) : EventListener {
             autoAccept = s.autoAccept,
             allowPeers = allowList,
             presharedKey = s.presharedKey.trim(),
+            useCustomDerp = s.useCustomDerp,
+            derpFallbackPublic = s.derpFallbackPublic,
+            customDerpNodes = s.customDerpNodes,
             derpMapJson = s.derpMapJson.trim(),
         )
     }
@@ -209,6 +221,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
             lanAddr = lanAddr,
             tailcatAddr = tailcatAddr,
             pairToken = pairToken,
+            derpNodes = derpNodes,
         )
     }
 
@@ -218,6 +231,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
         lanAddr = lanAddr,
         tailcatAddr = tailcatAddr,
         pairToken = pairToken,
+        derpNodes = derpNodes,
     )
 
     // --- Go EventListener callbacks ---
@@ -641,6 +655,15 @@ class DriftRepository(private val appContext: Context) : EventListener {
                 upsertUnifiedPeer(sp, markOnline = true, routeKind = routeKind)
                 if (sp.pairToken.isNotBlank()) {
                     emitToast("双向配对成功：${sp.name}（两端均已加入常用设备）")
+                    if (sp.derpNodes.isNotEmpty()) {
+                        val cur = _settings.value
+                        if (!cur.useCustomDerp || cur.customDerpNodes != sp.derpNodes) {
+                            _pendingDerpSync.value = PendingDerpSyncOffer(
+                                peerName = sp.name,
+                                nodes = sp.derpNodes,
+                            )
+                        }
+                    }
                 } else {
                     emitToast("已添加设备：${sp.name}")
                     verifySinglePeer(sp)
@@ -759,14 +782,15 @@ class DriftRepository(private val appContext: Context) : EventListener {
                         val newName = v.name.ifBlank { sp.name }
                         val newLan = v.lanAddr.ifBlank { sp.lanAddr }
                         val newTc = v.tailcatAddr.ifBlank { sp.tailcatAddr }
+                        val newDerp = v.derpNodes.ifEmpty { sp.derpNodes }
                         val newPrimary = newTc.ifBlank { newLan.ifBlank { sp.addr } }
-                        if (newName != sp.name || newLan != sp.lanAddr || newTc != sp.tailcatAddr) {
+                        if (newName != sp.name || newLan != sp.lanAddr || newTc != sp.tailcatAddr || newDerp != sp.derpNodes) {
                             savedMutated = true
                             if (newPrimary != v.key) {
                                 removedKeys += v.key
                                 statusUpdates[newPrimary] = presence
                             }
-                            sp.copy(name = newName, addr = newPrimary, lanAddr = newLan, tailcatAddr = newTc)
+                            sp.copy(name = newName, addr = newPrimary, lanAddr = newLan, tailcatAddr = newTc, derpNodes = newDerp)
                         } else {
                             sp
                         }
@@ -1038,12 +1062,59 @@ class DriftRepository(private val appContext: Context) : EventListener {
 
     // --- Settings & History ---
 
+    fun acceptPendingDerpSync() {
+        val offer = _pendingDerpSync.value ?: return
+        _pendingDerpSync.value = null
+        val next = _settings.value.copy(
+            useCustomDerp = true,
+            customDerpNodes = offer.nodes,
+        )
+        saveSettings(next)
+        emitToast("已同步 ${offer.nodes.size} 台自建 DERP 并重启跨网接收")
+    }
+
+    fun dismissPendingDerpSync() {
+        _pendingDerpSync.value = null
+    }
+
+    fun probeCustomDerpNodes(nodes: List<CustomDerpNodeDto>) {
+        val eng = engine ?: return
+        if (nodes.isEmpty()) {
+            emitToast("请先添加至少一台自建 DERP 节点")
+            return
+        }
+        if (_isProbingDerp.value) return
+        _isProbingDerp.value = true
+        scope.launch {
+            try {
+                val resJson = eng.probeDERPNodes(json.encodeToString(nodes))
+                val results = json.decodeFromString<List<DerpProbeResultDto>>(resJson)
+                _derpProbeResults.value = results.associateBy { it.key() }
+                val okCount = results.count { it.ok }
+                emitToast("DERP 测速完成：$okCount/${results.size} 台可用")
+            } catch (t: Throwable) {
+                emitToast("DERP 测速失败: ${t.message}")
+            } finally {
+                _isProbingDerp.value = false
+            }
+        }
+    }
+
     fun saveSettings(next: AppSettings) {
+        val prev = _settings.value
+        val derpChanged = prev.useCustomDerp != next.useCustomDerp ||
+            prev.derpFallbackPublic != next.derpFallbackPublic ||
+            prev.customDerpNodes != next.customDerpNodes ||
+            prev.derpMapJson != next.derpMapJson
         _settings.value = next
         prefs.saveSettings(next)
         scope.launch {
             runCatching {
                 engine?.updateConfig(json.encodeToString(buildEngineConfig(next)))
+                if (derpChanged && (_receiverState.value.tailcatRunning || _receiverState.value.tailcatBusy)) {
+                    engine?.stopTailcatReceiver()
+                    engine?.startTailcatReceiver()
+                }
             }.onFailure {
                 appendLog("err", "Config", "应用配置失败: ${it.message}")
             }

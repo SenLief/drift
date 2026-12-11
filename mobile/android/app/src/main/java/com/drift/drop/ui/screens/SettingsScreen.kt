@@ -5,10 +5,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -19,11 +21,13 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -48,6 +52,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.drift.core.driftcore.Driftcore
 import com.drift.drop.BuildConfig
+import com.drift.drop.data.CustomDerpNodeDto
 import com.drift.drop.data.DriftRepository
 import com.drift.drop.data.ThemeMode
 import com.drift.drop.ui.components.AddPeerDialog
@@ -66,7 +71,10 @@ fun SettingsScreen(
     onShowToast: (String) -> Unit,
 ) {
     val settings by repo.settings.collectAsState()
+    val recvState by repo.receiverState.collectAsState()
     val savedPeers by repo.savedPeers.collectAsState()
+    val derpProbeResults by repo.derpProbeResults.collectAsState()
+    val isProbingDerp by repo.isProbingDerp.collectAsState()
     val nodePubKey by repo.nodePublicKey.collectAsState()
     val logs by repo.logs.collectAsState()
     val context = LocalContext.current
@@ -82,6 +90,7 @@ fun SettingsScreen(
     var showAdvanced by remember { mutableStateOf(false) }
     var showLogs by remember { mutableStateOf(false) }
     var showAddPeerDialog by remember { mutableStateOf(false) }
+    var showAddDerpDialog by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
 
     val commitSettings = {
@@ -316,6 +325,139 @@ fun SettingsScreen(
             }
         }
 
+        // Custom DERP Relay Servers (Multi-node HA + Toggle)
+        item {
+            DriftCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("自定义中继服务器 (DERP)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "当前中继：${recvState.activeDerp.ifBlank { "官方公用 DERP" }}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(
+                        onClick = { repo.probeCustomDerpNodes(settings.customDerpNodes) },
+                        enabled = !isProbingDerp && settings.customDerpNodes.isNotEmpty(),
+                    ) {
+                        Text(if (isProbingDerp) "测速中…" else "全部测速")
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("启用自建 DERP", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text(
+                            "关闭时使用官方公用 DERP（下方节点列表会保留）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = settings.useCustomDerp,
+                        onCheckedChange = { enabled ->
+                            repo.saveSettings(settings.copy(useCustomDerp = enabled))
+                        },
+                    )
+                }
+
+                if (settings.useCustomDerp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("不可达时自动回退公用 DERP", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "全部自建节点超时时兜底使用官方公用中继",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = settings.derpFallbackPublic,
+                            onCheckedChange = { fb ->
+                                repo.saveSettings(settings.copy(derpFallbackPublic = fb))
+                            },
+                        )
+                    }
+                }
+
+                if (settings.customDerpNodes.isEmpty()) {
+                    Text(
+                        "暂未添加自建 DERP 节点；支持配置多台独立 DERP 实现自动测速选优与跨网容灾切换。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    settings.customDerpNodes.forEachIndexed { idx, node ->
+                        val probe = derpProbeResults[node.key()]
+                        val statusLabel = when {
+                            node.disabled -> "已停用"
+                            probe == null -> "已启用"
+                            probe.ok -> "${probe.latencyMs}ms"
+                            else -> "不可达"
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = node.name.ifBlank { node.host },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = "${node.host}:${node.derpPort} · STUN ${node.stunPort} · $statusLabel",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    val updated = settings.customDerpNodes.toMutableList()
+                                    updated[idx] = node.copy(disabled = !node.disabled)
+                                    repo.saveSettings(settings.copy(customDerpNodes = updated))
+                                },
+                            ) {
+                                Text(if (node.disabled) "启用" else "停用")
+                            }
+                            IconButton(
+                                onClick = {
+                                    val updated = settings.customDerpNodes.toMutableList().apply { removeAt(idx) }
+                                    repo.saveSettings(settings.copy(customDerpNodes = updated))
+                                },
+                            ) {
+                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "删除 DERP 节点")
+                            }
+                        }
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = { showAddDerpDialog = true },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("添加自建 DERP 节点")
+                }
+            }
+        }
+
         // Advanced Tailcat Settings (collapsible)
         item {
             DriftCard {
@@ -454,6 +596,92 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showAddDerpDialog) {
+        var nameInput by remember { mutableStateOf("") }
+        var hostInput by remember { mutableStateOf("") }
+        var portInput by remember { mutableStateOf("443") }
+        var stunInput by remember { mutableStateOf("3478") }
+        var insecureTls by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showAddDerpDialog = false },
+            title = { Text("添加自建 DERP 节点") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = nameInput,
+                        onValueChange = { nameInput = it },
+                        label = { Text("备注名（如 香港-1）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = hostInput,
+                        onValueChange = { hostInput = it },
+                        label = { Text("主机名或 IP（如 derp.example.com）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = portInput,
+                            onValueChange = { portInput = it.filter(Char::isDigit) },
+                            label = { Text("DERP 端口") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = stunInput,
+                            onValueChange = { stunInput = it.filter(Char::isDigit) },
+                            label = { Text("STUN 端口") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("跳过 TLS 证书校验（自签证书）", style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = insecureTls, onCheckedChange = { insecureTls = it })
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val host = hostInput.trim()
+                            .removePrefix("https://")
+                            .removePrefix("http://")
+                            .removePrefix("derp://")
+                            .substringBefore('/')
+                        if (host.isBlank()) {
+                            onShowToast("请输入主机名或 IP")
+                            return@Button
+                        }
+                        val node = CustomDerpNodeDto(
+                            name = nameInput.trim(),
+                            host = host,
+                            derpPort = portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 443,
+                            stunPort = stunInput.toIntOrNull()?.coerceIn(1, 65535) ?: 3478,
+                            insecureForTests = insecureTls,
+                        )
+                        val updated = settings.customDerpNodes.filterNot { it.key() == node.key() } + node
+                        repo.saveSettings(settings.copy(customDerpNodes = updated))
+                        showAddDerpDialog = false
+                    },
+                ) {
+                    Text("添加")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddDerpDialog = false }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 
     if (showAddPeerDialog) {

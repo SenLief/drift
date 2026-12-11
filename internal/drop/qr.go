@@ -36,6 +36,13 @@ func BuildPeerQR(deviceName, lanURL, tailcatURL string) string {
 	return BuildPairingQR(deviceName, lanURL, tailcatURL, "")
 }
 
+// BuildLANPairingQR builds an ultra-compact LAN-only pairing QR payload (omitting
+// the long tc... address). The scanner dials the LAN endpoint via POST /v1/pair
+// and receives the full Tailcat address and backup DERP list in the HTTP response.
+func BuildLANPairingQR(deviceName, lanURL, pairCode string) string {
+	return BuildPairingQR(deviceName, lanURL, "", pairCode)
+}
+
 // BuildPairingQR builds a QR payload for bidirectional pairing (including a short-lived pair_code).
 func BuildPairingQR(deviceName, lanURL, tailcatURL, pairCode string) string {
 	q := url.Values{}

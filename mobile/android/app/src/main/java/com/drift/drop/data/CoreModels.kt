@@ -7,6 +7,36 @@ import kotlinx.serialization.Serializable
 // --- Go mobile/core JSON DTOs ---
 
 @Serializable
+data class CustomDerpNodeDto(
+    val name: String = "",
+    val host: String = "",
+    @SerialName("derp_port") val derpPort: Int = 443,
+    @SerialName("stun_port") val stunPort: Int = 3478,
+    val ipv4: String = "",
+    @SerialName("insecure_for_tests") val insecureForTests: Boolean = false,
+    val disabled: Boolean = false,
+) {
+    fun key(): String = "${host.trim().lowercase()}:${if (derpPort in 1..65535) derpPort else 443}"
+}
+
+@Serializable
+data class DerpProbeResultDto(
+    val name: String = "",
+    val host: String = "",
+    @SerialName("derp_port") val derpPort: Int = 443,
+    val ok: Boolean = false,
+    @SerialName("latency_ms") val latencyMs: Long = 0L,
+    val error: String = "",
+) {
+    fun key(): String = "${host.trim().lowercase()}:${if (derpPort in 1..65535) derpPort else 443}"
+}
+
+data class PendingDerpSyncOffer(
+    val peerName: String,
+    val nodes: List<CustomDerpNodeDto>,
+)
+
+@Serializable
 data class EngineConfigDto(
     @SerialName("data_dir") val dataDir: String,
     @SerialName("receive_dir") val receiveDir: String,
@@ -16,6 +46,9 @@ data class EngineConfigDto(
     @SerialName("auto_accept") val autoAccept: Boolean = false,
     @SerialName("allow_peers") val allowPeers: List<String> = emptyList(),
     @SerialName("preshared_key") val presharedKey: String = "",
+    @SerialName("use_custom_derp") val useCustomDerp: Boolean = false,
+    @SerialName("derp_fallback_public") val derpFallbackPublic: Boolean = false,
+    @SerialName("custom_derp_nodes") val customDerpNodes: List<CustomDerpNodeDto> = emptyList(),
     @SerialName("derp_map_json") val derpMapJson: String = "",
     @SerialName("mem_limit_mb") val memLimitMb: Int = 96,
     @SerialName("idle_grace_sec") val idleGraceSec: Int = 180,
@@ -33,6 +66,7 @@ data class ReceiverStateDto(
     @SerialName("tailcat_busy") val tailcatBusy: Boolean = false,
     @SerialName("tailcat_url") val tailcatUrl: String = "",
     @SerialName("tailcat_error") val tailcatError: String = "",
+    @SerialName("active_derp") val activeDerp: String = "",
     @SerialName("auto_accept") val autoAccept: Boolean = false,
     @SerialName("device_name") val deviceName: String = "",
     @SerialName("receive_dir") val receiveDir: String = "",
@@ -139,6 +173,7 @@ data class PairedPeerDto(
     @SerialName("lan_addr") val lanAddr: String = "",
     @SerialName("tailcat_addr") val tailcatAddr: String = "",
     @SerialName("pair_token") val pairToken: String = "",
+    @SerialName("derp_nodes") val derpNodes: List<CustomDerpNodeDto> = emptyList(),
 )
 
 @Serializable
@@ -151,11 +186,13 @@ data class VerifyPeerResultDto(
     val name: String = "",
     @SerialName("lan_addr") val lanAddr: String = "",
     @SerialName("tailcat_addr") val tailcatAddr: String = "",
+    @SerialName("derp_nodes") val derpNodes: List<CustomDerpNodeDto> = emptyList(),
 )
 
 @Serializable
 data class PairingQrDto(
     @SerialName("qr_payload") val qrPayload: String = "",
+    @SerialName("lan_qr_payload") val lanQrPayload: String = "",
     @SerialName("pair_code") val pairCode: String = "",
     @SerialName("lan_url") val lanUrl: String = "",
     @SerialName("tailcat_url") val tailcatUrl: String = "",
@@ -206,6 +243,9 @@ data class AppSettings(
     val saveMediaToGallery: Boolean = false,
     val allowPeersRaw: String = "",
     val presharedKey: String = "",
+    val useCustomDerp: Boolean = false,
+    val derpFallbackPublic: Boolean = true,
+    val customDerpNodes: List<CustomDerpNodeDto> = emptyList(),
     val derpMapJson: String = "",
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
 )
@@ -217,6 +257,7 @@ data class SavedPeer(
     val lanAddr: String = "",
     val tailcatAddr: String = "",
     val pairToken: String = "",
+    val derpNodes: List<CustomDerpNodeDto> = emptyList(),
 ) {
     fun primaryAddr(): String =
         tailcatAddr.ifBlank { lanAddr.ifBlank { addr } }

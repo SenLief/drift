@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -115,10 +116,19 @@ fun QrCodeDialog(
     title: String,
     subtitle: String,
     payload: String,
+    lanPayload: String = "",
     onDismiss: () -> Unit,
-    onCopy: () -> Unit,
+    onCopy: (String) -> Unit,
 ) {
-    val bmp = remember(payload) { generateQrBitmap(payload) }
+    val hasLanMode = lanPayload.isNotBlank() && lanPayload != payload
+    var useLanMode by remember(payload, lanPayload) { mutableStateOf(hasLanMode) }
+    val activePayload = if (hasLanMode && useLanMode) lanPayload else payload
+    val activeSubtitle = when {
+        hasLanMode && useLanMode -> "局域网极简码（极易秒扫）：扫码后自动通过局域网同步跨网地址与自建 DERP 列表"
+        hasLanMode -> "跨网完整码（含 P2P 地址，适用于不同局域网远程发图扫码，5 分钟内有效）"
+        else -> subtitle
+    }
+    val bmp = remember(activePayload) { generateQrBitmap(activePayload) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -129,9 +139,26 @@ fun QrCodeDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                if (subtitle.isNotBlank()) {
+                if (hasLanMode) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilterChip(
+                            selected = useLanMode,
+                            onClick = { useLanMode = true },
+                            label = { Text("局域网极简码") },
+                        )
+                        FilterChip(
+                            selected = !useLanMode,
+                            onClick = { useLanMode = false },
+                            label = { Text("跨网完整码") },
+                        )
+                    }
+                }
+                if (activeSubtitle.isNotBlank()) {
                     Text(
-                        text = subtitle,
+                        text = activeSubtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
@@ -154,7 +181,7 @@ fun QrCodeDialog(
                     }
                 }
                 Text(
-                    text = truncateMiddle(payload, 56),
+                    text = truncateMiddle(activePayload, 56),
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -163,7 +190,7 @@ fun QrCodeDialog(
             }
         },
         confirmButton = {
-            Button(onClick = onCopy) {
+            Button(onClick = { onCopy(activePayload) }) {
                 Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.size(6.dp))
                 Text("复制地址")

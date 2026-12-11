@@ -28,7 +28,24 @@ import (
 	"github.com/drift/drift/internal/version"
 	"github.com/drift/drift/internal/watcher"
 	"github.com/spf13/cobra"
+	"tailscale.com/tailcfg"
 )
+
+func resolveServerDERPRegion(ctx context.Context, sc config.ServerConfig) (*tailcfg.DERPRegion, error) {
+	sel, err := tunnel.SelectBestDERPRegion(ctx, tunnel.CustomDERPConfig{
+		Enabled:          sc.EffectiveUseCustomDERP(),
+		FallbackToPublic: sc.DERPFallbackPublic,
+		Nodes:            sc.CustomDERPNodes,
+		LegacyMapJSON:    sc.DERPMapJSON,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if sel.Warning != "" {
+		fmt.Fprintf(os.Stderr, "[DERP] %s\n", sel.Warning)
+	}
+	return sel.Region, nil
+}
 
 func signalContext() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -107,12 +124,13 @@ func main() {
 			if err != nil {
 				return err
 			}
-			region, err := tunnel.ParseDERPRegion(cfg.Server.DERPMapJSON)
+			ctx, stop := signalContext()
+			defer stop()
+
+			region, err := resolveServerDERPRegion(ctx, cfg.Server)
 			if err != nil {
 				return err
 			}
-			ctx, stop := signalContext()
-			defer stop()
 
 			extraTCP := map[uint16]func(net.Conn){}
 			syncRPCLn := drop.NewChanListener()
@@ -335,7 +353,7 @@ func main() {
 			var tcDropSrv *tunnel.DropServer
 			var tcLn *drop.ChanListener
 			if dropServeTailcat || cfg.Drop.EnableTailcat {
-				region, err := tunnel.ParseDERPRegion(cfg.Server.DERPMapJSON)
+				region, err := resolveServerDERPRegion(ctx, cfg.Server)
 				if err != nil {
 					_ = ln.Close()
 					return err

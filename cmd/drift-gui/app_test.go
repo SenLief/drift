@@ -798,10 +798,22 @@ func TestDropQRModal(t *testing.T) {
 	app.startDropTailcatFn = func(context.Context, tunnel.DropServerOptions) (*tunnel.DropServer, error) {
 		return &tunnel.DropServer{Addr: tailcat.Addr("tcDemoAddr123")}, nil
 	}
+	app.startDropServer()
 	app.dropListenURL.Set("http://192.168.1.20:7777")
 	app.dropTailcatURL.Set("tailcat://tcDemoAddr123")
-	app.dropServerOn.Set(true)
+	app.cfg.Server.UseCustomDERP = true
+	app.cfg.Server.CustomDERPNodes = []drop.DERPNode{
+		{Name: "HK-1", Host: "derp1.example.com", DERPPort: 443, STUNPort: 3478},
+	}
 
+	// Default "auto" mode picks ultra-compact LAN QR (no tc= in QR; full tc + DERPNodes exchanged over HTTP).
+	app.openDropQR("auto")
+	lanPayload := app.qrModalPayload.Peek()
+	if !strings.HasPrefix(lanPayload, "drift://pair?") || !strings.Contains(lanPayload, "lan=http") || strings.Contains(lanPayload, "tc=") {
+		t.Fatalf("expected ultra-compact LAN QR without tc=, got %q", lanPayload)
+	}
+
+	// Explicit "all" mode includes tc= for cross-network remote QR scanning.
 	app.openDropQR("all")
 	if !app.qrModalOpen.Peek() {
 		t.Fatal("expected qrModalOpen to be true")
