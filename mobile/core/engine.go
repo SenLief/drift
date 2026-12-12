@@ -631,13 +631,8 @@ func (e *Engine) GeneratePairingQR() (string, error) {
 	e.pairMu.Unlock()
 
 	payload := drop.BuildPairingQR(st.DeviceName, st.LANURL, st.TailcatURL, code)
-	lanPayload := ""
-	if st.LANURL != "" {
-		lanPayload = drop.BuildLANPairingQR(st.DeviceName, st.LANURL, code)
-	}
 	out := PairingQRDTO{
 		QRPayload:    payload,
-		LANQRPayload: lanPayload,
 		PairCode:     code,
 		LANURL:       st.LANURL,
 		TailcatURL:   st.TailcatURL,

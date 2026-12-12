@@ -320,9 +320,8 @@ fun ReceiveScreen(
     qrModalState?.let { qr ->
         QrCodeDialog(
             title = "本机配对二维码",
-            subtitle = "另一台设备扫码即完成双向配对（5 分钟内有效）",
+            subtitle = "统一配对码（同局域网直连，跨网自动走 P2P/DERP，5 分钟内有效）",
             payload = qr.qrPayload,
-            lanPayload = qr.lanQrPayload,
             onDismiss = { qrModalState = null },
             onCopy = { copied ->
                 copyTextToClipboard(context, "Drift Pairing QR", copied)

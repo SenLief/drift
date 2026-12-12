@@ -806,15 +806,12 @@ func TestDropQRModal(t *testing.T) {
 		{Name: "HK-1", Host: "derp1.example.com", DERPPort: 443, STUNPort: 3478},
 	}
 
-	// Default "auto" mode picks ultra-compact LAN QR (no tc= in QR; full tc + DERPNodes exchanged over HTTP).
+	// Unified compact QR includes both short lan= (no http://) and bare tc= in one code.
 	app.openDropQR("auto")
-	lanPayload := app.qrModalPayload.Peek()
-	if !strings.HasPrefix(lanPayload, "drift://pair?") || !strings.Contains(lanPayload, "lan=http") || strings.Contains(lanPayload, "tc=") {
-		t.Fatalf("expected ultra-compact LAN QR without tc=, got %q", lanPayload)
+	unifiedPayload := app.qrModalPayload.Peek()
+	if !strings.HasPrefix(unifiedPayload, "drift://pair?") || !strings.Contains(unifiedPayload, "lan=192.168.1.20:7777") || !strings.Contains(unifiedPayload, "tc=tcDemoAddr123") {
+		t.Fatalf("expected unified compact QR with lan= and tc=, got %q", unifiedPayload)
 	}
-
-	// Explicit "all" mode includes tc= for cross-network remote QR scanning.
-	app.openDropQR("all")
 	if !app.qrModalOpen.Peek() {
 		t.Fatal("expected qrModalOpen to be true")
 	}
@@ -849,7 +846,7 @@ func TestDropQRModal(t *testing.T) {
 		t.Fatalf("expected crisp pure black/white QR render, got black=%d white=%d gray=%d", blackPx, whitePx, grayPx)
 	}
 	payload := app.qrModalPayload.Peek()
-	if !strings.HasPrefix(payload, "drift://pair?") || !strings.Contains(payload, "MacStudio") || !strings.Contains(payload, "lan=http") || !strings.Contains(payload, "tc=tcDemoAddr123") || !strings.Contains(payload, "code=") {
+	if !strings.HasPrefix(payload, "drift://pair?") || !strings.Contains(payload, "lan=192.168.1.20:7777") || !strings.Contains(payload, "tc=tcDemoAddr123") || !strings.Contains(payload, "code=") {
 		t.Fatalf("unexpected pairing QR payload: %q", payload)
 	}
 

@@ -124,48 +124,107 @@ func DialClient(ctx context.Context, keyFile, targetURL string, timeout time.Dur
 	return d.client, d.baseURL, d.cleanup, nil
 }
 
-// PairWithPeer sends a bidirectional POST /v1/pair handshake, silently preferring LAN HTTP
-// fast-path and seamlessly falling back to Tailcat P2P.
+// PairWithPeer sends a bidirectional POST /v1/pair handshake, racing LAN HTTP
+// fast-path and Tailcat P2P/DERP in parallel so same-LAN pairing completes in
+// milliseconds while cross-network pairing does not wait for a 2s LAN timeout.
 func PairWithPeer(ctx context.Context, keyFile, lanAddr, tailcatAddr string, req drop.PairRequest) (drop.PairResponse, string, error) {
 	lanAddr = strings.TrimSpace(lanAddr)
 	tailcatAddr = NormalizeAddr(tailcatAddr)
-
-	var lastErr error
-	if lanAddr != "" {
-		lanCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		d, err := dialDrop(lanCtx, keyFile, lanAddr, 2*time.Second)
-		if err == nil {
-			resp, perr := drop.SendPair(lanCtx, d.client, d.baseURL, req)
-			d.cleanup()
-			cancel()
-			if perr == nil {
-				return resp, "lan", nil
-			}
-			if strings.Contains(perr.Error(), "pairing rejected:") {
-				return resp, "lan", perr
-			}
-			lastErr = perr
-		} else {
-			cancel()
-			lastErr = err
-		}
+	if lanAddr == "" && tailcatAddr == "" {
+		return drop.PairResponse{}, "", errors.New("no reachable address for pairing")
 	}
 
-	if tailcatAddr != "" {
-		tcCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	pairOnce := func(pctx context.Context, addr, kind string, timeout time.Duration) (drop.PairResponse, string, error) {
+		cctx, cancel := context.WithTimeout(pctx, timeout)
 		defer cancel()
-		d, err := dialDrop(tcCtx, keyFile, tailcatAddr, 15*time.Second)
+		d, err := dialDrop(cctx, keyFile, addr, timeout)
 		if err != nil {
-			return drop.PairResponse{}, "", err
+			return drop.PairResponse{}, kind, err
 		}
 		defer d.cleanup()
-		resp, perr := drop.SendPair(tcCtx, d.client, d.baseURL, req)
-		if perr != nil {
-			return resp, "tailcat", perr
-		}
-		return resp, "tailcat", nil
+		resp, perr := drop.SendPair(cctx, d.client, d.baseURL, req)
+		return resp, kind, perr
 	}
 
+	// Single-path fast cases.
+	if lanAddr != "" && tailcatAddr == "" {
+		return pairOnce(ctx, lanAddr, "lan", 2500*time.Millisecond)
+	}
+	if lanAddr == "" && tailcatAddr != "" {
+		return pairOnce(ctx, tailcatAddr, "tailcat", 18*time.Second)
+	}
+
+	// Dual-path race: start LAN immediately; give LAN a tiny 150ms head start so
+	// same-LAN pairing never even initializes a Tailcat tunnel, then launch Tailcat
+	// in parallel so off-LAN pairing does not waste 2s waiting for LAN timeout.
+	raceCtx, cancelRace := context.WithCancel(ctx)
+	defer cancelRace()
+
+	type pairOutcome struct {
+		resp drop.PairResponse
+		kind string
+		err  error
+	}
+	ch := make(chan pairOutcome, 2)
+
+	go func() {
+		resp, kind, err := pairOnce(raceCtx, lanAddr, "lan", 2*time.Second)
+		ch <- pairOutcome{resp: resp, kind: kind, err: err}
+	}()
+
+	tcStarted := false
+	startTC := func() {
+		if tcStarted {
+			return
+		}
+		tcStarted = true
+		go func() {
+			resp, kind, err := pairOnce(raceCtx, tailcatAddr, "tailcat", 18*time.Second)
+			ch <- pairOutcome{resp: resp, kind: kind, err: err}
+		}()
+	}
+
+	headStart := time.NewTimer(150 * time.Millisecond)
+	defer headStart.Stop()
+
+	var (
+		received int
+		expected = 1
+		lastErr  error
+	)
+	for received < expected {
+		if !tcStarted {
+			select {
+			case out := <-ch:
+				received++
+				if out.err == nil || strings.Contains(out.err.Error(), "pairing rejected:") {
+					cancelRace()
+					return out.resp, out.kind, out.err
+				}
+				lastErr = out.err
+				// LAN failed quickly (e.g. ECONNREFUSED/no route) -> launch Tailcat immediately.
+				expected = 2
+				startTC()
+			case <-headStart.C:
+				expected = 2
+				startTC()
+			case <-ctx.Done():
+				return drop.PairResponse{}, "", ctx.Err()
+			}
+		} else {
+			select {
+			case out := <-ch:
+				received++
+				if out.err == nil || strings.Contains(out.err.Error(), "pairing rejected:") {
+					cancelRace()
+					return out.resp, out.kind, out.err
+				}
+				lastErr = out.err
+			case <-ctx.Done():
+				return drop.PairResponse{}, "", ctx.Err()
+			}
+		}
+	}
 	if lastErr != nil {
 		return drop.PairResponse{}, "", lastErr
 	}
@@ -232,14 +291,10 @@ func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, 
 	}
 
 	// 2. Tailcat P2P fallback (auto LAN P2P direct via Disco, or cross-network P2P / DERP).
-	// If primary tcAddr fails and the peer has backup custom DERP nodes, synthesize
-	// failover tc... addresses by swapping ConnInfo.Region without requiring re-pairing.
+	// Merge self.DERPNodes and route.DERPNodes so peers that both switched to the same
+	// custom DERP (replacing official DERP) discover each other immediately without re-pairing.
 	if tcAddr != "" {
-		candidates := make([]string, 0, 1+len(route.DERPNodes))
-		candidates = append(candidates, tcAddr)
-		if len(route.DERPNodes) > 0 {
-			candidates = append(candidates, tunnel.BuildBackupTailcatAddrs(tcAddr, route.DERPNodes)...)
-		}
+		candidates := buildTailcatCandidates(tcAddr, self.DERPNodes, route.DERPNodes)
 
 		for idx, candTC := range candidates {
 			if ctx.Err() != nil {
@@ -325,6 +380,46 @@ func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, 
 	}
 
 	return PeerCheckOutcome{Status: PeerStatusOffline}
+}
+
+// buildTailcatCandidates constructs the ordered list of tailcat://tc... addresses
+// to try when reaching a saved peer. When the local device has custom DERP nodes
+// configured (replacing official DERP) and tcAddr still embeds a different/official
+// DERP, our own custom DERP candidates are tried first so peers on the same custom
+// DERP discover each other immediately without waiting for official DERP timeouts.
+func buildTailcatCandidates(tcAddr string, selfNodes, peerNodes []drop.DERPNode) []string {
+	enabledSelf := tunnel.EnabledDERPNodes(selfNodes)
+	selfBackups := tunnel.BuildBackupTailcatAddrs(tcAddr, enabledSelf)
+	tcAlreadyOnSelf := len(enabledSelf) > 0 && len(selfBackups) < len(enabledSelf)
+
+	seen := make(map[string]struct{}, 1+len(selfBackups)+len(peerNodes))
+	out := make([]string, 0, 1+len(selfBackups)+len(peerNodes))
+	add := func(addr string) {
+		if addr == "" {
+			return
+		}
+		if _, dup := seen[addr]; dup {
+			return
+		}
+		seen[addr] = struct{}{}
+		out = append(out, addr)
+	}
+
+	if len(enabledSelf) > 0 && !tcAlreadyOnSelf {
+		for _, a := range selfBackups {
+			add(a)
+		}
+		add(tcAddr)
+	} else {
+		add(tcAddr)
+		for _, a := range selfBackups {
+			add(a)
+		}
+	}
+	for _, a := range tunnel.BuildBackupTailcatAddrs(tcAddr, peerNodes) {
+		add(a)
+	}
+	return out
 }
 
 func probeTCP(ctx context.Context, dest string, timeout time.Duration) (bool, time.Duration) {

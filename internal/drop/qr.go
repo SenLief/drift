@@ -36,39 +36,47 @@ func BuildPeerQR(deviceName, lanURL, tailcatURL string) string {
 	return BuildPairingQR(deviceName, lanURL, tailcatURL, "")
 }
 
-// BuildLANPairingQR builds an ultra-compact LAN-only pairing QR payload (omitting
-// the long tc... address). The scanner dials the LAN endpoint via POST /v1/pair
-// and receives the full Tailcat address and backup DERP list in the HTTP response.
-func BuildLANPairingQR(deviceName, lanURL, pairCode string) string {
-	return BuildPairingQR(deviceName, lanURL, "", pairCode)
-}
-
-// BuildPairingQR builds a QR payload for bidirectional pairing (including a short-lived pair_code).
+// BuildPairingQR builds a compact unified QR payload for bidirectional pairing
+// (containing both LAN fast-path and Tailcat P2P/DERP address plus pair_code).
+// For pairing codes (pairCode != ""), deviceName is omitted (the POST /v1/pair
+// response returns the peer's real name) and http:// is stripped from lan to
+// minimize QR version and keep a single unified QR easy to scan on any screen.
 func BuildPairingQR(deviceName, lanURL, tailcatURL, pairCode string) string {
+	code := strings.TrimSpace(pairCode)
+	lan := strings.TrimSpace(lanURL)
+	tc := strings.TrimPrefix(NormalizeAddr(tailcatURL), "tailcat://")
+
+	if code != "" {
+		var parts []string
+		if lan != "" {
+			shortLAN := strings.TrimPrefix(lan, "http://")
+			parts = append(parts, "lan="+shortLAN)
+		}
+		if tc != "" {
+			parts = append(parts, "tc="+tc)
+		}
+		parts = append(parts, "code="+code)
+		if len(parts) == 1 {
+			// Neither lan nor tc present.
+			return ""
+		}
+		return "drift://pair?" + strings.Join(parts, "&")
+	}
+
 	q := url.Values{}
 	if name := strings.TrimSpace(deviceName); name != "" {
 		q.Set("name", name)
 	}
-	if lan := strings.TrimSpace(lanURL); lan != "" {
+	if lan != "" {
 		q.Set("lan", lan)
 	}
-	if tc := NormalizeAddr(tailcatURL); tc != "" {
-		// Store bare "tc..." without the redundant "tailcat://" scheme to save 16
-		// percent-encoded characters and lower the QR code version; ParsePeerQR
-		// restores "tailcat://" via NormalizeAddr (100% compatible with older builds).
-		q.Set("tc", strings.TrimPrefix(tc, "tailcat://"))
-	}
-	if code := strings.TrimSpace(pairCode); code != "" {
-		q.Set("code", code)
+	if tc != "" {
+		q.Set("tc", tc)
 	}
 	if len(q) == 0 {
 		return ""
 	}
-	scheme := "drift://drop?"
-	if strings.TrimSpace(pairCode) != "" {
-		scheme = "drift://pair?"
-	}
-	return scheme + q.Encode()
+	return "drift://drop?" + q.Encode()
 }
 
 // ParsePeerQR parses a "drift://pair?..." or "drift://drop?..." QR payload or a bare
@@ -87,7 +95,11 @@ func ParsePeerQR(raw string) (ParsedPeerQR, error) {
 		}
 		q := u.Query()
 		out.Name = strings.TrimSpace(q.Get("name"))
-		out.LANURL = strings.TrimSpace(q.Get("lan"))
+		lanRaw := strings.TrimSpace(q.Get("lan"))
+		if lanRaw != "" && !strings.Contains(lanRaw, "://") {
+			lanRaw = "http://" + lanRaw
+		}
+		out.LANURL = lanRaw
 		out.TailcatURL = NormalizeAddr(q.Get("tc"))
 		out.PairCode = strings.TrimSpace(q.Get("code"))
 		switch {

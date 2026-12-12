@@ -1360,22 +1360,6 @@ func (a *agsyncApp) dropQRModal() {
 	ui.Dialog(a.qrModalOpen, func(panel ui.Element) {
 		panel.Style(s.Of(s.Width(420), s.Gap(14), s.Align(s.Center)))
 		ui.Text(func() string { return a.qrModalTitle.Get() }).Style(modalTitle)
-
-		ui.Row().Style(s.Of(s.Gap(8), s.Align(s.Center))).Children(func() {
-			ui.Button(func() string {
-				if a.qrModalMode.Get() == 0 {
-					return "✓ 局域网极简码（推荐）"
-				}
-				return "局域网极简码"
-			}).OnClick(func() { a.switchDropQRMode(0) })
-			ui.Button(func() string {
-				if a.qrModalMode.Get() == 1 {
-					return "✓ 跨网完整码"
-				}
-				return "跨网完整码"
-			}).OnClick(func() { a.switchDropQRMode(1) })
-		})
-
 		ui.Text(func() string { return a.qrModalSubtitle.Get() }).Style(mutedText)
 
 		ui.Show(func() bool { return a.qrModalBitmap.Get() != nil }, func() {

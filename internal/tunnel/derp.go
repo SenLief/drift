@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -14,7 +15,10 @@ import (
 
 	"github.com/drift/drift/internal/drop"
 	"github.com/tailscale/tailcat"
+	"tailscale.com/derp"
 	"tailscale.com/tailcfg"
+	"tailscale.com/types/key"
+	"tailscale.com/types/logger"
 )
 
 // CustomDERPNode aliases drop.DERPNode so config, pairing, tunnel, and mobile
@@ -168,7 +172,11 @@ func CompactDERPRegion(r *tailcfg.DERPRegion) *tailcfg.DERPRegion {
 	return &cp
 }
 
-// ProbeDERPNode tests TCP + TLS + HTTP reachability of a single custom DERP node.
+// ProbeDERPNode tests real DERP relay reachability for a custom DERP node:
+// TCP + TLS + HTTP "Upgrade: derp" + DERP server key/client info handshake + Ping/Pong.
+// This catches reverse-proxy misconfigurations (e.g. HAProxy HTTP mode blocking Upgrade: derp)
+// and servers with client verification enabled (--verify-clients / verify_client_endpoint),
+// which plain GET /derp/probe would falsely report as healthy.
 func ProbeDERPNode(ctx context.Context, raw CustomDERPNode) DERPProbeResult {
 	n, ok := NormalizeDERPNode(raw)
 	if !ok {
@@ -184,38 +192,76 @@ func ProbeDERPNode(ctx context.Context, raw CustomDERPNode) DERPProbeResult {
 		dialHost = n.IPv4
 	}
 	addr := net.JoinHostPort(dialHost, strconv.Itoa(n.DERPPort))
-	probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	probeCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
 	defer cancel()
 
-	tr := &http.Transport{
-		DisableKeepAlives: true,
-		TLSClientConfig: &tls.Config{
-			ServerName:         n.Host,
-			InsecureSkipVerify: n.InsecureForTests, //nolint:gosec // explicit opt-in for self-signed DERP
-		},
-		DialContext: func(dctx context.Context, network, _ string) (net.Conn, error) {
-			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(dctx, network, addr)
-		},
+	dialer := &net.Dialer{Timeout: 2500 * time.Millisecond}
+	rawConn, err := dialer.DialContext(probeCtx, "tcp", addr)
+	if err != nil {
+		res.Error = fmt.Sprintf("TCP 连接失败: %v", err)
+		return res
 	}
-	defer tr.CloseIdleConnections()
+	defer rawConn.Close()
+	if dl, hasDL := probeCtx.Deadline(); hasDL {
+		_ = rawConn.SetDeadline(dl)
+	}
 
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, fmt.Sprintf("https://%s:%d/derp/probe", n.Host, n.DERPPort), nil)
-	if err != nil {
-		res.Error = err.Error()
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		ServerName:         n.Host,
+		InsecureSkipVerify: n.InsecureForTests, //nolint:gosec // explicit opt-in for self-signed DERP
+	})
+	if err := tlsConn.HandshakeContext(probeCtx); err != nil {
+		res.Error = fmt.Sprintf("TLS 握手失败: %v", err)
 		return res
 	}
+
+	brw := bufio.NewReadWriter(bufio.NewReader(tlsConn), bufio.NewWriter(tlsConn))
+	reqStr := fmt.Sprintf("GET /derp HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: derp\r\n\r\n", n.Host)
+	if _, err := brw.WriteString(reqStr); err != nil {
+		res.Error = fmt.Sprintf("发送 Upgrade 请求失败: %v", err)
+		return res
+	}
+	if err := brw.Flush(); err != nil {
+		res.Error = fmt.Sprintf("发送 Upgrade 请求失败: %v", err)
+		return res
+	}
+
+	resp, err := http.ReadResponse(brw.Reader, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		res.Error = fmt.Sprintf("读取 DERP 响应失败: %v", err)
+		return res
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		_ = resp.Body.Close()
+		res.Error = fmt.Sprintf("HTTP %d（非 101 Upgrade: derp，请确认 HAProxy/反代为 TCP 透传模式）", resp.StatusCode)
+		return res
+	}
+
+	dc, err := derp.NewClient(key.NewNode(), tlsConn, brw, logger.Discard)
+	if err != nil {
+		res.Error = fmt.Sprintf("DERP 握手失败（请确认未开启客户端鉴权 verify-clients）: %v", err)
+		return res
+	}
+
+	// Measure real DERP relay RTT via Ping/Pong (also verifies server did not drop
+	// unverified clients immediately after SendClientInfo).
+	pingData := [8]byte{'d', 'r', 'i', 'f', 't', 'p', 'n', 'g'}
 	start := time.Now()
-	resp, err := (&http.Client{Transport: tr, Timeout: 2500 * time.Millisecond}).Do(req)
+	if err := dc.SendPing(pingData); err != nil {
+		res.Error = fmt.Sprintf("DERP Ping 失败（可能开启了客户端鉴权）: %v", err)
+		return res
+	}
+	for {
+		msg, rerr := dc.Recv()
+		if rerr != nil {
+			res.Error = fmt.Sprintf("DERP 通道被关闭（请确认服务端未开启 verify-clients）: %v", rerr)
+			return res
+		}
+		if pong, ok := msg.(derp.PongMessage); ok && pong == derp.PongMessage(pingData) {
+			break
+		}
+	}
 	lat := time.Since(start)
-	if err != nil {
-		res.Error = err.Error()
-		return res
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode >= 500 {
-		res.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
-		return res
-	}
 	res.OK = true
 	res.LatencyMs = max(lat.Milliseconds(), 1)
 	return res

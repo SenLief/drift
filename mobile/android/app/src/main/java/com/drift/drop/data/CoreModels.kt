@@ -192,7 +192,6 @@ data class VerifyPeerResultDto(
 @Serializable
 data class PairingQrDto(
     @SerialName("qr_payload") val qrPayload: String = "",
-    @SerialName("lan_qr_payload") val lanQrPayload: String = "",
     @SerialName("pair_code") val pairCode: String = "",
     @SerialName("lan_url") val lanUrl: String = "",
     @SerialName("tailcat_url") val tailcatUrl: String = "",

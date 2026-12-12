@@ -288,7 +288,6 @@ type agsyncApp struct {
 	qrModalSubtitle *ui.Signal[string]
 	qrModalPayload  *ui.Signal[string]
 	qrModalBitmap   *ui.Signal[*ui.Bitmap]
-	qrModalMode     *ui.Signal[int] // 0: LAN ultra-compact, 1: WAN full (includes tc...)
 
 	// Logs state
 	logs          *ui.Signal[[]logEntry]
@@ -484,7 +483,6 @@ func newApp(cfg *config.Config, cfgPath string) *agsyncApp {
 		qrModalSubtitle: ui.NewSignal(""),
 		qrModalPayload:  ui.NewSignal(""),
 		qrModalBitmap:   ui.NewSignal[*ui.Bitmap](nil),
-		qrModalMode:     ui.NewSignal(0),
 
 		logs: ui.NewSignalFunc([]logEntry{
 			{ID: 1, Time: time.Now().Format("15:04:05"), Level: "info", Source: "System", Text: "Drift 桌面客户端已启动"},
@@ -2164,53 +2162,28 @@ func (a *agsyncApp) openDropQR(kind string) {
 	a.activeQRCode = code
 	a.pairMu.Unlock()
 
-	mode := 0
-	switch kind {
-	case "lan":
-		mode = 0
-	case "tailcat", "all", "wan":
-		mode = 1
-	default: // "auto": prefer ultra-compact LAN QR when LAN is ready
-		if lanURL != "" {
-			mode = 0
-		} else {
-			mode = 1
-		}
-	}
-	a.qrModalMode.Set(mode)
-	a.renderPairingQRForMode(mode, code)
+	a.renderPairingQR(code)
 }
 
-func (a *agsyncApp) switchDropQRMode(mode int) {
-	a.pairMu.Lock()
-	code := a.activeQRCode
-	a.pairMu.Unlock()
-	if code == "" {
-		return
-	}
-	a.qrModalMode.Set(mode)
-	a.renderPairingQRForMode(mode, code)
-}
-
-func (a *agsyncApp) renderPairingQRForMode(mode int, code string) {
+func (a *agsyncApp) renderPairingQR(code string) {
 	devName := strings.TrimSpace(a.cfg.DeviceName)
 	lanURL := strings.TrimSpace(a.dropListenURL.Peek())
 	tcURL := strings.TrimSpace(a.dropTailcatURL.Peek())
 
-	var payload, subtitle string
-	if mode == 0 && lanURL != "" {
-		payload = drop.BuildLANPairingQR(devName, lanURL, code)
-		subtitle = "局域网极简码（极易秒扫）：扫码后自动通过局域网同步跨网地址与自建 DERP 列表"
-	} else {
-		payload = drop.BuildPairingQR(devName, lanURL, tcURL, code)
-		if tcURL == "" && a.dropTailcatBusy.Peek() {
-			subtitle = "局域网已就绪，跨网通道连接中（就绪后二维码自动更新）…"
-		} else {
-			subtitle = "跨网完整码（包含 P2P 地址，适用于不同局域网远程发图扫码，5 分钟内有效）"
-		}
-	}
+	payload := drop.BuildPairingQR(devName, lanURL, tcURL, code)
 	if payload == "" {
 		return
+	}
+	var subtitle string
+	switch {
+	case lanURL != "" && tcURL != "":
+		subtitle = "统一配对码（同局域网毫秒直连，跨网自动走 P2P/DERP，5 分钟内有效）"
+	case lanURL != "" && a.dropTailcatBusy.Peek():
+		subtitle = "局域网已就绪，跨网通道连接中（就绪后二维码自动更新）…"
+	case tcURL != "":
+		subtitle = "跨网配对码（自动走 P2P/DERP 中继，5 分钟内有效）"
+	default:
+		subtitle = "局域网配对码（5 分钟内有效）"
 	}
 	a.renderQRModal("扫码双向配对", subtitle, payload)
 }
@@ -2225,7 +2198,7 @@ func (a *agsyncApp) refreshOpenPairingQR() {
 	if code == "" {
 		return
 	}
-	a.renderPairingQRForMode(a.qrModalMode.Peek(), code)
+	a.renderPairingQR(code)
 }
 
 func qrModuleScale(modules int) int {

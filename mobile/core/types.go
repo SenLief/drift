@@ -202,7 +202,6 @@ type VerifyPeerResult struct {
 // PairingQRDTO is returned by Engine.GeneratePairingQR.
 type PairingQRDTO struct {
 	QRPayload    string `json:"qr_payload"`
-	LANQRPayload string `json:"lan_qr_payload,omitempty"`
 	PairCode     string `json:"pair_code"`
 	LANURL       string `json:"lan_url,omitempty"`
 	TailcatURL   string `json:"tailcat_url,omitempty"`

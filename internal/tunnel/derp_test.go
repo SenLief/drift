@@ -2,6 +2,8 @@ package tunnel
 
 import (
 	"context"
+	"encoding/binary"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,9 +12,87 @@ import (
 	"testing"
 
 	"github.com/tailscale/tailcat"
+	"go4.org/mem"
+	"tailscale.com/derp"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
+
+// startMockDERPServer starts an in-process TLS server speaking the real DERP
+// Upgrade + ServerKey/ClientInfo/ServerInfo + Ping/Pong wire protocol.
+func startMockDERPServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srvKey := key.NewNode()
+	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "derp") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		conn, brw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: derp\r\nConnection: Upgrade\r\n\r\n")
+		// 1. FrameServerKey: Magic ("DERP🔑") + 32-byte server pubkey.
+		var srvKeyPayload [40]byte
+		copy(srvKeyPayload[:8], derp.Magic)
+		pub := srvKey.Public().Raw32()
+		copy(srvKeyPayload[8:], pub[:])
+		writeMockFrame := func(typ byte, payload []byte) error {
+			var hdr [5]byte
+			hdr[0] = typ
+			binary.BigEndian.PutUint32(hdr[1:], uint32(len(payload)))
+			if _, err := brw.Write(hdr[:]); err != nil {
+				return err
+			}
+			if _, err := brw.Write(payload); err != nil {
+				return err
+			}
+			return brw.Flush()
+		}
+		if err := writeMockFrame(byte(derp.FrameServerKey), srvKeyPayload[:]); err != nil {
+			return
+		}
+		// 2. Read FrameClientInfo: 32-byte client pubkey + sealed client info.
+		var hdr [5]byte
+		if _, err := io.ReadFull(brw, hdr[:]); err != nil || hdr[0] != byte(derp.FrameClientInfo) {
+			return
+		}
+		n := binary.BigEndian.Uint32(hdr[1:])
+		ciBuf := make([]byte, n)
+		if _, err := io.ReadFull(brw, ciBuf); err != nil || len(ciBuf) < 32 {
+			return
+		}
+		// 3. Send FrameServerInfo (encrypted "{}").
+		cPub := key.NodePublicFromRaw32(mem.B(ciBuf[:32]))
+		sealed := srvKey.SealTo(cPub, []byte("{}"))
+		if err := writeMockFrame(byte(derp.FrameServerInfo), sealed); err != nil {
+			return
+		}
+		// 4. Reply to FramePing with FramePong.
+		for {
+			if _, err := io.ReadFull(brw, hdr[:]); err != nil {
+				return
+			}
+			plen := binary.BigEndian.Uint32(hdr[1:])
+			pbuf := make([]byte, plen)
+			if _, err := io.ReadFull(brw, pbuf); err != nil {
+				return
+			}
+			if hdr[0] == byte(derp.FramePing) {
+				_ = writeMockFrame(byte(derp.FramePong), pbuf)
+				return
+			}
+		}
+	}))
+}
 
 func TestNormalizeDERPNodeAndCompactRegion(t *testing.T) {
 	n, ok := NormalizeDERPNode(CustomDERPNode{
@@ -86,13 +166,22 @@ func TestSelectBestDERPRegionDisabledAndFallback(t *testing.T) {
 		t.Fatalf("disabled custom DERP should return nil region, got %+v err=%v", sel, err)
 	}
 
-	// Start a local HTTPS test server acting as a healthy custom DERP probe target.
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
+	// Start a real in-process DERP TLS server acting as a healthy custom DERP target.
+	ts := startMockDERPServer(t)
 	defer ts.Close()
 	u, _ := url.Parse(ts.URL)
 	port, _ := strconv.Atoi(u.Port())
+
+	// Also start a plain HTTP 200 TLS server (simulating HAProxy HTTP mode blocking Upgrade: derp).
+	plainTS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer plainTS.Close()
+	pu, _ := url.Parse(plainTS.URL)
+	plainPort, _ := strconv.Atoi(pu.Port())
+	if plainRes := ProbeDERPNode(ctx, CustomDERPNode{Host: pu.Hostname(), DERPPort: plainPort, InsecureForTests: true}); plainRes.OK {
+		t.Fatalf("plain HTTP 200 server without Upgrade: derp must NOT pass ProbeDERPNode, got %+v", plainRes)
+	}
 
 	sel2, err := SelectBestDERPRegion(ctx, CustomDERPConfig{
 		Enabled:          true,

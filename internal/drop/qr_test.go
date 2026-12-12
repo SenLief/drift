@@ -10,20 +10,19 @@ func TestBuildAndParsePairingQRCompactTailcat(t *testing.T) {
 	if !strings.HasPrefix(payload, "drift://pair?") {
 		t.Fatalf("expected drift://pair? prefix, got %q", payload)
 	}
-	// Must omit redundant percent-encoded "tailcat://" scheme to keep QR density low.
-	if strings.Contains(payload, "tailcat%3A") || strings.Contains(payload, "tailcat://") {
-		t.Fatalf("expected compact bare tc address in QR payload, got %q", payload)
+	// Must omit redundant schemes and device name in pairing QR to keep unified QR compact.
+	if strings.Contains(payload, "tailcat%3A") || strings.Contains(payload, "tailcat://") || strings.Contains(payload, "http://") || strings.Contains(payload, "name=") {
+		t.Fatalf("expected compact unified pairing QR payload, got %q", payload)
 	}
-	if !strings.Contains(payload, "tc=tcDemoAddr123") {
-		t.Fatalf("expected bare tc=tcDemoAddr123 in QR payload, got %q", payload)
+	if !strings.Contains(payload, "lan=192.168.1.20:7777") || !strings.Contains(payload, "tc=tcDemoAddr123") {
+		t.Fatalf("expected compact lan and bare tc in QR payload, got %q", payload)
 	}
 
 	parsed, err := ParsePeerQR(payload)
 	if err != nil {
 		t.Fatalf("ParsePeerQR failed: %v", err)
 	}
-	if parsed.Name != "MacStudio" ||
-		parsed.LANURL != "http://192.168.1.20:7777" ||
+	if parsed.LANURL != "http://192.168.1.20:7777" ||
 		parsed.TailcatURL != "tailcat://tcDemoAddr123" ||
 		parsed.PreferredAddr != "tailcat://tcDemoAddr123" ||
 		parsed.PairCode != "0123456789abcdef" {
