@@ -217,6 +217,31 @@ func openProjectInternal(ctx context.Context, cfg *config.Config, proj config.Pr
 	return sess, err
 }
 
+// BuildSyncOptions constructs canonical syncer.SyncOptions from config, project, and an open Session
+// so CLI, GUI, and MCP callers stay consistent (SyncRPC, lazy SFTP opener, delete guards, concurrency).
+func BuildSyncOptions(cfg *config.Config, proj config.ProjectConfig, sess *Session, force bool) syncer.SyncOptions {
+	return syncer.SyncOptions{
+		ProjectName:        proj.Name,
+		DeviceName:         cfg.DeviceName,
+		LocalDir:           proj.LocalPath,
+		RemoteFs:           sess.RemoteFs,
+		OpenRemoteFs:       sess.OpenRemoteFs,
+		RemoteSubpath:      proj.RemoteSubpath,
+		SyncRPC:            sess.SyncRPC,
+		SnapshotRoot:       sess.SnapFs,
+		IgnoreGit:          proj.IgnoreGit,
+		ExtraIgnores:       proj.ExtraIgnores,
+		Force:              force,
+		Transfers:          cfg.Drive.Transfers,
+		Checkers:           cfg.Drive.Checkers,
+		MultiThreadStreams: cfg.Drive.MultiThreadStreams,
+		MaxDeleteRatio:     cfg.Drive.MaxDeleteRatio,
+		MaxDeleteCount:     cfg.Drive.MaxDeleteCount,
+		ConnSummary:        sess.ConnSummary,
+		ConnectRetries:     sess.ConnectRetries,
+	}
+}
+
 // RemoteProjectInfo describes a top-level synced project discovered on the central server.
 type RemoteProjectInfo struct {
 	Subpath    string

@@ -61,10 +61,7 @@ func main() {
 			fmt.Println(mcpserver.ConfigSnippetJSON("", key))
 			return
 		}
-		providedKey := os.Getenv(mcpserver.EnvAPIKey)
-		if providedKey == "" {
-			providedKey = os.Getenv(mcpserver.LegacyEnvAPIKey)
-		}
+		providedKey := mcpserver.ResolveEnvAPIKey()
 		for i := 2; i < len(os.Args); i++ {
 			if os.Args[i] == "--api-key" && i+1 < len(os.Args) {
 				providedKey = os.Args[i+1]

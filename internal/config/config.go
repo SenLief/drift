@@ -277,12 +277,25 @@ func (c *Config) normalize() error {
 				continue
 			}
 			seenPeer[primary] = struct{}{}
+			var derpNodes []drop.DERPNode
+			if len(sp.DERPNodes) > 0 {
+				derpNodes = make([]drop.DERPNode, 0, len(sp.DERPNodes))
+				for _, dn := range sp.DERPNodes {
+					dn.Name = strings.TrimSpace(dn.Name)
+					dn.Host = strings.TrimSpace(dn.Host)
+					if dn.Host == "" {
+						continue
+					}
+					derpNodes = append(derpNodes, dn)
+				}
+			}
 			cleaned = append(cleaned, SavedPeer{
 				Name:        name,
 				Addr:        primary,
 				LANAddr:     lan,
 				TailcatAddr: tc,
 				PairToken:   strings.TrimSpace(sp.PairToken),
+				DERPNodes:   derpNodes,
 			})
 		}
 		c.Drop.SavedPeers = cleaned

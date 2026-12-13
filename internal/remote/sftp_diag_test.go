@@ -1,3 +1,5 @@
+//go:build diag
+
 package remote
 
 import (

@@ -115,15 +115,6 @@ func dialDrop(ctx context.Context, keyFile, targetURL string, timeout time.Durat
 	}, nil
 }
 
-// DialClient resolves a direct HTTP URL or pooled Tailcat peer transport for Drop operations.
-func DialClient(ctx context.Context, keyFile, targetURL string, timeout time.Duration) (*http.Client, string, func(), error) {
-	d, err := dialDrop(ctx, keyFile, targetURL, timeout)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	return d.client, d.baseURL, d.cleanup, nil
-}
-
 // PairWithPeer sends a bidirectional POST /v1/pair handshake, racing LAN HTTP
 // fast-path and Tailcat P2P/DERP in parallel so same-LAN pairing completes in
 // milliseconds while cross-network pairing does not wait for a 2s LAN timeout.

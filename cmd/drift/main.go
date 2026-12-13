@@ -474,7 +474,7 @@ func main() {
 			log.SetOutput(os.Stderr)
 			key := strings.TrimSpace(mcpAPIKey)
 			if key == "" {
-				key = os.Getenv(mcpserver.EnvAPIKey)
+				key = mcpserver.ResolveEnvAPIKey()
 			}
 			ctx, stop := signalContext()
 			defer stop()
@@ -594,28 +594,12 @@ func runDriveWorker(ctx context.Context, cfg *config.Config, proj config.Project
 		}
 
 		backoff = 2 * time.Second
+		syncOpts := remote.BuildSyncOptions(cfg, proj, sess, false)
+		syncOpts.OnMetrics = func(m syncer.SyncMetrics) {
+			fmt.Printf("[%s] %s\n", proj.Name, m.String())
+		}
 		w := watcher.New(watcher.Options{
-			SyncOpts: syncer.SyncOptions{
-				ProjectName:        proj.Name,
-				DeviceName:         cfg.DeviceName,
-				LocalDir:           proj.LocalPath,
-				RemoteFs:           sess.RemoteFs,
-				OpenRemoteFs:       sess.OpenRemoteFs,
-				RemoteSubpath:      proj.RemoteSubpath,
-				SyncRPC:            sess.SyncRPC,
-				IgnoreGit:          proj.IgnoreGit,
-				ExtraIgnores:       proj.ExtraIgnores,
-				Transfers:          cfg.Drive.Transfers,
-				Checkers:           cfg.Drive.Checkers,
-				MultiThreadStreams: cfg.Drive.MultiThreadStreams,
-				MaxDeleteRatio:     cfg.Drive.MaxDeleteRatio,
-				MaxDeleteCount:     cfg.Drive.MaxDeleteCount,
-				ConnSummary:        sess.ConnSummary,
-				ConnectRetries:     sess.ConnectRetries,
-				OnMetrics: func(m syncer.SyncMetrics) {
-					fmt.Printf("[%s] %s\n", proj.Name, m.String())
-				},
-			},
+			SyncOpts:     syncOpts,
 			Debounce:     time.Duration(cfg.Drive.DebounceMs) * time.Millisecond,
 			PollInterval: time.Duration(cfg.Drive.PollIntervalSec) * time.Second,
 			OnEvent:      func(msg string) { fmt.Printf("[%s] %s\n", proj.Name, msg) },
@@ -664,28 +648,9 @@ func runManualSync(cfgPath, project, action string, force bool) error {
 	}
 	defer sess.Cleanup()
 
-	opts := syncer.SyncOptions{
-		ProjectName:        proj.Name,
-		DeviceName:         cfg.DeviceName,
-		LocalDir:           proj.LocalPath,
-		RemoteFs:           sess.RemoteFs,
-		OpenRemoteFs:       sess.OpenRemoteFs,
-		RemoteSubpath:      proj.RemoteSubpath,
-		SyncRPC:            sess.SyncRPC,
-		SnapshotRoot:       sess.SnapFs,
-		IgnoreGit:          proj.IgnoreGit,
-		ExtraIgnores:       proj.ExtraIgnores,
-		Force:              force,
-		Transfers:          cfg.Drive.Transfers,
-		Checkers:           cfg.Drive.Checkers,
-		MultiThreadStreams: cfg.Drive.MultiThreadStreams,
-		MaxDeleteRatio:     cfg.Drive.MaxDeleteRatio,
-		MaxDeleteCount:     cfg.Drive.MaxDeleteCount,
-		ConnSummary:        sess.ConnSummary,
-		ConnectRetries:     sess.ConnectRetries,
-		OnMetrics: func(m syncer.SyncMetrics) {
-			fmt.Println(m.String())
-		},
+	opts := remote.BuildSyncOptions(cfg, *proj, sess, force)
+	opts.OnMetrics = func(m syncer.SyncMetrics) {
+		fmt.Println(m.String())
 	}
 	switch action {
 	case "push":

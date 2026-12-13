@@ -196,18 +196,6 @@ func (e *SyncConflictError) Error() string {
 		e.RemoteMeta.Revision, e.LocalMeta.Revision)
 }
 
-func CheckPushRevision(localRev, remoteRev int64, force bool) error {
-	if !force && remoteRev > localRev {
-		return &SyncConflictError{
-			Action:     "push",
-			LocalMeta:  ProjectMeta{Revision: localRev},
-			RemoteMeta: ProjectMeta{Revision: remoteRev},
-			Reason:     fmt.Sprintf("remote revision (%d) is ahead of local (%d); run pull first or use --force", remoteRev, localRev),
-		}
-	}
-	return nil
-}
-
 func remoteDirHasContent(ctx context.Context, rfs fs.Fs) bool {
 	entries, err := rfs.List(ctx, "")
 	if err != nil {

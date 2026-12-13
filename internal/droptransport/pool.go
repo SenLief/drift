@@ -82,22 +82,6 @@ func probeConnSummary(ctx context.Context, cli *tailcat.Client, fallback string)
 	return fallback
 }
 
-// LiveConnSummary returns the latest recorded connection path summary
-// ("P2P 直连 ..." or "DERP-xxx 中继 ...") for an active pooled Tailcat tunnel,
-// without performing network I/O.
-func LiveConnSummary(keyFile, remoteAddr string) string {
-	key := poolKey{
-		keyFile:    filepath.Clean(strings.TrimSpace(keyFile)),
-		remoteAddr: strings.TrimPrefix(strings.TrimSpace(remoteAddr), "tailcat://"),
-	}
-	clientPoolMu.Lock()
-	defer clientPoolMu.Unlock()
-	if ent, ok := clientPool[key]; ok && !ent.closed && !ent.evicted {
-		return ent.connSummary
-	}
-	return ""
-}
-
 // ProbeTailcatConnSummary runs a fresh bounded DiscoPing on an existing pooled
 // Tailcat tunnel to detect live P2P <-> DERP path switches, updates the pool's
 // cached summary, and returns the latest summary.
@@ -376,50 +360,16 @@ func makeRelease(key poolKey, ent *pooledClient) func() {
 // EvictIdle evicts all currently unreferenced pooled tunnels (useful on mobile network changes
 // such as Wi-Fi <-> Cellular transitions without interrupting active in-flight transfers).
 func EvictIdle() {
-	type closing struct {
-		cli    *tailcat.Client
-		kaStop context.CancelFunc
-		kaDone chan struct{}
-	}
-	clientPoolMu.Lock()
-	var toClose []closing
-	for k, ent := range clientPool {
-		if ent.refs > 0 {
-			continue
-		}
-		if ent.idleTimer != nil {
-			ent.idleTimer.Stop()
-			ent.idleTimer = nil
-		}
-		if !ent.closed {
-			ent.closed = true
-			toClose = append(toClose, closing{
-				cli:    ent.cli,
-				kaStop: ent.keepaliveStop,
-				kaDone: ent.keepaliveDone,
-			})
-		}
-		delete(clientPool, k)
-	}
-	clientPoolMu.Unlock()
-
-	for _, item := range toClose {
-		if item.kaStop != nil {
-			item.kaStop()
-		}
-		if item.kaDone != nil {
-			<-item.kaDone
-		}
-		_ = item.cli.Close()
-	}
-	if len(toClose) > 0 {
-		debug.FreeOSMemory()
-	}
+	drainPool(true)
 }
 
 // ClosePool closes all pooled Tailcat clients immediately (e.g., on graceful app exit)
 // and asks the Go runtime to return freed pages to the OS.
 func ClosePool() {
+	drainPool(false)
+}
+
+func drainPool(idleOnly bool) {
 	type closing struct {
 		cli    *tailcat.Client
 		kaStop context.CancelFunc
@@ -428,6 +378,9 @@ func ClosePool() {
 	clientPoolMu.Lock()
 	toClose := make([]closing, 0, len(clientPool))
 	for k, ent := range clientPool {
+		if idleOnly && ent.refs > 0 {
+			continue
+		}
 		if ent.idleTimer != nil {
 			ent.idleTimer.Stop()
 			ent.idleTimer = nil

@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/drift/drift/internal/drop"
 )
 
 func TestSaveLoadAndValidation(t *testing.T) {
@@ -55,7 +57,15 @@ func TestSaveLoadAndValidation(t *testing.T) {
 		t.Fatalf("unexpected http normalization: %q", got)
 	}
 	cfg.Drop.SavedPeers = []SavedPeer{
-		{Name: "Office Mac", Addr: "tcOffice123"},
+		{
+			Name:      "Office Mac",
+			Addr:      "tcOffice123",
+			PairToken: "tok-office",
+			DERPNodes: []drop.DERPNode{
+				{Name: " HK-1 ", Host: " derp1.example.com ", DERPPort: 443, STUNPort: 3478},
+				{Name: "Empty", Host: "   "},
+			},
+		},
 		{Name: "Dup", Addr: "tailcat://tcOffice123"},
 		{Name: "", Addr: "http://10.0.0.2:7777"},
 	}
@@ -69,6 +79,10 @@ func TestSaveLoadAndValidation(t *testing.T) {
 	if len(loaded2.Drop.SavedPeers) != 2 ||
 		loaded2.Drop.SavedPeers[0].Addr != "tailcat://tcOffice123" ||
 		loaded2.Drop.SavedPeers[0].Name != "Office Mac" ||
+		loaded2.Drop.SavedPeers[0].PairToken != "tok-office" ||
+		len(loaded2.Drop.SavedPeers[0].DERPNodes) != 1 ||
+		loaded2.Drop.SavedPeers[0].DERPNodes[0].Host != "derp1.example.com" ||
+		loaded2.Drop.SavedPeers[0].DERPNodes[0].Name != "HK-1" ||
 		loaded2.Drop.SavedPeers[1].Name != "http://10.0.0.2:7777" {
 		t.Fatalf("unexpected normalized SavedPeers: %+v", loaded2.Drop.SavedPeers)
 	}

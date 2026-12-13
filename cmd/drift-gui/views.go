@@ -52,23 +52,6 @@ func (a *agsyncApp) view() {
 		}
 		a.setTailcatDropEnabled(on)
 	})
-	ui.Watch(a.dropAutoAccept.Get, func(on, prev bool) {
-		if on == prev {
-			return
-		}
-		a.autoAcceptAtomic.Store(on)
-		a.cfg.Drop.AutoAccept = on
-		if a.setAutoAccept.Peek() != on {
-			a.setAutoAccept.Set(on)
-		}
-		if on {
-			a.appendLog("info", "Drop", "已开启免确认自动接收")
-			a.toast("已开启免确认自动接收")
-		} else {
-			a.appendLog("info", "Drop", "已切换为接收前弹窗确认")
-			a.toast("已切换为接收前弹窗确认")
-		}
-	})
 
 	// Position toasts neatly above the bottom status bar so they never cover status text.
 	ui.ToastViewportBase(func(v ui.Element) {
@@ -548,7 +531,7 @@ func (a *agsyncApp) dropPage() {
 			})
 			ui.Spacer()
 			ui.Row().Style(hRowNoShrink).Children(func() {
-				ui.Button("配对二维码").OnClick(func() { a.openDropQR("auto") })
+				ui.Button("配对二维码").OnClick(func() { a.openDropQR() })
 				ui.Switch(a.dropUnifiedOn, "开启快传接收")
 			})
 		})
@@ -885,7 +868,7 @@ func (a *agsyncApp) dropPage() {
 				ui.Row().Style(hRowNoShrink).Children(func() {
 					if p.Unpaired {
 						ui.Button("重新扫码").OnClick(func() {
-							a.openDropQR("auto")
+							a.openDropQR()
 						})
 					} else if p.Online {
 						ui.Button("单独发送").Disabled(a.dropSending).OnClick(func() {

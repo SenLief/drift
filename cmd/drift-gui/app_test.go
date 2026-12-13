@@ -244,7 +244,7 @@ func TestMyGoNativeUIRendersAndInteractsCleanly(t *testing.T) {
 	app.peers.Set([]drop.PeerInfo{
 		{DeviceName: "nas-box", NodeKey: "nodekey:1", LANAddr: "192.168.1.20", Port: 7777},
 	})
-	app.selectedPeer.Set("nodekey:1")
+	app.selectAllOnlineTargets()
 	// Add two files incrementally to the staged queue; nothing should send yet!
 	app.addDropPaths([]string{filepath.Join(projDir, "hello.txt")})
 	app.addDropPaths([]string{secondFile})
@@ -423,8 +423,8 @@ func TestDropServerReceiveToggleAndAutoCreateFolder(t *testing.T) {
 	app.setAutoAccept.Set(true)
 	app.saveSettingsForm()
 	app.cfg.Drop.Port = 0 // use ephemeral port for loopback test listener
-	if !app.autoAcceptAtomic.Load() || !app.dropAutoAccept.Peek() {
-		t.Fatalf("expected auto-accept synced across drop/settings/atomic")
+	if !app.autoAcceptAtomic.Load() || !app.setAutoAccept.Peek() || !app.cfg.Drop.AutoAccept {
+		t.Fatalf("expected auto-accept synced across settings/config/atomic")
 	}
 	if err := tt.Click("极速快传"); err != nil {
 		t.Fatalf("click back to 极速快传: %v", err)
@@ -447,13 +447,13 @@ func TestDropServerReceiveToggleAndAutoCreateFolder(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		drainMain()
-		if len(app.receivedFiles.Peek()) == 1 {
+		if len(app.dropHistory.Peek()) == 1 {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if len(app.receivedFiles.Peek()) != 1 || app.receivedFiles.Peek()[0].Name != "payload.txt" {
-		t.Fatalf("expected received payload.txt in GUI list, got %+v", app.receivedFiles.Peek())
+	if hist := app.dropHistory.Peek(); len(hist) != 1 || hist[0].Title != "payload.txt" || hist[0].Direction != "in" {
+		t.Fatalf("expected received payload.txt in GUI history, got %+v", hist)
 	}
 	b, err := os.ReadFile(filepath.Join(recvDir, "payload.txt"))
 	if err != nil || string(b) != "real drop payload" {
@@ -593,7 +593,7 @@ func TestTailcatDropReceiverAndSavedPeersBook(t *testing.T) {
 	recvDeadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(recvDeadline) {
 		drainMain()
-		if len(app.receivedFiles.Peek()) == 1 && len(app.dropHistory.Peek()) >= 2 {
+		if len(app.dropHistory.Peek()) >= 2 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -615,14 +615,13 @@ func TestTailcatDropReceiverAndSavedPeersBook(t *testing.T) {
 		mu.Unlock()
 		return nil
 	}
-	app.customTarget.Set("tailcat://tcFriendMacBook888")
 	app.dropSendMode.Set(1)
 	app.dropTextInput.Set("my-secret-token-123")
 	tt.Frame()
 	if !tt.HasText("粘贴剪贴板") || !tt.HasText("发送文本") {
 		t.Fatalf("expected text drop controls visible: %q", tt.Texts())
 	}
-	app.sendDropText(app.dropTextInput.Peek(), "", "")
+	app.sendDropText(app.dropTextInput.Peek(), "tailcat://tcFriendMacBook888", "朋友的 MacBook")
 	sendTextDeadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(sendTextDeadline) {
 		drainMain()
@@ -642,7 +641,6 @@ func TestTailcatDropReceiverAndSavedPeersBook(t *testing.T) {
 		t.Fatalf("expected sent text recorded in transfer history: %q", tt.Texts())
 	}
 	app.dropSendMode.Set(0)
-	app.customTarget.Set("")
 	tt.Frame()
 
 	// 3. Add two Saved Peers (one online, one offline) + mock on-demand LAN refresh!
@@ -726,11 +724,6 @@ func TestTailcatDropReceiverAndSavedPeersBook(t *testing.T) {
 		t.Fatalf("expected multi-target Drop fan-out to 2 online endpoints, got %d (%v)", gotFanCount, sentTargets)
 	}
 
-	app.selectSavedPeer(config.SavedPeer{Name: "朋友的 MacBook", Addr: "tailcat://tcFriendMacBook888"})
-	urlStr, label := app.resolveDropTarget()
-	if urlStr != "tailcat://tcFriendMacBook888" || label != "朋友的 MacBook" {
-		t.Fatalf("unexpected resolved saved peer target: url=%q label=%q", urlStr, label)
-	}
 	loadedCfg, err := config.Load(cfgPath)
 	if err != nil || len(loadedCfg.Drop.SavedPeers) != 2 || loadedCfg.Drop.SavedPeers[0].Addr != "tailcat://tcFriendMacBook888" {
 		t.Fatalf("expected saved peers persisted to YAML, got %+v err=%v", loadedCfg, err)
@@ -807,7 +800,7 @@ func TestDropQRModal(t *testing.T) {
 	}
 
 	// Unified compact QR includes both short lan= (no http://) and bare tc= in one code.
-	app.openDropQR("auto")
+	app.openDropQR()
 	unifiedPayload := app.qrModalPayload.Peek()
 	if !strings.HasPrefix(unifiedPayload, "drift://pair?") || !strings.Contains(unifiedPayload, "lan=192.168.1.20:7777") || !strings.Contains(unifiedPayload, "tc=tcDemoAddr123") {
 		t.Fatalf("expected unified compact QR with lan= and tc=, got %q", unifiedPayload)

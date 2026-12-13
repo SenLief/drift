@@ -96,12 +96,14 @@ type Server struct {
 	writeMu sync.Mutex
 }
 
-func New(cfgPath string) *Server {
-	key := os.Getenv(EnvAPIKey)
-	if strings.TrimSpace(key) == "" {
-		key = os.Getenv(LegacyEnvAPIKey)
+// ResolveEnvAPIKey reads DRIFT_MCP_KEY from the environment, falling back to
+// legacy AGSYNC_MCP_KEY for backward compatibility.
+func ResolveEnvAPIKey() string {
+	key := strings.TrimSpace(os.Getenv(EnvAPIKey))
+	if key == "" {
+		key = strings.TrimSpace(os.Getenv(LegacyEnvAPIKey))
 	}
-	return NewWithKey(cfgPath, key)
+	return key
 }
 
 func NewWithKey(cfgPath, providedKey string) *Server {
@@ -682,28 +684,22 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if err != nil {
 			return errResult(err.Error())
 		}
-		withSnap := name == "drift_push" || name == "agsync_push"
-		sess, err := remote.OpenProject(ctx, cfg, *proj, withSnap)
+		var sess *remote.Session
+		switch name {
+		case "drift_drive_sync", "agsync_drive_sync":
+			sess, err = remote.OpenProjectDrive(ctx, cfg, *proj)
+		default:
+			withSnap := name == "drift_push" || name == "agsync_push"
+			sess, err = remote.OpenProject(ctx, cfg, *proj, withSnap)
+		}
 		if err != nil {
 			return errResult("connect remote failed: " + err.Error())
 		}
 		defer sess.Cleanup()
 
 		var lastProg syncer.SyncProgress
-		opts := syncer.SyncOptions{
-			ProjectName:        proj.Name,
-			DeviceName:         cfg.DeviceName,
-			LocalDir:           proj.LocalPath,
-			RemoteFs:           sess.RemoteFs,
-			SnapshotRoot:       sess.SnapFs,
-			IgnoreGit:          proj.IgnoreGit,
-			ExtraIgnores:       proj.ExtraIgnores,
-			Force:              in.Force,
-			Transfers:          cfg.Drive.Transfers,
-			Checkers:           cfg.Drive.Checkers,
-			MultiThreadStreams: cfg.Drive.MultiThreadStreams,
-			OnProgress:         func(p syncer.SyncProgress) { lastProg = p },
-		}
+		opts := remote.BuildSyncOptions(cfg, *proj, sess, in.Force)
+		opts.OnProgress = func(p syncer.SyncProgress) { lastProg = p }
 
 		switch name {
 		case "drift_push", "agsync_push":

@@ -58,12 +58,8 @@ func expandIgnorePattern(raw string) []string {
 	if strings.HasSuffix(line, "/**") || strings.Contains(line, "**") {
 		return []string{prefix + line}
 	}
-	// Wildcard filename patterns like "*.log" or "*.tmp" match files at any depth.
-	if strings.ContainsAny(line, "*?[") {
-		return []string{prefix + line, prefix + line + "/**"}
-	}
-	// Plain name or relative path like "node_modules", "dist", or "sub/cache":
-	// exclude both a file of that name and a directory with all descendants.
+	// Wildcard or plain name/relative path (e.g. "*.log", "node_modules", "sub/cache"):
+	// match both a file of that name and a directory with all descendants.
 	return []string{prefix + line, prefix + line + "/**"}
 }
 

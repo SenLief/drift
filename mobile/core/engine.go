@@ -2,23 +2,20 @@ package driftcore
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime/debug"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/drift/drift/internal/drop"
+	"github.com/drift/drift/internal/dropengine"
 	"github.com/drift/drift/internal/droptransport"
 	"github.com/drift/drift/internal/fsutil"
 	"github.com/drift/drift/internal/tunnel"
@@ -65,25 +62,9 @@ type Engine struct {
 
 	autoAccept atomic.Bool
 
-	// Receiver lifecycle
-	recvMu        sync.Mutex
-	receiver      *drop.Receiver
-	lanLn         net.Listener
-	lanPort       int
-	lanURL        string
-	lanErr        string
-	lanDiscCancel context.CancelFunc
-	lanWG         sync.WaitGroup
-
-	tcGen    uint64
-	tcCancel context.CancelFunc
-	tcSrv    *tunnel.DropServer
-	tcLn     *drop.ChanListener
-	tcBusy   bool
-	tcURL      string
-	tcErr      string
-	activeDERP string
-	tcWG       sync.WaitGroup
+	// Shared Drop receiver host & mutual pairing registry
+	host  *dropengine.Host
+	pairs *dropengine.PairRegistry
 
 	// Pending async offer approvals (offerID -> decision channel)
 	offerMu       sync.Mutex
@@ -93,11 +74,6 @@ type Engine struct {
 	taskMu      sync.Mutex
 	activeTasks map[string]*sendTask
 	taskSeq     atomic.Uint64
-
-	// Mutual pairing state: short-lived QR pair codes + trusted pair tokens
-	pairMu       sync.Mutex
-	pairCodes    map[string]time.Time       // pair_code -> expiresAt
-	trustedPeers map[string]PairedPeerDTO   // pair_token -> peer
 
 	// Injectable hooks for deterministic testing
 	startTailcatFn func(context.Context, tunnel.DropServerOptions) (*tunnel.DropServer, error)
@@ -149,8 +125,7 @@ func NewEngine(cfgJSON string, listener EventListener) (*Engine, error) {
 		bgCancel:       bgCancel,
 		pendingOffers:  make(map[string]chan bool),
 		activeTasks:    make(map[string]*sendTask),
-		pairCodes:      make(map[string]time.Time),
-		trustedPeers:   make(map[string]PairedPeerDTO),
+		pairs:          dropengine.NewPairRegistry(),
 		startTailcatFn: tunnel.StartDropServer,
 		probePeerFn:    droptransport.ProbePeer,
 		verifyPeerFn:   droptransport.ResolveAndVerifyPeer,
@@ -158,6 +133,16 @@ func NewEngine(cfgJSON string, listener EventListener) (*Engine, error) {
 		sendFilesFn:    droptransport.SendFiles,
 		sendTextFn:     droptransport.SendTextWithRoute,
 	}
+	e.host = dropengine.NewHost(bgCtx, dropengine.HostCallbacks{
+		OnOffer:        e.approveIncomingOffer,
+		OnProgress:     e.onReceiveProgress,
+		OnReceived:     e.onFileReceived,
+		OnTextReceived: e.onTextReceived,
+		OnPairRequest:  e.handleIncomingPair,
+		OnPairCheck:    e.handleIncomingPairCheck,
+		OnStateChanged: func(dropengine.HostState) { e.emitReceiverState() },
+		OnLog:          e.emitLog,
+	})
 	e.autoAccept.Store(cfg.AutoAccept)
 	return e, nil
 }
@@ -279,20 +264,19 @@ func (e *Engine) GetReceiverState() string {
 
 func (e *Engine) snapshotReceiverState() ReceiverState {
 	cfg := e.getConfig()
-	e.recvMu.Lock()
-	lanRunning := e.lanLn != nil
-	tcRunning := e.tcSrv != nil || e.tcBusy
+	hs := e.host.State()
+	tcRunning := hs.TailcatRunning || hs.TailcatBusy
 	st := ReceiverState{
-		Running:        lanRunning || tcRunning,
-		LANRunning:     lanRunning,
-		LANPort:        e.lanPort,
-		LANURL:         e.lanURL,
-		LANError:       e.lanErr,
+		Running:        hs.LANRunning || tcRunning,
+		LANRunning:     hs.LANRunning,
+		LANPort:        hs.LANPort,
+		LANURL:         hs.LANURL,
+		LANError:       hs.LANError,
 		TailcatRunning: tcRunning,
-		TailcatBusy:    e.tcBusy,
-		TailcatURL:     e.tcURL,
-		TailcatError:   e.tcErr,
-		ActiveDERP:     e.activeDERP,
+		TailcatBusy:    hs.TailcatBusy,
+		TailcatURL:     hs.TailcatURL,
+		TailcatError:   hs.TailcatError,
+		ActiveDERP:     hs.ActiveDERP,
 		AutoAccept:     e.autoAccept.Load(),
 		DeviceName:     cfg.DeviceName,
 		ReceiveDir:     cfg.ReceiveDir,
@@ -300,7 +284,6 @@ func (e *Engine) snapshotReceiverState() ReceiverState {
 	if st.LANPort == 0 {
 		st.LANPort = cfg.Port
 	}
-	e.recvMu.Unlock()
 	return st
 }
 
@@ -343,88 +326,61 @@ func (e *Engine) resolveLANHost() string {
 }
 
 func newRandomID(prefix string) string {
-	var raw [8]byte
-	_, _ = rand.Read(raw[:])
-	return prefix + "-" + hex.EncodeToString(raw[:])
+	return prefix + "-" + dropengine.NewSecret(8)
 }
 
-func (e *Engine) ensureReceiverLocked(recvDir string) (*drop.Receiver, error) {
-	if err := os.MkdirAll(recvDir, 0o755); err != nil {
-		return nil, err
-	}
-	if e.receiver != nil {
-		return e.receiver, nil
-	}
-	rec := drop.NewReceiver(recvDir, e.approveIncomingOffer)
-	rec.OnPairRequest = e.handleIncomingPair
-	rec.OnPairCheck = e.handleIncomingPairCheck
-	rec.OnProgress = func(p drop.TransferProgress) {
-		e.emitProgress(ProgressEvent{
-			Direction:  p.Direction,
-			PeerName:   p.PeerName,
-			FileName:   p.FileName,
-			FileIndex:  p.FileIndex,
-			FileCount:  p.FileCount,
-			BytesDone:  p.BytesDone,
-			BytesTotal: p.BytesTotal,
-			SpeedBPS:   p.SpeedBPS,
-			Percent:    p.Percent,
-			Paused:     p.Paused,
-			Done:       p.Done,
-		})
-	}
-	rec.OnReceived = func(savedPath string) {
-		var sz int64
-		if fi, err := os.Stat(savedPath); err == nil {
-			sz = fi.Size()
-		}
-		rel := filepath.Base(savedPath)
-		if r, err := filepath.Rel(recvDir, savedPath); err == nil && !strings.HasPrefix(r, "..") {
-			rel = filepath.ToSlash(r)
-		}
-		ev := FileReceivedEvent{
-			SavedPath: savedPath,
-			FileName:  filepath.Base(savedPath),
-			RelPath:   rel,
-			Size:      sz,
-			Timestamp: time.Now().UnixMilli(),
-		}
-		e.emitLog("ok", "Drop", "已接收文件: "+ev.FileName)
-		if e.listener != nil {
-			if b, err := json.Marshal(ev); err == nil {
-				e.listener.OnFileReceived(string(b))
-			}
-		}
-	}
-	rec.OnTextReceived = func(senderName, text string) {
-		ev := TextReceivedEvent{
-			SenderName: senderName,
-			Text:       text,
-			Timestamp:  time.Now().UnixMilli(),
-		}
-		e.emitLog("ok", "Drop", fmt.Sprintf("收到来自 %s 的文本 (%d 字符)", senderName, len([]rune(text))))
-		if e.listener != nil {
-			if b, err := json.Marshal(ev); err == nil {
-				e.listener.OnTextReceived(string(b))
-			}
-		}
-	}
-	e.receiver = rec
-	return rec, nil
+func (e *Engine) onReceiveProgress(p drop.TransferProgress) {
+	e.emitProgress(ProgressEvent{
+		Direction:  p.Direction,
+		PeerName:   p.PeerName,
+		FileName:   p.FileName,
+		FileIndex:  p.FileIndex,
+		FileCount:  p.FileCount,
+		BytesDone:  p.BytesDone,
+		BytesTotal: p.BytesTotal,
+		SpeedBPS:   p.SpeedBPS,
+		Percent:    p.Percent,
+		Paused:     p.Paused,
+		Done:       p.Done,
+	})
 }
 
-func (e *Engine) maybeShutdownReceiver() {
-	e.recvMu.Lock()
-	var rec *drop.Receiver
-	if e.lanLn == nil && e.tcSrv == nil && e.tcCancel == nil && e.receiver != nil {
-		rec = e.receiver
-		e.receiver = nil
+func (e *Engine) onFileReceived(savedPath string) {
+	recvDir := e.getConfig().ReceiveDir
+	var sz int64
+	if fi, err := os.Stat(savedPath); err == nil {
+		sz = fi.Size()
 	}
-	e.recvMu.Unlock()
-	if rec != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = rec.Shutdown(shutCtx)
-		cancel()
+	rel := filepath.Base(savedPath)
+	if r, err := filepath.Rel(recvDir, savedPath); err == nil && !strings.HasPrefix(r, "..") {
+		rel = filepath.ToSlash(r)
+	}
+	ev := FileReceivedEvent{
+		SavedPath: savedPath,
+		FileName:  filepath.Base(savedPath),
+		RelPath:   rel,
+		Size:      sz,
+		Timestamp: time.Now().UnixMilli(),
+	}
+	e.emitLog("ok", "Drop", "已接收文件: "+ev.FileName)
+	if e.listener != nil {
+		if b, err := json.Marshal(ev); err == nil {
+			e.listener.OnFileReceived(string(b))
+		}
+	}
+}
+
+func (e *Engine) onTextReceived(senderName, text string) {
+	ev := TextReceivedEvent{
+		SenderName: senderName,
+		Text:       text,
+		Timestamp:  time.Now().UnixMilli(),
+	}
+	e.emitLog("ok", "Drop", fmt.Sprintf("收到来自 %s 的文本 (%d 字符)", senderName, len([]rune(text))))
+	if e.listener != nil {
+		if b, err := json.Marshal(ev); err == nil {
+			e.listener.OnTextReceived(string(b))
+		}
 	}
 }
 
@@ -525,6 +481,29 @@ func (e *Engine) StopReceiver() {
 	e.StopTailcatReceiver()
 }
 
+func trustedPeerToDTO(p dropengine.TrustedPeer) PairedPeerDTO {
+	return PairedPeerDTO{
+		Key:         p.Addr,
+		Name:        p.Name,
+		Addr:        p.Addr,
+		LANAddr:     p.LANAddr,
+		TailcatAddr: p.TailcatAddr,
+		PairToken:   p.PairToken,
+		DERPNodes:   p.DERPNodes,
+	}
+}
+
+func dtoToTrustedPeer(p PairedPeerDTO) dropengine.TrustedPeer {
+	return dropengine.TrustedPeer{
+		Name:        p.Name,
+		Addr:        p.Addr,
+		LANAddr:     p.LANAddr,
+		TailcatAddr: p.TailcatAddr,
+		PairToken:   p.PairToken,
+		DERPNodes:   p.DERPNodes,
+	}
+}
+
 // SetTrustedPeers syncs the native app's saved paired peers into Go so incoming
 // /v1/pair/check, /v1/offer, and /v1/text requests enforce removal immediately.
 func (e *Engine) SetTrustedPeers(peersJSON string) error {
@@ -532,16 +511,11 @@ func (e *Engine) SetTrustedPeers(peersJSON string) error {
 	if err := json.Unmarshal([]byte(peersJSON), &list); err != nil {
 		return fmt.Errorf("invalid trusted peers JSON: %w", err)
 	}
-	m := make(map[string]PairedPeerDTO, len(list))
+	trusted := make([]dropengine.TrustedPeer, 0, len(list))
 	for _, p := range list {
-		tok := strings.TrimSpace(p.PairToken)
-		if tok != "" {
-			m[tok] = p
-		}
+		trusted = append(trusted, dtoToTrustedPeer(p))
 	}
-	e.pairMu.Lock()
-	e.trustedPeers = m
-	e.pairMu.Unlock()
+	e.pairs.SetTrusted(trusted)
 	return nil
 }
 
@@ -588,10 +562,20 @@ func (e *Engine) selfAnnounce() droptransport.SelfAnnounce {
 	}
 }
 
-func newPairSecret(byteLen int) string {
-	b := make([]byte, byteLen)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+func (e *Engine) waitTailcatReady(timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		st := e.snapshotReceiverState()
+		if st.TailcatURL != "" || (!st.TailcatBusy && st.TailcatError != "") {
+			return nil
+		}
+		select {
+		case <-e.bgCtx.Done():
+			return e.bgCtx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	return nil
 }
 
 // GeneratePairingQR ensures the unified receiver is active, creates a 5-minute
@@ -601,17 +585,8 @@ func (e *Engine) GeneratePairingQR() (string, error) {
 		return "", err
 	}
 	// Wait briefly for Tailcat URL if it is still starting so the QR includes both LAN + Tailcat.
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		st := e.snapshotReceiverState()
-		if st.TailcatURL != "" || (!st.TailcatBusy && st.TailcatError != "") {
-			break
-		}
-		select {
-		case <-e.bgCtx.Done():
-			return "", e.bgCtx.Err()
-		case <-time.After(150 * time.Millisecond):
-		}
+	if err := e.waitTailcatReady(10 * time.Second); err != nil {
+		return "", err
 	}
 
 	st := e.snapshotReceiverState()
@@ -619,17 +594,7 @@ func (e *Engine) GeneratePairingQR() (string, error) {
 		return "", errors.New("接收服务尚未就绪，请稍后重试")
 	}
 
-	code := newPairSecret(8)
-	now := time.Now()
-	e.pairMu.Lock()
-	for c, exp := range e.pairCodes {
-		if now.After(exp) {
-			delete(e.pairCodes, c)
-		}
-	}
-	e.pairCodes[code] = now.Add(pairCodeTTL)
-	e.pairMu.Unlock()
-
+	code := e.pairs.IssueCode(pairCodeTTL)
 	payload := drop.BuildPairingQR(st.DeviceName, st.LANURL, st.TailcatURL, code)
 	out := PairingQRDTO{
 		QRPayload:    payload,
@@ -646,113 +611,24 @@ func (e *Engine) GeneratePairingQR() (string, error) {
 }
 
 func (e *Engine) handleIncomingPair(req drop.PairRequest) drop.PairResponse {
-	code := strings.TrimSpace(req.PairCode)
-	tok := strings.TrimSpace(req.PairToken)
-	if code == "" || tok == "" {
-		return drop.PairResponse{Accepted: false, Reason: "missing pair_code or pair_token"}
-	}
-	now := time.Now()
-	e.pairMu.Lock()
-	exp, ok := e.pairCodes[code]
-	if ok {
-		delete(e.pairCodes, code)
-	}
-	e.pairMu.Unlock()
-	if !ok || now.After(exp) {
-		return drop.PairResponse{Accepted: false, Reason: "配对二维码已过期，请刷新二维码重试"}
-	}
-
-	lan := strings.TrimSpace(req.PeerLANURL)
-	tc := NormalizeAddr(req.PeerTailcatURL)
-	primary := tc
-	if primary == "" {
-		primary = lan
-	}
-	if primary == "" {
-		return drop.PairResponse{Accepted: false, Reason: "peer provided no reachable address"}
-	}
-	peerName := strings.TrimSpace(req.PeerName)
-	if peerName == "" {
-		peerName = primary
-	}
-
-	peer := PairedPeerDTO{
-		Key:         primary,
-		Name:        peerName,
-		Addr:        primary,
-		LANAddr:     lan,
-		TailcatAddr: tc,
-		PairToken:   tok,
-		DERPNodes:   tunnel.EnabledDERPNodes(req.DERPNodes),
-	}
-	e.pairMu.Lock()
-	e.trustedPeers[tok] = peer
-	e.pairMu.Unlock()
-
-	e.emitLog("ok", "Pair", "已与 "+peerName+" 完成双向配对")
-	if e.listener != nil {
-		if b, err := json.Marshal(peer); err == nil {
-			e.listener.OnPeerPaired(string(b))
+	return e.pairs.HandlePairRequest(req, e.selfAnnounce(), func(p dropengine.TrustedPeer) {
+		e.emitLog("ok", "Pair", "已与 "+p.Name+" 完成双向配对")
+		if e.listener != nil {
+			if b, err := json.Marshal(trustedPeerToDTO(p)); err == nil {
+				e.listener.OnPeerPaired(string(b))
+			}
 		}
-	}
-
-	st := e.snapshotReceiverState()
-	return drop.PairResponse{
-		Accepted:   true,
-		DeviceName: st.DeviceName,
-		LANURL:     st.LANURL,
-		TailcatURL: st.TailcatURL,
-		PairToken:  tok,
-		DERPNodes:  e.activeCustomDERPNodes(),
-	}
+	})
 }
 
 func (e *Engine) handleIncomingPairCheck(req drop.PairCheckRequest) drop.PairCheckResponse {
-	tok := strings.TrimSpace(req.PairToken)
-	e.pairMu.Lock()
-	peer, ok := e.trustedPeers[tok]
-	changed := false
-	if ok {
-		if n := strings.TrimSpace(req.PeerName); n != "" && n != peer.Name {
-			peer.Name = n
-			changed = true
+	return e.pairs.HandlePairCheck(req, e.selfAnnounce(), func(p dropengine.TrustedPeer) {
+		if e.listener != nil {
+			if b, err := json.Marshal(trustedPeerToDTO(p)); err == nil {
+				e.listener.OnPeerUpdated(string(b))
+			}
 		}
-		if lan := strings.TrimSpace(req.PeerLANURL); lan != "" && lan != peer.LANAddr {
-			peer.LANAddr = lan
-			changed = true
-		}
-		if tc := NormalizeAddr(req.PeerTailcatURL); tc != "" && tc != peer.TailcatAddr {
-			peer.TailcatAddr = tc
-			peer.Addr = tc
-			peer.Key = tc
-			changed = true
-		}
-		if incomingDERP := tunnel.EnabledDERPNodes(req.DERPNodes); len(incomingDERP) > 0 && !slices.Equal(incomingDERP, peer.DERPNodes) {
-			peer.DERPNodes = incomingDERP
-			changed = true
-		}
-		if changed {
-			e.trustedPeers[tok] = peer
-		}
-	}
-	e.pairMu.Unlock()
-
-	if !ok {
-		return drop.PairCheckResponse{Valid: false, Reason: "unpaired"}
-	}
-	if changed && e.listener != nil {
-		if b, err := json.Marshal(peer); err == nil {
-			e.listener.OnPeerUpdated(string(b))
-		}
-	}
-	st := e.snapshotReceiverState()
-	return drop.PairCheckResponse{
-		Valid:      true,
-		DeviceName: st.DeviceName,
-		LANURL:     st.LANURL,
-		TailcatURL: st.TailcatURL,
-		DERPNodes:  e.activeCustomDERPNodes(),
-	}
+	})
 }
 
 // PairByQR parses a scanned QR code and—when a pair_code is present—performs a bidirectional
@@ -786,21 +662,12 @@ func (e *Engine) PairByQR(rawQR string) (string, error) {
 
 	// Ensure our own unified receiver is started so we share our LAN + Tailcat return address with the peer.
 	_ = e.StartReceiver()
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		st := e.snapshotReceiverState()
-		if st.TailcatURL != "" || (!st.TailcatBusy && st.TailcatError != "") {
-			break
-		}
-		select {
-		case <-e.bgCtx.Done():
-			return "", e.bgCtx.Err()
-		case <-time.After(150 * time.Millisecond):
-		}
+	if err := e.waitTailcatReady(8 * time.Second); err != nil {
+		return "", err
 	}
 
 	self := e.selfAnnounce()
-	pairToken := "pair-" + newPairSecret(16)
+	pairToken := "pair-" + dropengine.NewSecret(16)
 	resp, routeKind, err := e.pairPeerFn(e.bgCtx, e.keyFile, parsed.LANURL, parsed.TailcatURL, drop.PairRequest{
 		PairCode:       parsed.PairCode,
 		PeerName:       self.DeviceName,
@@ -846,9 +713,7 @@ func (e *Engine) PairByQR(rawQR string) (string, error) {
 		PairToken:   finalTok,
 		DERPNodes:   tunnel.EnabledDERPNodes(resp.DERPNodes),
 	}
-	e.pairMu.Lock()
-	e.trustedPeers[finalTok] = peer
-	e.pairMu.Unlock()
+	e.pairs.AddTrusted(dtoToTrustedPeer(peer))
 
 	e.emitLog("ok", "Pair", fmt.Sprintf("双向配对成功: %s (通道=%s)", name, routeKind))
 	b, err := json.Marshal(peer)
@@ -866,72 +731,52 @@ func (e *Engine) VerifyPeers(peersJSON string) (string, error) {
 		return "", fmt.Errorf("invalid peers JSON: %w", err)
 	}
 	self := e.selfAnnounce()
-	results := make([]VerifyPeerResult, len(peers))
-
-	// Check LAN-only peers concurrently; peers with Tailcat endpoints sequentially to avoid DERP self-collision.
-	var (
-		wg         sync.WaitGroup
-		tailcatIdx []int
-	)
-	checkOne := func(i int, p PairedPeerDTO) {
-		lan := strings.TrimSpace(p.LANAddr)
-		tc := NormalizeAddr(p.TailcatAddr)
-		if lan == "" && tc == "" {
-			a := NormalizeAddr(p.Addr)
-			if strings.HasPrefix(a, "tailcat://") {
-				tc = a
-			} else {
-				lan = a
-			}
-		}
-		out := e.verifyPeerFn(e.bgCtx, e.keyFile, droptransport.PeerRoute{
-			LANAddr:     lan,
-			TailcatAddr: tc,
-			PairToken:   strings.TrimSpace(p.PairToken),
-			DERPNodes:   p.DERPNodes,
-		}, self)
-		key := p.Key
-		if key == "" {
-			key = p.Addr
-		}
-		results[i] = VerifyPeerResult{
-			Key:         key,
-			Status:      out.Status,
-			RouteKind:   out.RouteKind,
-			ConnSummary: out.ConnSummary,
-			LatencyMs:   out.Latency.Milliseconds(),
-			Name:        out.PeerName,
-			LANAddr:     out.PeerLANURL,
-			TailcatAddr: out.PeerTailcatURL,
-			DERPNodes:   out.PeerDERPNodes,
-		}
-	}
-
-	for i, p := range peers {
-		hasTC := strings.TrimSpace(p.TailcatAddr) != "" || strings.HasPrefix(NormalizeAddr(p.Addr), "tailcat://")
-		if hasTC {
-			tailcatIdx = append(tailcatIdx, i)
-			continue
-		}
-		wg.Add(1)
-		go func(idx int, peer PairedPeerDTO) {
-			defer wg.Done()
-			checkOne(idx, peer)
-		}(i, p)
-	}
-	if len(tailcatIdx) > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for _, idx := range tailcatIdx {
-				if e.bgCtx.Err() != nil {
-					return
+	results := dropengine.FanOutByTransport(
+		peers,
+		func(p PairedPeerDTO) bool {
+			return strings.TrimSpace(p.TailcatAddr) != "" || strings.HasPrefix(NormalizeAddr(p.Addr), "tailcat://")
+		},
+		func(p PairedPeerDTO) VerifyPeerResult {
+			if e.bgCtx.Err() != nil {
+				key := p.Key
+				if key == "" {
+					key = p.Addr
 				}
-				checkOne(idx, peers[idx])
+				return VerifyPeerResult{Key: key, Status: "offline"}
 			}
-		}()
-	}
-	wg.Wait()
+			lan := strings.TrimSpace(p.LANAddr)
+			tc := NormalizeAddr(p.TailcatAddr)
+			if lan == "" && tc == "" {
+				a := NormalizeAddr(p.Addr)
+				if strings.HasPrefix(a, "tailcat://") {
+					tc = a
+				} else {
+					lan = a
+				}
+			}
+			out := e.verifyPeerFn(e.bgCtx, e.keyFile, droptransport.PeerRoute{
+				LANAddr:     lan,
+				TailcatAddr: tc,
+				PairToken:   strings.TrimSpace(p.PairToken),
+				DERPNodes:   p.DERPNodes,
+			}, self)
+			key := p.Key
+			if key == "" {
+				key = p.Addr
+			}
+			return VerifyPeerResult{
+				Key:         key,
+				Status:      out.Status,
+				RouteKind:   out.RouteKind,
+				ConnSummary: out.ConnSummary,
+				LatencyMs:   out.Latency.Milliseconds(),
+				Name:        out.PeerName,
+				LANAddr:     out.PeerLANURL,
+				TailcatAddr: out.PeerTailcatURL,
+				DERPNodes:   out.PeerDERPNodes,
+			}
+		},
+	)
 
 	b, err := json.Marshal(results)
 	if err != nil {
@@ -940,284 +785,50 @@ func (e *Engine) VerifyPeers(peersJSON string) (string, error) {
 	return string(b), nil
 }
 
-// StartLANReceiver starts the LAN HTTP Drop receiver and LAN multicast announcer.
-func (e *Engine) StartLANReceiver() error {
-	cfg := e.getConfig()
-
-	e.recvMu.Lock()
-	if e.lanLn != nil {
-		e.recvMu.Unlock()
-		return nil
-	}
-	e.lanErr = ""
-	e.recvMu.Unlock()
-
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.Port))
-	if err != nil {
-		msg := fmt.Sprintf("启动局域网监听失败 (:%d): %v", cfg.Port, err)
-		e.recvMu.Lock()
-		e.lanErr = msg
-		e.recvMu.Unlock()
-		e.emitLog("err", "LAN", msg)
-		e.emitReceiverState()
-		return err
-	}
-
-	boundPort := cfg.Port
-	if ta, ok := ln.Addr().(*net.TCPAddr); ok && ta.Port > 0 {
-		boundPort = ta.Port
-	}
-	host := e.resolveLANHost()
-	listenURL := fmt.Sprintf("http://%s:%d", host, boundPort)
-
-	e.recvMu.Lock()
-	if e.lanLn != nil {
-		e.recvMu.Unlock()
-		_ = ln.Close()
-		return nil
-	}
-	rec, err := e.ensureReceiverLocked(cfg.ReceiveDir)
-	if err != nil {
-		e.lanErr = "创建接收目录失败: " + err.Error()
-		e.recvMu.Unlock()
-		_ = ln.Close()
-		e.emitReceiverState()
-		return err
-	}
-	e.lanLn = ln
-	e.lanPort = boundPort
-	e.lanURL = listenURL
-	e.lanErr = ""
-	discCtx, discCancel := context.WithCancel(e.bgCtx)
-	e.lanDiscCancel = discCancel
-	e.lanWG.Add(2)
-	e.recvMu.Unlock()
-
-	go e.runLANAnnouncer(discCtx, boundPort, host, cfg)
-
-	go func() {
-		defer e.lanWG.Done()
-		if err := rec.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-			e.recvMu.Lock()
-			if e.lanLn == ln {
-				e.lanLn = nil
-				e.lanURL = ""
-				e.lanErr = "局域网接收服务异常退出: " + err.Error()
-			}
-			e.recvMu.Unlock()
-			e.emitLog("err", "LAN", "局域网接收服务异常退出: "+err.Error())
-			e.emitReceiverState()
-		}
-	}()
-
-	e.emitLog("ok", "LAN", fmt.Sprintf("局域网快传接收已开启: %s", listenURL))
-	e.emitReceiverState()
-	return nil
-}
-
-func (e *Engine) runLANAnnouncer(ctx context.Context, port int, localIP string, cfg EngineConfig) {
-	defer e.lanWG.Done()
+func (e *Engine) buildLANConfig(cfg EngineConfig) dropengine.LANConfig {
 	e.netMu.RLock()
 	wifiIfIdx := e.wifiIfIndex
 	e.netMu.RUnlock()
-	disc := drop.NewDiscovery(drop.PeerInfo{
-		DeviceName: cfg.DeviceName,
-		NodeKey:    e.nodeKey,
-		LANAddr:    localIP,
-		LANIfIndex: wifiIfIdx,
-		Port:       port,
-	}, cfg.MulticastAddr)
-	if err := disc.Run(ctx); err != nil && ctx.Err() == nil {
-		e.emitLog("err", "LAN", "局域网广播异常: "+err.Error())
+	return dropengine.LANConfig{
+		Port:           cfg.Port,
+		ReceiveDir:     cfg.ReceiveDir,
+		EnableAnnounce: true,
+		DeviceName:     cfg.DeviceName,
+		NodeKey:        e.nodeKey,
+		LANHost:        e.resolveLANHost(),
+		LANIfIndex:     wifiIfIdx,
+		MulticastAddr:  cfg.MulticastAddr,
 	}
+}
+
+// StartLANReceiver starts the LAN HTTP Drop receiver and LAN multicast announcer.
+func (e *Engine) StartLANReceiver() error {
+	_, err := e.host.StartLAN(e.buildLANConfig(e.getConfig()))
+	return err
 }
 
 // StopLANReceiver stops the LAN HTTP Drop receiver and multicast announcer.
 func (e *Engine) StopLANReceiver() {
-	e.recvMu.Lock()
-	ln := e.lanLn
-	e.lanLn = nil
-	discCancel := e.lanDiscCancel
-	e.lanDiscCancel = nil
-	e.lanURL = ""
-	e.lanErr = ""
-	e.recvMu.Unlock()
-
-	if discCancel != nil {
-		discCancel()
-	}
-	if ln != nil {
-		_ = ln.Close()
-	}
-	e.lanWG.Wait()
-	e.maybeShutdownReceiver()
-
-	if ln != nil {
-		e.emitLog("info", "LAN", "局域网快传接收已关闭")
-	}
-	e.emitReceiverState()
+	e.host.StopLAN()
 }
 
 // StartTailcatReceiver asynchronously starts the cross-network Tailcat P2P Drop receiver.
 // Status updates (tailcat_busy, tailcat_url, tailcat_error) are delivered via OnReceiverStateChanged.
 func (e *Engine) StartTailcatReceiver() error {
 	cfg := e.getConfig()
-	derpCfg := e.effectiveDERPConfig()
-
-	e.recvMu.Lock()
-	if e.tcSrv != nil || e.tcBusy {
-		e.recvMu.Unlock()
-		return nil
-	}
-	rec, err := e.ensureReceiverLocked(cfg.ReceiveDir)
-	if err != nil {
-		e.tcErr = "创建接收目录失败: " + err.Error()
-		e.recvMu.Unlock()
-		e.emitReceiverState()
-		return err
-	}
-	tcCtx, tcCancel := context.WithCancel(e.bgCtx)
-	e.tcGen++
-	gen := e.tcGen
-	e.tcCancel = tcCancel
-	tcLn := drop.NewChanListener()
-	e.tcLn = tcLn
-	e.tcBusy = true
-	e.tcURL = ""
-	e.tcErr = ""
-	e.recvMu.Unlock()
-
-	e.emitLog("info", "Tailcat", "正在启动跨网 P2P 接收服务…")
-	e.emitReceiverState()
-
-	baseOpts := tunnel.DropServerOptions{
-		KeyFile:      e.dropKey,
-		AllowPeers:   cfg.AllowPeers,
-		PresharedKey: cfg.PresharedKey,
-		VirtualPort:  drop.VirtualPort,
-		OnConn:       tcLn.Enqueue,
-	}
-
-	e.bgWG.Add(1)
-	go func() {
-		defer e.bgWG.Done()
-		sel, derr := tunnel.SelectBestDERPRegion(tcCtx, derpCfg)
-		if derr != nil {
-			_ = tcLn.Close()
-			e.recvMu.Lock()
-			stale := e.tcGen != gen
-			if !stale {
-				e.tcCancel = nil
-				e.tcLn = nil
-				e.tcBusy = false
-				e.tcErr = "DERP 配置无效: " + derr.Error()
-			}
-			e.recvMu.Unlock()
-			e.maybeShutdownReceiver()
-			if !stale {
-				e.emitLog("err", "Tailcat", "DERP 配置无效: "+derr.Error())
-			}
-			e.emitReceiverState()
-			return
-		}
-		if sel.Warning != "" {
-			e.emitLog("info", "Tailcat", sel.Warning)
-		}
-		opts := baseOpts
-		opts.Region = sel.Region
-		ds, err := e.startTailcatFn(tcCtx, opts)
-		if err != nil {
-			_ = tcLn.Close()
-			e.recvMu.Lock()
-			stale := e.tcGen != gen
-			if !stale {
-				e.tcCancel = nil
-				e.tcLn = nil
-				e.tcBusy = false
-				if !errors.Is(err, context.Canceled) {
-					e.tcErr = "跨网 P2P 启动失败: " + err.Error()
-				}
-			}
-			e.recvMu.Unlock()
-			e.maybeShutdownReceiver()
-			if !stale && !errors.Is(err, context.Canceled) {
-				e.emitLog("err", "Tailcat", "跨网 P2P 启动失败: "+err.Error())
-			}
-			e.emitReceiverState()
-			return
-		}
-
-		e.recvMu.Lock()
-		if e.tcGen != gen {
-			e.recvMu.Unlock()
-			_ = tcLn.Close()
-			_ = ds.Close()
-			e.maybeShutdownReceiver()
-			return
-		}
-		e.tcSrv = ds
-		e.tcCancel = nil
-		e.tcBusy = false
-		e.tcURL = "tailcat://" + string(ds.Addr)
-		e.tcErr = ""
-		e.activeDERP = sel.Label
-		e.tcWG.Add(1)
-		tcURL := e.tcURL
-		e.recvMu.Unlock()
-
-		go func() {
-			defer e.tcWG.Done()
-			if err := rec.Serve(tcLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-				e.recvMu.Lock()
-				if e.tcGen == gen {
-					e.tcSrv = nil
-					e.tcURL = ""
-					e.tcErr = "跨网接收服务异常退出: " + err.Error()
-				}
-				e.recvMu.Unlock()
-				e.emitLog("err", "Tailcat", "跨网接收服务异常退出: "+err.Error())
-				e.emitReceiverState()
-			}
-		}()
-
-		e.emitLog("ok", "Tailcat", "跨网 P2P 接收已就绪: "+tcURL)
-		e.emitReceiverState()
-	}()
-	return nil
+	return e.host.StartTailcat(dropengine.TailcatConfig{
+		ReceiveDir:    cfg.ReceiveDir,
+		KeyFile:       e.dropKey,
+		AllowPeers:    cfg.AllowPeers,
+		PresharedKey:  cfg.PresharedKey,
+		DERPConfig:    e.effectiveDERPConfig(),
+		StartServerFn: e.startTailcatFn,
+	})
 }
 
 // StopTailcatReceiver stops the cross-network Tailcat P2P Drop receiver.
 func (e *Engine) StopTailcatReceiver() {
-	e.recvMu.Lock()
-	e.tcGen++
-	cancel := e.tcCancel
-	e.tcCancel = nil
-	srv := e.tcSrv
-	e.tcSrv = nil
-	ln := e.tcLn
-	e.tcLn = nil
-	wasActive := cancel != nil || srv != nil || ln != nil || e.tcBusy
-	e.tcBusy = false
-	e.tcURL = ""
-	e.tcErr = ""
-	e.recvMu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if ln != nil {
-		_ = ln.Close()
-	}
-	if srv != nil {
-		_ = srv.Close()
-	}
-	e.tcWG.Wait()
-	e.maybeShutdownReceiver()
-
-	if wasActive {
-		e.emitLog("info", "Tailcat", "跨网 P2P 接收已关闭")
-	}
-	e.emitReceiverState()
+	e.host.StopTailcat()
 }
 
 func peerInfosToDTOs(peers []drop.PeerInfo) []PeerDTO {
@@ -1366,11 +977,9 @@ func (e *Engine) ScanLANPeers(timeoutMs int) (string, error) {
 	}
 
 	cfg := e.getConfig()
-	e.recvMu.Lock()
-	lanRunning := e.lanLn != nil
-	activePort := e.lanPort
-	e.recvMu.Unlock()
-	if !lanRunning {
+	hs := e.host.State()
+	activePort := hs.LANPort
+	if !hs.LANRunning {
 		// Pass Port=0 so ScanOnce runs in ProbeOnly mode without falsely advertising a closed receiver.
 		activePort = 0
 	} else if activePort <= 0 {
@@ -1419,11 +1028,8 @@ func (e *Engine) ProbePeers(addrsJSON string) (string, error) {
 	if err := json.Unmarshal([]byte(addrsJSON), &rawAddrs); err != nil {
 		return "", fmt.Errorf("invalid addrs JSON: %w", err)
 	}
-	var (
-		httpAddrs    []string
-		tailcatAddrs []string
-		seen         = make(map[string]struct{}, len(rawAddrs))
-	)
+	addrs := make([]string, 0, len(rawAddrs))
+	seen := make(map[string]struct{}, len(rawAddrs))
 	for _, raw := range rawAddrs {
 		addr := NormalizeAddr(raw)
 		if addr == "" {
@@ -1433,52 +1039,24 @@ func (e *Engine) ProbePeers(addrsJSON string) (string, error) {
 			continue
 		}
 		seen[addr] = struct{}{}
-		if strings.HasPrefix(addr, "tailcat://") {
-			tailcatAddrs = append(tailcatAddrs, addr)
-		} else {
-			httpAddrs = append(httpAddrs, addr)
-		}
+		addrs = append(addrs, addr)
 	}
 
-	var (
-		wg      sync.WaitGroup
-		mu      sync.Mutex
-		results = make([]ProbeResult, 0, len(httpAddrs)+len(tailcatAddrs))
-	)
-	for _, addr := range httpAddrs {
-		wg.Add(1)
-		go func(target string) {
-			defer wg.Done()
-			ok, lat := e.probePeerFn(e.bgCtx, e.keyFile, target)
-			mu.Lock()
-			results = append(results, ProbeResult{
-				Addr:      target,
+	results := dropengine.FanOutByTransport(
+		addrs,
+		func(addr string) bool { return strings.HasPrefix(addr, "tailcat://") },
+		func(addr string) ProbeResult {
+			if e.bgCtx.Err() != nil {
+				return ProbeResult{Addr: addr}
+			}
+			ok, lat := e.probePeerFn(e.bgCtx, e.keyFile, addr)
+			return ProbeResult{
+				Addr:      addr,
 				Online:    ok,
 				LatencyMs: lat.Milliseconds(),
-			})
-			mu.Unlock()
-		}(addr)
-	}
-	if len(tailcatAddrs) > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for _, target := range tailcatAddrs {
-				if e.bgCtx.Err() != nil {
-					return
-				}
-				ok, lat := e.probePeerFn(e.bgCtx, e.keyFile, target)
-				mu.Lock()
-				results = append(results, ProbeResult{
-					Addr:      target,
-					Online:    ok,
-					LatencyMs: lat.Milliseconds(),
-				})
-				mu.Unlock()
 			}
-		}()
-	}
-	wg.Wait()
+		},
+	)
 
 	b, err := json.Marshal(results)
 	if err != nil {
@@ -1836,26 +1414,7 @@ func (e *Engine) UpdateNetworkState(snapshotJSON string) error {
 
 	// If LAN receiver is active and Wi-Fi IP/interface changed, refresh displayed LAN URL and restart multicast announcer.
 	if netBindingChanged {
-		e.recvMu.Lock()
-		lanActive := e.lanLn != nil
-		port := e.lanPort
-		oldCancel := e.lanDiscCancel
-		if lanActive {
-			host := e.resolveLANHost()
-			e.lanURL = fmt.Sprintf("http://%s:%d", host, port)
-			discCtx, discCancel := context.WithCancel(e.bgCtx)
-			e.lanDiscCancel = discCancel
-			e.lanWG.Add(1)
-			cfg := e.getConfig()
-			go e.runLANAnnouncer(discCtx, port, host, cfg)
-		}
-		e.recvMu.Unlock()
-		if oldCancel != nil {
-			oldCancel()
-		}
-		if lanActive {
-			e.emitReceiverState()
-		}
+		e.host.RefreshLANAnnouncer(e.buildLANConfig(e.getConfig()))
 
 		// Also rebind foreground LAN auto-discovery to the new Wi-Fi interface if active.
 		e.restartLANDiscoveryIfActive()
@@ -1896,6 +1455,7 @@ func (e *Engine) Shutdown() {
 	e.StopLANDiscovery()
 	e.StopLANReceiver()
 	e.StopTailcatReceiver()
+	e.host.Wait()
 	e.bgWG.Wait()
 	droptransport.ClosePool()
 }

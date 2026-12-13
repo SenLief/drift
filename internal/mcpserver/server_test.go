@@ -277,3 +277,16 @@ func TestMCPHandshakeResourcesAndFullWorkflow(t *testing.T) {
 		t.Fatalf("expected old key session revoked immediately after rotation, got %+v", revokedResps)
 	}
 }
+
+func TestResolveEnvAPIKey(t *testing.T) {
+	t.Setenv(EnvAPIKey, "")
+	t.Setenv(LegacyEnvAPIKey, "legacy-secret")
+	if got := ResolveEnvAPIKey(); got != "legacy-secret" {
+		t.Fatalf("expected fallback to %s, got %q", LegacyEnvAPIKey, got)
+	}
+
+	t.Setenv(EnvAPIKey, "  drift-secret  ")
+	if got := ResolveEnvAPIKey(); got != "drift-secret" {
+		t.Fatalf("expected %s precedence, got %q", EnvAPIKey, got)
+	}
+}
