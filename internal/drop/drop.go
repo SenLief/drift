@@ -1129,6 +1129,26 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 
 	var entries []uploadEntry
 	var totalBytes int64
+	var tempCleanups []string
+	defer func() {
+		for _, tmpPath := range tempCleanups {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	addAppBundle := func(bundleAbs, relZip string) error {
+		tmpZip, sz, err := packAppBundleToTempZip(ctx, bundleAbs)
+		if err != nil {
+			return err
+		}
+		tempCleanups = append(tempCleanups, tmpZip)
+		entries = append(entries, uploadEntry{
+			rel:  relZip,
+			sz:   sz,
+			open: openPath(tmpZip),
+		})
+		totalBytes += sz
+		return nil
+	}
 	for _, s := range opts.Sources {
 		cleanRel, err := sanitizeRelPath(s.RelPath)
 		if err != nil {
@@ -1148,25 +1168,45 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 		totalBytes += s.Size
 	}
 	for _, p := range opts.Paths {
-		fi, err := os.Stat(p)
+		cleanPath := filepath.Clean(p)
+		fi, err := os.Stat(cleanPath)
 		if err != nil {
 			return err
 		}
 		if !fi.IsDir() {
 			entries = append(entries, uploadEntry{
-				rel:  filepath.Base(p),
+				rel:  filepath.Base(cleanPath),
 				sz:   fi.Size(),
-				open: openPath(p),
+				open: openPath(cleanPath),
 			})
 			totalBytes += fi.Size()
 			continue
 		}
-		baseName := filepath.Base(p)
-		err = filepath.WalkDir(p, func(wp string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+		if IsMacOSAppBundle(cleanPath) {
+			if err := addAppBundle(cleanPath, filepath.Base(cleanPath)+".zip"); err != nil {
 				return err
 			}
-			relSub, err := filepath.Rel(p, wp)
+			continue
+		}
+		baseName := filepath.Base(cleanPath)
+		err = filepath.WalkDir(cleanPath, func(wp string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				if wp != cleanPath && IsMacOSAppBundle(wp) {
+					relSub, err := filepath.Rel(cleanPath, wp)
+					if err != nil {
+						return err
+					}
+					if err := addAppBundle(wp, filepath.ToSlash(filepath.Join(baseName, relSub))+".zip"); err != nil {
+						return err
+					}
+					return fs.SkipDir
+				}
+				return nil
+			}
+			relSub, err := filepath.Rel(cleanPath, wp)
 			if err != nil {
 				return err
 			}

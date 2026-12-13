@@ -3,8 +3,6 @@
 package driftcore
 
 import (
-	"encoding/json"
-
 	"github.com/drift/drift/internal/drop"
 	"github.com/drift/drift/internal/version"
 )
@@ -131,13 +129,6 @@ type PeerDTO struct {
 	Addr       string `json:"addr"`
 }
 
-// ProbeResult reports reachability and latency for a single peer address.
-type ProbeResult struct {
-	Addr      string `json:"addr"`
-	Online    bool   `json:"online"`
-	LatencyMs int64  `json:"latency_ms"`
-}
-
 // SendTarget specifies one recipient in a single or multi-target send operation.
 type SendTarget struct {
 	Name        string `json:"name"`
@@ -233,32 +224,4 @@ type NetworkSnapshot struct {
 	DefaultGateway string                `json:"default_gateway,omitempty"`
 	Interfaces     []NetworkInterfaceDTO `json:"interfaces,omitempty"`
 	NetworkChanged bool                  `json:"network_changed,omitempty"`
-}
-
-// ParsedQRPeer represents a decoded peer pairing QR payload.
-type ParsedQRPeer struct {
-	Name          string `json:"name,omitempty"`
-	LANURL        string `json:"lan_url,omitempty"`
-	TailcatURL    string `json:"tailcat_url,omitempty"`
-	PairCode      string `json:"pair_code,omitempty"`
-	PreferredAddr string `json:"preferred_addr"`
-}
-
-// BuildPeerQR builds a compact QR payload encoding device name and available LAN / Tailcat addresses.
-func BuildPeerQR(deviceName string, lanURL string, tailcatURL string) string {
-	return drop.BuildPeerQR(deviceName, lanURL, tailcatURL)
-}
-
-// ParsePeerQR parses either a structured "drift://drop?..." QR payload or a bare
-// "http(s)://..." / "tailcat://tc..." / "tc..." address into JSON ParsedQRPeer.
-func ParsePeerQR(raw string) (string, error) {
-	parsed, err := drop.ParsePeerQR(raw)
-	if err != nil {
-		return "", err
-	}
-	b, err := json.Marshal(parsed)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
 }

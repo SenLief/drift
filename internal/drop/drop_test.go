@@ -1,14 +1,17 @@
 package drop
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -342,5 +345,143 @@ func TestDropSendSourcesWithResume(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("received payload mismatch: got %d bytes, want %d bytes", len(got), len(payload))
+	}
+}
+
+func TestDropMacOSAppBundleSingleFile(t *testing.T) {
+	tmp := t.TempDir()
+	recvDir := filepath.Join(tmp, "recv")
+
+	// Build a realistic macOS .app bundle with Info.plist, executable binary, and a Framework symlink.
+	appDir := filepath.Join(tmp, "Demo.app")
+	if err := os.MkdirAll(filepath.Join(appDir, "Contents", "MacOS"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(appDir, "Contents", "Frameworks", "Foo.framework", "Versions", "A"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plistContent := []byte("<plist><dict><key>CFBundleName</key><string>Demo</string></dict></plist>")
+	binContent := []byte("#!/bin/sh\necho demo\n")
+	if err := os.WriteFile(filepath.Join(appDir, "Contents", "Info.plist"), plistContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "Contents", "MacOS", "Demo"), binContent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hasSymlink := false
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink("A", filepath.Join(appDir, "Contents", "Frameworks", "Foo.framework", "Versions", "Current")); err != nil {
+			t.Fatal(err)
+		}
+		hasSymlink = true
+	}
+
+	if !IsMacOSAppBundle(appDir) {
+		t.Fatalf("expected %s to be recognized as macOS .app bundle", appDir)
+	}
+	fakeAppDir := filepath.Join(tmp, "not-a-bundle.app")
+	if err := os.MkdirAll(fakeAppDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if IsMacOSAppBundle(fakeAppDir) {
+		t.Fatalf("expected empty %s without Contents/Info.plist not to be classified as bundle", fakeAppDir)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var offeredFiles []FileItem
+	var receivedPaths []string
+	rec := NewReceiver(recvDir, func(o OfferRequest) bool {
+		offeredFiles = append([]FileItem(nil), o.Files...)
+		return true
+	})
+	rec.OnReceived = func(savedPath string) {
+		receivedPaths = append(receivedPaths, savedPath)
+	}
+	go rec.Serve(ln)
+	defer rec.Shutdown(context.Background())
+
+	baseURL := "http://" + ln.Addr().String()
+	if err := Send(context.Background(), &http.Client{}, baseURL, "mac-studio", []string{appDir}); err != nil {
+		t.Fatalf("Send(.app bundle) failed: %v", err)
+	}
+
+	if len(offeredFiles) != 1 || offeredFiles[0].RelPath != "Demo.app.zip" {
+		t.Fatalf("expected single offered file Demo.app.zip, got %+v", offeredFiles)
+	}
+	if len(receivedPaths) != 1 {
+		t.Fatalf("expected 1 received file, got %v", receivedPaths)
+	}
+
+	zipPath := filepath.Join(recvDir, "Demo.app.zip")
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatalf("failed to open received Demo.app.zip: %v", err)
+	}
+	defer zr.Close()
+
+	entries := make(map[string]*zip.File, len(zr.File))
+	for _, f := range zr.File {
+		entries[f.Name] = f
+	}
+	binEntry, ok := entries["Demo.app/Contents/MacOS/Demo"]
+	if !ok {
+		t.Fatalf("missing executable entry in zip: %v", entries)
+	}
+	if runtime.GOOS != "windows" && binEntry.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("expected executable permission preserved, got %v", binEntry.Mode())
+	}
+	rc, err := binEntry.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBin, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || !bytes.Equal(gotBin, binContent) {
+		t.Fatalf("binary content mismatch: got %q err=%v", gotBin, err)
+	}
+	if hasSymlink {
+		symEntry, ok := entries["Demo.app/Contents/Frameworks/Foo.framework/Versions/Current"]
+		if !ok {
+			t.Fatalf("missing symlink entry in zip")
+		}
+		if symEntry.Mode()&fs.ModeSymlink == 0 {
+			t.Fatalf("expected symlink mode preserved, got %v", symEntry.Mode())
+		}
+		src, err := symEntry.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetBytes, err := io.ReadAll(src)
+		_ = src.Close()
+		if err != nil || string(targetBytes) != "A" {
+			t.Fatalf("unexpected symlink target: got %q err=%v", targetBytes, err)
+		}
+	}
+
+	// Also verify a folder containing a nested .app bundle keeps the nested .app intact as a single .zip.
+	outerDir := filepath.Join(tmp, "release-dir")
+	nestedApp := filepath.Join(outerDir, "Nested.app")
+	if err := os.MkdirAll(filepath.Join(nestedApp, "Contents", "MacOS"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outerDir, "README.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedApp, "Contents", "Info.plist"), plistContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	offeredFiles = nil
+	if err := Send(context.Background(), &http.Client{}, baseURL, "mac-studio", []string{outerDir}); err != nil {
+		t.Fatalf("Send(dir with nested .app) failed: %v", err)
+	}
+	if len(offeredFiles) != 2 {
+		t.Fatalf("expected 2 offered files (README.txt + Nested.app.zip), got %+v", offeredFiles)
+	}
+	if _, err := os.Stat(filepath.Join(recvDir, "release-dir", "Nested.app.zip")); err != nil {
+		t.Fatalf("expected release-dir/Nested.app.zip: %v", err)
 	}
 }

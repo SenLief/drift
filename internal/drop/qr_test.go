@@ -40,3 +40,15 @@ func TestParsePeerQRLegacyPrefixedTailcat(t *testing.T) {
 		t.Fatalf("unexpected legacy parsed QR: %+v", parsed)
 	}
 }
+
+func TestParsePeerQRBareAddressesAndInvalid(t *testing.T) {
+	if p, err := ParsePeerQR("tcabcdef"); err != nil || p.TailcatURL != "tailcat://tcabcdef" || p.PreferredAddr != "tailcat://tcabcdef" {
+		t.Fatalf("unexpected bare tc parse: %+v err=%v", p, err)
+	}
+	if p, err := ParsePeerQR("http://10.0.0.5:7777"); err != nil || p.LANURL != "http://10.0.0.5:7777" || p.PreferredAddr != "http://10.0.0.5:7777" {
+		t.Fatalf("unexpected bare http parse: %+v err=%v", p, err)
+	}
+	if _, err := ParsePeerQR("not-a-valid-address"); err == nil {
+		t.Fatal("expected error for invalid QR payload")
+	}
+}

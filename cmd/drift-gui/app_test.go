@@ -874,3 +874,36 @@ func TestDropQRModal(t *testing.T) {
 		t.Fatalf("expected pair check valid=false/unpaired after deleteSavedPeer, got %+v", chk2)
 	}
 }
+
+func TestAddDropPathsMacOSAppBundle(t *testing.T) {
+	tmp := t.TempDir()
+	appBundle := filepath.Join(tmp, "Drift.app")
+	if err := os.MkdirAll(filepath.Join(appBundle, "Contents", "MacOS"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appBundle, "Contents", "Info.plist"), []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	normalDir := filepath.Join(tmp, "docs")
+	if err := os.MkdirAll(normalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Server.KeyFile = filepath.Join(tmp, "key.json")
+	cfg.Drop.ReceiveDir = filepath.Join(tmp, "recv")
+	app := newApp(cfg, filepath.Join(tmp, "drift.yaml"))
+	defer app.shutdownAll()
+
+	app.addDropPaths([]string{appBundle, normalDir})
+	q := app.dropQueue.Peek()
+	if len(q) != 2 {
+		t.Fatalf("expected 2 queue items, got %d", len(q))
+	}
+	if !q[0].IsBundle || q[0].IsDir || q[0].Name != "Drift.app" {
+		t.Fatalf("expected Drift.app marked IsBundle=true, IsDir=false, got %+v", q[0])
+	}
+	if q[1].IsBundle || !q[1].IsDir || q[1].Name != "docs" {
+		t.Fatalf("expected docs marked IsBundle=false, IsDir=true, got %+v", q[1])
+	}
+}

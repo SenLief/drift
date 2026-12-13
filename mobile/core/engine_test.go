@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/drift/drift/internal/drop"
+	"github.com/drift/drift/internal/droptransport"
 	"github.com/drift/drift/internal/tunnel"
 	"github.com/tailscale/tailcat"
 )
@@ -155,47 +156,6 @@ func mustNewEngine(t *testing.T, cfg EngineConfig, listener EventListener) *Engi
 	}
 	t.Cleanup(eng.Shutdown)
 	return eng
-}
-
-func TestQRBuildAndParse(t *testing.T) {
-	qr := BuildPeerQR("MacBook Pro", "http://192.168.1.10:7777", "tc1234567890")
-	parsedJSON, err := ParsePeerQR(qr)
-	if err != nil {
-		t.Fatalf("ParsePeerQR failed: %v", err)
-	}
-	var p ParsedQRPeer
-	if err := json.Unmarshal([]byte(parsedJSON), &p); err != nil {
-		t.Fatal(err)
-	}
-	if p.Name != "MacBook Pro" || p.LANURL != "http://192.168.1.10:7777" || p.TailcatURL != "tailcat://tc1234567890" || p.PreferredAddr != "tailcat://tc1234567890" {
-		t.Fatalf("unexpected parsed QR: %+v", p)
-	}
-
-	// Bare tc address
-	bareTC, err := ParsePeerQR("tcabcdef")
-	if err != nil {
-		t.Fatalf("ParsePeerQR bare tc failed: %v", err)
-	}
-	var p2 ParsedQRPeer
-	_ = json.Unmarshal([]byte(bareTC), &p2)
-	if p2.TailcatURL != "tailcat://tcabcdef" || p2.PreferredAddr != "tailcat://tcabcdef" {
-		t.Fatalf("unexpected bare tc parse: %+v", p2)
-	}
-
-	// Bare HTTP URL
-	bareHTTP, err := ParsePeerQR("http://10.0.0.5:7777")
-	if err != nil {
-		t.Fatalf("ParsePeerQR bare http failed: %v", err)
-	}
-	var p3 ParsedQRPeer
-	_ = json.Unmarshal([]byte(bareHTTP), &p3)
-	if p3.LANURL != "http://10.0.0.5:7777" || p3.PreferredAddr != "http://10.0.0.5:7777" {
-		t.Fatalf("unexpected bare http parse: %+v", p3)
-	}
-
-	if _, err := ParsePeerQR("not-a-valid-address"); err == nil {
-		t.Fatal("expected error for invalid QR payload")
-	}
 }
 
 func TestAsyncOfferApprovalAcceptRejectAndTimeout(t *testing.T) {
@@ -508,7 +468,7 @@ func TestTailcatLifecycleAndRapidToggle(t *testing.T) {
 	eng.StopTailcatReceiver()
 }
 
-func TestProbePeersSequentialTailcatAndNetworkUpdate(t *testing.T) {
+func TestVerifyPeersSequentialTailcatAndNetworkUpdate(t *testing.T) {
 	tmp := t.TempDir()
 	listener := newTestListener()
 	port := allocFreePort(t)
@@ -520,36 +480,46 @@ func TestProbePeersSequentialTailcatAndNetworkUpdate(t *testing.T) {
 
 	var tcInFlight atomic.Int32
 	var tcOverlap atomic.Bool
-	eng.probePeerFn = func(ctx context.Context, keyFile, addr string) (bool, time.Duration) {
-		if strings.HasPrefix(addr, "tailcat://") {
+	eng.verifyPeerFn = func(ctx context.Context, keyFile string, route droptransport.PeerRoute, self droptransport.SelfAnnounce) droptransport.PeerCheckOutcome {
+		if route.TailcatAddr != "" {
 			if tcInFlight.Add(1) > 1 {
 				tcOverlap.Store(true)
 			}
 			time.Sleep(30 * time.Millisecond)
 			tcInFlight.Add(-1)
-			return true, 42 * time.Millisecond
+			return droptransport.PeerCheckOutcome{
+				Status:    droptransport.PeerStatusOnline,
+				RouteKind: "tailcat",
+				Latency:   42 * time.Millisecond,
+			}
 		}
-		return addr == "http://192.168.1.2:7777", 5 * time.Millisecond
+		if route.LANAddr == "http://192.168.1.2:7777" {
+			return droptransport.PeerCheckOutcome{
+				Status:    droptransport.PeerStatusOnline,
+				RouteKind: "lan",
+				Latency:   5 * time.Millisecond,
+			}
+		}
+		return droptransport.PeerCheckOutcome{Status: droptransport.PeerStatusOffline}
 	}
 
-	addrsJSON, _ := json.Marshal([]string{
-		"http://192.168.1.2:7777",
-		"http://192.168.1.3:7777",
-		"tc111",
-		"tailcat://tc222",
-		"tc111", // duplicate
+	peersJSON, _ := json.Marshal([]PairedPeerDTO{
+		{Key: "http://192.168.1.2:7777", LANAddr: "http://192.168.1.2:7777"},
+		{Key: "http://192.168.1.3:7777", LANAddr: "http://192.168.1.3:7777"},
+		{Key: "tailcat://tc111", TailcatAddr: "tc111"},
+		{Key: "tailcat://tc222", TailcatAddr: "tailcat://tc222"},
 	})
-	resJSON, err := eng.ProbePeers(string(addrsJSON))
+	resJSON, err := eng.VerifyPeers(string(peersJSON))
 	if err != nil {
-		t.Fatalf("ProbePeers failed: %v", err)
+		t.Fatalf("VerifyPeers failed: %v", err)
 	}
 	if tcOverlap.Load() {
-		t.Fatal("expected Tailcat probes to run sequentially to avoid DERP self-collision")
+		t.Fatal("expected Tailcat verifications to run sequentially to avoid DERP self-collision")
 	}
-	var results []ProbeResult
+	var results []VerifyPeerResult
 	_ = json.Unmarshal([]byte(resJSON), &results)
 	if len(results) != 4 {
-		t.Fatalf("expected 4 deduplicated probe results, got %d: %+v", len(results), results)
+		t.Fatalf("expected 4 verify results, got %d: %+v", len(results), results)
 	}
 
 	// Verify UpdateNetworkState updates live LAN URL when LAN receiver is running

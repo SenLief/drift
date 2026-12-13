@@ -77,7 +77,6 @@ type Engine struct {
 
 	// Injectable hooks for deterministic testing
 	startTailcatFn func(context.Context, tunnel.DropServerOptions) (*tunnel.DropServer, error)
-	probePeerFn    func(context.Context, string, string) (bool, time.Duration)
 	verifyPeerFn   func(context.Context, string, droptransport.PeerRoute, droptransport.SelfAnnounce) droptransport.PeerCheckOutcome
 	pairPeerFn     func(context.Context, string, string, string, drop.PairRequest) (drop.PairResponse, string, error)
 	sendFilesFn    func(context.Context, droptransport.SendFilesOptions) error
@@ -127,7 +126,6 @@ func NewEngine(cfgJSON string, listener EventListener) (*Engine, error) {
 		activeTasks:    make(map[string]*sendTask),
 		pairs:          dropengine.NewPairRegistry(),
 		startTailcatFn: tunnel.StartDropServer,
-		probePeerFn:    droptransport.ProbePeer,
 		verifyPeerFn:   droptransport.ResolveAndVerifyPeer,
 		pairPeerFn:     droptransport.PairWithPeer,
 		sendFilesFn:    droptransport.SendFiles,
@@ -226,34 +224,9 @@ func (e *Engine) SetAutoAccept(enabled bool) {
 	e.emitReceiverState()
 }
 
-// SetDeviceName updates the display name advertised on LAN and outgoing Drop offers.
-func (e *Engine) SetDeviceName(name string) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return
-	}
-	e.cfgMu.Lock()
-	e.cfg.DeviceName = name
-	e.cfgMu.Unlock()
-	e.emitReceiverState()
-}
-
 // NodePublicKey returns the persistent primary Tailcat node public key (for peer allowlists).
 func (e *Engine) NodePublicKey() string {
 	return e.nodeKey
-}
-
-// DropNodePublicKey loads or creates the dedicated Tailcat Drop receiver identity and returns its public key.
-func (e *Engine) DropNodePublicKey() (string, error) {
-	pk, err := tunnel.LoadOrCreateKey(e.dropKey)
-	if err != nil {
-		return "", err
-	}
-	b, err := pk.NodeKey.Public().MarshalText()
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
 }
 
 // GetReceiverState returns the current ReceiverState as JSON.
@@ -1003,62 +976,6 @@ func (e *Engine) ScanLANPeers(timeoutMs int) (string, error) {
 	}
 
 	b, err := json.Marshal(peerInfosToDTOs(peers))
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
-}
-
-// ProbePeer checks reachability of a single http:// or tailcat:// peer and returns JSON ProbeResult.
-func (e *Engine) ProbePeer(addr string) string {
-	norm := NormalizeAddr(addr)
-	ok, lat := e.probePeerFn(e.bgCtx, e.keyFile, norm)
-	b, _ := json.Marshal(ProbeResult{
-		Addr:      norm,
-		Online:    ok,
-		LatencyMs: lat.Milliseconds(),
-	})
-	return string(b)
-}
-
-// ProbePeers probes a JSON string array of peer addresses: HTTP peers concurrently,
-// and Tailcat peers sequentially so the primary client key never collides on DERP.
-func (e *Engine) ProbePeers(addrsJSON string) (string, error) {
-	var rawAddrs []string
-	if err := json.Unmarshal([]byte(addrsJSON), &rawAddrs); err != nil {
-		return "", fmt.Errorf("invalid addrs JSON: %w", err)
-	}
-	addrs := make([]string, 0, len(rawAddrs))
-	seen := make(map[string]struct{}, len(rawAddrs))
-	for _, raw := range rawAddrs {
-		addr := NormalizeAddr(raw)
-		if addr == "" {
-			continue
-		}
-		if _, dup := seen[addr]; dup {
-			continue
-		}
-		seen[addr] = struct{}{}
-		addrs = append(addrs, addr)
-	}
-
-	results := dropengine.FanOutByTransport(
-		addrs,
-		func(addr string) bool { return strings.HasPrefix(addr, "tailcat://") },
-		func(addr string) ProbeResult {
-			if e.bgCtx.Err() != nil {
-				return ProbeResult{Addr: addr}
-			}
-			ok, lat := e.probePeerFn(e.bgCtx, e.keyFile, addr)
-			return ProbeResult{
-				Addr:      addr,
-				Online:    ok,
-				LatencyMs: lat.Milliseconds(),
-			}
-		},
-	)
-
-	b, err := json.Marshal(results)
 	if err != nil {
 		return "", err
 	}

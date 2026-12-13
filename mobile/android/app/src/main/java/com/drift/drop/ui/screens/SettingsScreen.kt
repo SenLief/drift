@@ -33,7 +33,6 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -57,6 +56,8 @@ import com.drift.drop.data.DriftRepository
 import com.drift.drop.data.ThemeMode
 import com.drift.drop.ui.components.AddPeerDialog
 import com.drift.drop.ui.components.DriftCard
+import com.drift.drop.ui.components.DriftSwitch
+import com.drift.drop.ui.components.DriftSwitchRow
 import com.drift.drop.ui.components.QrScannerDialog
 import com.drift.drop.ui.components.copyTextToClipboard
 import com.drift.drop.ui.components.truncateMiddle
@@ -167,24 +168,12 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("图片与视频自动保存到相册", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                        Text(
-                            "关闭时全部文件统一保存到 Downloads/DriftDrop",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(
-                        checked = saveMediaToGallery,
-                        onCheckedChange = { saveMediaToGallery = it },
-                    )
-                }
+                DriftSwitchRow(
+                    title = "图片与视频自动保存到相册",
+                    subtitle = "关闭时全部文件统一保存到 Downloads/DriftDrop",
+                    checked = saveMediaToGallery,
+                    onCheckedChange = { saveMediaToGallery = it },
+                )
 
                 Button(
                     onClick = commitSettings,
@@ -256,7 +245,7 @@ fun SettingsScreen(
                     }
                 }
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -349,48 +338,25 @@ fun SettingsScreen(
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("启用自建 DERP", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                        Text(
-                            "关闭时使用官方公用 DERP（下方节点列表会保留）",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(
-                        checked = settings.useCustomDerp,
-                        onCheckedChange = { enabled ->
-                            repo.saveSettings(settings.copy(useCustomDerp = enabled))
-                        },
-                    )
-                }
+                DriftSwitchRow(
+                    title = "启用自建 DERP",
+                    subtitle = "关闭时使用官方公用 DERP（下方节点列表会保留）",
+                    checked = settings.useCustomDerp,
+                    onCheckedChange = { enabled ->
+                        repo.saveSettings(settings.copy(useCustomDerp = enabled))
+                    },
+                )
 
                 if (settings.useCustomDerp) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("不可达时自动回退公用 DERP", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                "全部自建节点超时时兜底使用官方公用中继",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Switch(
-                            checked = settings.derpFallbackPublic,
-                            onCheckedChange = { fb ->
-                                repo.saveSettings(settings.copy(derpFallbackPublic = fb))
-                            },
-                        )
-                    }
+                    DriftSwitchRow(
+                        title = "不可达时自动回退公用 DERP",
+                        subtitle = "全部自建节点超时时兜底使用官方公用中继",
+                        checked = settings.derpFallbackPublic,
+                        onCheckedChange = { fb ->
+                            repo.saveSettings(settings.copy(derpFallbackPublic = fb))
+                        },
+                        titleWeight = FontWeight.Normal,
+                    )
                 }
 
                 if (settings.customDerpNodes.isEmpty()) {
@@ -645,7 +611,7 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("跳过 TLS 证书校验（自签证书）", style = MaterialTheme.typography.bodySmall)
-                        Switch(checked = insecureTls, onCheckedChange = { insecureTls = it })
+                        DriftSwitch(checked = insecureTls, onCheckedChange = { insecureTls = it })
                     }
                 }
             },

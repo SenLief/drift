@@ -31,11 +31,6 @@ type ParsedPeerQR struct {
 	PreferredAddr string `json:"preferred_addr"`
 }
 
-// BuildPeerQR builds a compact QR payload encoding device name and available LAN / Tailcat addresses.
-func BuildPeerQR(deviceName, lanURL, tailcatURL string) string {
-	return BuildPairingQR(deviceName, lanURL, tailcatURL, "")
-}
-
 // BuildPairingQR builds a compact unified QR payload for bidirectional pairing
 // (containing both LAN fast-path and Tailcat P2P/DERP address plus pair_code).
 // For pairing codes (pairCode != ""), deviceName is omitted (the POST /v1/pair

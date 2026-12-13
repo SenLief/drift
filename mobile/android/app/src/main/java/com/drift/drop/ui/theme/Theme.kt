@@ -1,5 +1,6 @@
 package com.drift.drop.ui.theme
 
+import android.app.Activity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -7,8 +8,11 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 import com.drift.drop.data.ThemeMode
 
 @Immutable
@@ -24,6 +28,11 @@ data class DriftColors(
     val pillGrayFg: Color,
     val onlineDot: Color,
     val offlineDot: Color,
+    val switchCheckedTrack: Color,
+    val switchCheckedThumb: Color,
+    val switchUncheckedTrack: Color,
+    val switchUncheckedThumb: Color,
+    val switchUncheckedBorder: Color,
 )
 
 private val LightDriftColors = DriftColors(
@@ -38,6 +47,11 @@ private val LightDriftColors = DriftColors(
     pillGrayFg = Color(0xFF475569),
     onlineDot = Color(0xFF10B981),
     offlineDot = Color(0xFF94A3B8),
+    switchCheckedTrack = Color(0xFF2563EB),
+    switchCheckedThumb = Color(0xFFFFFFFF),
+    switchUncheckedTrack = Color(0xFFE2E8F0),
+    switchUncheckedThumb = Color(0xFF475569),
+    switchUncheckedBorder = Color(0xFF64748B),
 )
 
 private val DarkDriftColors = DriftColors(
@@ -52,6 +66,11 @@ private val DarkDriftColors = DriftColors(
     pillGrayFg = Color(0xFF94A3B8),
     onlineDot = Color(0xFF34D399),
     offlineDot = Color(0xFF64748B),
+    switchCheckedTrack = Color(0xFF3B82F6),
+    switchCheckedThumb = Color(0xFFFFFFFF),
+    switchUncheckedTrack = Color(0xFF2D323E),
+    switchUncheckedThumb = Color(0xFFCBD5E1),
+    switchUncheckedBorder = Color(0xFF64748B),
 )
 
 val LocalDriftColors = staticCompositionLocalOf { LightDriftColors }
@@ -76,7 +95,8 @@ private val LightColorScheme = lightColorScheme(
     surfaceContainer = Color(0xFFF1F5F9),
     surfaceContainerHigh = Color(0xFFFFFFFF),
     surfaceContainerHighest = Color(0xFFE2E8F0),
-    outline = Color(0xFFE2E8F0),
+    outline = Color(0xFF94A3B8),
+    outlineVariant = Color(0xFFE2E8F0),
     error = Color(0xFFDC2626),
 )
 
@@ -100,7 +120,8 @@ private val DarkColorScheme = darkColorScheme(
     surfaceContainer = Color(0xFF1E2128),
     surfaceContainerHigh = Color(0xFF242832),
     surfaceContainerHighest = Color(0xFF2D323E),
-    outline = Color(0xFF333945),
+    outline = Color(0xFF64748B),
+    outlineVariant = Color(0xFF333945),
     error = Color(0xFFF87171),
 )
 
@@ -116,6 +137,18 @@ fun DriftTheme(
     }
     val colors = if (dark) DarkColorScheme else LightColorScheme
     val extra = if (dark) DarkDriftColors else LightDriftColors
+
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            runCatching {
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.isAppearanceLightStatusBars = !dark
+                controller.isAppearanceLightNavigationBars = !dark
+            }
+        }
+    }
 
     CompositionLocalProvider(LocalDriftColors provides extra) {
         MaterialTheme(

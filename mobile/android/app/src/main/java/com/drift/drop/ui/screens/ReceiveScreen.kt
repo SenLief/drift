@@ -29,7 +29,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -50,6 +49,7 @@ import com.drift.drop.data.PairingQrDto
 import com.drift.drop.data.TransferHistoryItem
 import com.drift.drop.data.formatBytes
 import com.drift.drop.ui.components.DriftCard
+import com.drift.drop.ui.components.DriftSwitchRow
 import com.drift.drop.ui.components.QrCodeDialog
 import com.drift.drop.ui.components.StatusPill
 import com.drift.drop.ui.components.TransferProgressCard
@@ -118,27 +118,17 @@ fun ReceiveScreen(
         // Unified Receiver Card (Strategy B: single switch + automatic LAN fast-path & Tailcat P2P)
         item {
             DriftCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("开启快传接收", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "自动融合局域网直连与跨网 P2P，发送端智能择优",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(
-                        checked = recvState.running || recvState.lanRunning || recvState.tailcatRunning,
-                        onCheckedChange = { on ->
-                            if (on) onRequestNotificationPermission()
-                            repo.setReceiverEnabled(on)
-                        },
-                    )
-                }
+                DriftSwitchRow(
+                    title = "开启快传接收",
+                    subtitle = "自动融合局域网直连与跨网 P2P，发送端智能择优",
+                    checked = recvState.running || recvState.lanRunning || recvState.tailcatRunning,
+                    onCheckedChange = { on ->
+                        if (on) onRequestNotificationPermission()
+                        repo.setReceiverEnabled(on)
+                    },
+                    titleStyle = MaterialTheme.typography.titleSmall,
+                    titleWeight = FontWeight.SemiBold,
+                )
 
                 if (recvState.lanRunning || recvState.tailcatRunning) {
                     Surface(
@@ -227,27 +217,17 @@ fun ReceiveScreen(
                     StatusPill(recvState.tailcatError, extra.pillRedBg, extra.pillRedFg)
                 }
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                 // Auto-accept switch
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("自动接收", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "关闭时每次收到文件或文本都会弹窗确认",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(
-                        checked = recvState.autoAccept,
-                        onCheckedChange = { repo.setAutoAccept(it) },
-                    )
-                }
+                DriftSwitchRow(
+                    title = "自动接收",
+                    subtitle = "关闭时每次收到文件或文本都会弹窗确认",
+                    checked = recvState.autoAccept,
+                    onCheckedChange = { repo.setAutoAccept(it) },
+                    titleStyle = MaterialTheme.typography.titleSmall,
+                    titleWeight = FontWeight.SemiBold,
+                )
             }
         }
 

@@ -690,13 +690,17 @@ func (a *agsyncApp) dropPage() {
 					}).Style(mutedText)
 					ui.For(a.dropQueue, func(it pendingDropItem) string { return it.Path }, func(it pendingDropItem) {
 						ui.Row().Style(logRowStyle).Children(func() {
-							if it.IsDir {
+							if it.IsBundle {
+								ui.Text("应用包").Style(pillGreen)
+							} else if it.IsDir {
 								ui.Text("文件夹").Style(pillBlue)
 							} else {
 								ui.Text("文件").Style(pillGray)
 							}
 							ui.Text(it.Name).Style(bodyText, growFlex)
-							if !it.IsDir {
+							if it.IsBundle {
+								ui.Text("整包 .zip").Style(monoSmall, s.NoShrink(true))
+							} else if !it.IsDir {
 								ui.Text(formatBytes(it.Size)).Style(monoSmall, s.NoShrink(true))
 							}
 							ui.Button("移除").Style(dangerBtn).Disabled(a.dropSending).OnClick(func() {

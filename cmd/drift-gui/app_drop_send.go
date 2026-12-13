@@ -544,11 +544,13 @@ func (a *agsyncApp) addDropPaths(paths []string) {
 			continue
 		}
 		seen[clean] = struct{}{}
+		isBundle := drop.IsMacOSAppBundle(clean)
 		cur = append(cur, pendingDropItem{
-			Path:  clean,
-			Name:  filepath.Base(clean),
-			IsDir: fi.IsDir(),
-			Size:  fi.Size(),
+			Path:     clean,
+			Name:     filepath.Base(clean),
+			IsDir:    fi.IsDir() && !isBundle,
+			IsBundle: isBundle,
+			Size:     fi.Size(),
 		})
 		added++
 	}

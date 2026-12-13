@@ -64,10 +64,11 @@ type projectStatus struct {
 }
 
 type pendingDropItem struct {
-	Path  string
-	Name  string
-	IsDir bool
-	Size  int64
+	Path     string
+	Name     string
+	IsDir    bool
+	IsBundle bool
+	Size     int64
 }
 
 type dropHistoryItem struct {

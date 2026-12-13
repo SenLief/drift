@@ -33,7 +33,6 @@ import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -46,7 +45,6 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -77,7 +75,6 @@ import com.drift.drop.ui.components.readTextFromClipboard
 import com.drift.drop.ui.components.truncateMiddle
 import com.drift.drop.ui.theme.LocalDriftColors
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SendScreen(
     repo: DriftRepository,
@@ -130,210 +127,68 @@ fun SendScreen(
     val selectedOnlineCount = peers.count { it.online && it.addr in selectedTargets }
     val onlineCount = peers.count { it.online }
 
-    PullToRefreshBox(
-        isRefreshing = isScanning,
-        onRefresh = { repo.refreshPeers(userInitiated = true) },
+    LazyColumn(
         modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            item {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "极速快传",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "极速快传",
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "局域网直连 · Tailcat 跨网 P2P",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        StatusPill(
-                            text = "在线 $onlineCount",
-                            bg = if (onlineCount > 0) extra.pillGreenBg else extra.pillGrayBg,
-                            fg = if (onlineCount > 0) extra.pillGreenFg else extra.pillGrayFg,
-                        )
-                        IconButton(
-                            onClick = { showQrScanner = true },
-                            enabled = !isPairing,
-                            modifier = Modifier.size(40.dp),
-                        ) {
-                            if (isPairing) {
-                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            } else {
-                                Icon(Icons.Outlined.QrCodeScanner, contentDescription = "扫码配对设备")
-                            }
-                        }
-                        IconButton(
-                            onClick = { showAddPeerDialog = true },
-                            modifier = Modifier.size(40.dp),
-                        ) {
-                            Icon(Icons.Outlined.Add, contentDescription = "添加常用设备")
-                        }
-                    }
-                }
-            }
-
-            // Active transfer progress card
-            sendProgress?.let { prog ->
-                item {
-                    TransferProgressCard(
-                        progress = prog,
-                        showControls = true,
-                        onTogglePause = { repo.togglePauseSend() },
-                        onCancel = { repo.cancelSend() },
+                    StatusPill(
+                        text = "在线 $onlineCount",
+                        bg = if (onlineCount > 0) extra.pillGreenBg else extra.pillGrayBg,
+                        fg = if (onlineCount > 0) extra.pillGreenFg else extra.pillGrayFg,
                     )
-                }
-            }
-
-            // Target devices card
-            item {
-                DriftCard {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    IconButton(
+                        onClick = { showQrScanner = true },
+                        enabled = !isPairing,
+                        modifier = Modifier.size(40.dp),
                     ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    text = "目标设备",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                )
-                                if (selectedOnlineCount > 0) {
-                                    StatusPill(
-                                        text = "已选 $selectedOnlineCount 台",
-                                        bg = extra.pillBlueBg,
-                                        fg = extra.pillBlueFg,
-                                    )
-                                }
-                            }
-                            Text(
-                                text = if (lanAutoDiscoveryActive) {
-                                    "局域网自动发现中 · 可多选群发"
-                                } else {
-                                    "可多选群发 · 下拉或点刷新探测远端"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        FilledTonalButton(
-                            onClick = { repo.refreshPeers(userInitiated = true) },
-                            enabled = !isScanning,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            if (isScanning) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(15.dp),
-                                    strokeWidth = 2.dp,
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("探测中…", maxLines = 1)
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Outlined.Refresh,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("刷新", maxLines = 1)
-                            }
+                        if (isPairing) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Outlined.QrCodeScanner, contentDescription = "扫码配对设备")
                         }
                     }
-
-                    if (peers.isEmpty()) {
-                        Surface(
-                            color = extra.subtleSurface,
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(18.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = if (isScanning) "正在扫描局域网并探测常用设备…" else "暂未发现设备",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                Text(
-                                    text = "同局域网开启接收服务的设备会自动出现；跨网设备可点击右上角扫码配对或 + 添加",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                if (!isScanning) {
-                                    FilledTonalButton(
-                                        onClick = { repo.refreshPeers(userInitiated = true) },
-                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Refresh,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("立即刷新")
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            peers.forEach { peer ->
-                                val isPeerProbing = peer.key in probingPeers ||
-                                    (isScanning && peer.isSaved && !peer.online && !peer.unpaired)
-                                PeerRowCard(
-                                    peer = peer,
-                                    selected = peer.online && !peer.unpaired && peer.addr in selectedTargets,
-                                    isProbing = isPeerProbing,
-                                    onToggle = {
-                                        when {
-                                            peer.unpaired -> showQrScanner = true
-                                            peer.online -> repo.togglePeerSelection(peer)
-                                            peer.isSaved -> repo.probePeer(peer)
-                                        }
-                                    },
-                                    onProbe = { repo.probePeer(peer) },
-                                    onSaveLanPeer = { repo.addSavedPeer(peer.name, peer.addr) },
-                                    onDeleteSaved = { repo.removeSavedPeer(peer.addr) },
-                                )
-                            }
-                        }
+                    IconButton(
+                        onClick = { showAddPeerDialog = true },
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Icon(Icons.Outlined.Add, contentDescription = "添加常用设备")
                     }
                 }
             }
+        }
 
-        // Send content card (Files vs Text)
+        // Active transfer progress card
+        sendProgress?.let { prog ->
+            item {
+                TransferProgressCard(
+                    progress = prog,
+                    showControls = true,
+                    onTogglePause = { repo.togglePauseSend() },
+                    onCancel = { repo.cancelSend() },
+                )
+            }
+        }
+
+        // Send content card (Files vs Text) — placed at top so it stays reachable even with many devices
         item {
             DriftCard {
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -457,12 +312,11 @@ fun SendScreen(
                         Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = if (activeSendTaskId != null) {
-                                "正在发送中…"
-                            } else if (selectedOnlineCount > 1) {
-                                "群发给 $selectedOnlineCount 台设备"
-                            } else {
-                                "立即发送"
+                            text = when {
+                                activeSendTaskId != null -> "正在发送中…"
+                                selectedOnlineCount > 1 -> "群发给 $selectedOnlineCount 台设备"
+                                pendingFiles.isNotEmpty() && selectedOnlineCount == 0 -> "请先选择目标设备"
+                                else -> "立即发送"
                             },
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -506,8 +360,121 @@ fun SendScreen(
                 }
             }
         }
-        } // end LazyColumn
-    } // end PullToRefreshBox
+
+        // Target devices card
+        item {
+            DriftCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "目标设备",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                            if (selectedOnlineCount > 0) {
+                                StatusPill(
+                                    text = "已选 $selectedOnlineCount 台",
+                                    bg = extra.pillBlueBg,
+                                    fg = extra.pillBlueFg,
+                                )
+                            }
+                        }
+                        Text(
+                            text = if (lanAutoDiscoveryActive) {
+                                "局域网自动发现中 · 可多选群发"
+                            } else {
+                                "可多选群发 · 点击刷新探测远端"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = { repo.refreshPeers(userInitiated = true) },
+                        enabled = !isScanning,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        if (isScanning) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("探测中…", maxLines = 1)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("刷新", maxLines = 1)
+                        }
+                    }
+                }
+
+                if (peers.isEmpty()) {
+                    Surface(
+                        color = extra.subtleSurface,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = if (isScanning) "正在扫描局域网并探测常用设备…" else "暂未发现设备",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "同局域网开启接收服务的设备会自动出现；跨网设备可点击右上角扫码配对或 + 添加",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        peers.forEach { peer ->
+                            val isPeerProbing = peer.key in probingPeers ||
+                                (isScanning && peer.isSaved && !peer.online && !peer.unpaired)
+                            PeerRowCard(
+                                peer = peer,
+                                selected = peer.online && !peer.unpaired && peer.addr in selectedTargets,
+                                isProbing = isPeerProbing,
+                                onToggle = {
+                                    when {
+                                        peer.unpaired -> showQrScanner = true
+                                        peer.online -> repo.togglePeerSelection(peer)
+                                        !isPeerProbing -> repo.probePeer(peer)
+                                    }
+                                },
+                                onSaveLanPeer = { repo.addSavedPeer(peer.name, peer.addr) },
+                                onDeleteSaved = { repo.removeSavedPeer(peer.addr) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if (showAddPeerDialog) {
         AddPeerDialog(
@@ -533,7 +500,6 @@ private fun PeerRowCard(
     selected: Boolean,
     isProbing: Boolean,
     onToggle: () -> Unit,
-    onProbe: () -> Unit,
     onSaveLanPeer: () -> Unit,
     onDeleteSaved: () -> Unit,
 ) {
@@ -541,10 +507,10 @@ private fun PeerRowCard(
     val border = if (selected) {
         BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
     } else {
-        BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     }
     val bg = if (selected) extra.pillBlueBg else extra.subtleSurface
-    val clickable = peer.online || peer.unpaired || (peer.isSaved && !isProbing)
+    val clickable = peer.online || peer.unpaired || !isProbing
 
     Surface(
         shape = RoundedCornerShape(11.dp),
@@ -617,11 +583,11 @@ private fun PeerRowCard(
                 Text(
                     text = when {
                         peer.unpaired -> "对方已移除本设备，点击卡片重新扫码配对"
-                        !peer.online && peer.isSaved && !isProbing -> "点击重新探测 · ${truncateMiddle(peer.addr, 28)}"
+                        !peer.online && !isProbing -> "点击刷新 · ${truncateMiddle(peer.addr, 28)}"
                         else -> truncateMiddle(peer.addr, 42)
                     },
                     style = MaterialTheme.typography.labelSmall,
-                    fontFamily = if (peer.unpaired || (!peer.online && peer.isSaved)) FontFamily.Default else FontFamily.Monospace,
+                    fontFamily = if (peer.unpaired || !peer.online) FontFamily.Default else FontFamily.Monospace,
                     color = if (peer.unpaired) extra.pillRedFg else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -633,19 +599,8 @@ private fun PeerRowCard(
                     Icon(Icons.Outlined.BookmarkBorder, contentDescription = "收藏为常用设备", modifier = Modifier.size(18.dp))
                 }
             } else if (peer.isSaved) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (!peer.online && !peer.unpaired) {
-                        IconButton(
-                            onClick = onProbe,
-                            enabled = !isProbing,
-                            modifier = Modifier.size(32.dp),
-                        ) {
-                            Icon(Icons.Outlined.Refresh, contentDescription = "探测在线状态", modifier = Modifier.size(18.dp))
-                        }
-                    }
-                    IconButton(onClick = onDeleteSaved, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "移除常用设备", modifier = Modifier.size(18.dp))
-                    }
+                IconButton(onClick = onDeleteSaved, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Outlined.DeleteOutline, contentDescription = "移除常用设备", modifier = Modifier.size(18.dp))
                 }
             }
         }
