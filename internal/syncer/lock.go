@@ -20,8 +20,7 @@ import (
 )
 
 const (
-	MetaRelPath       = ".drift/meta.json"
-	LegacyMetaRelPath = ".agsync/meta.json"
+	MetaRelPath = ".drift/meta.json"
 )
 
 type ProjectMeta struct {
@@ -50,22 +49,6 @@ func parseMetaJSON(b []byte) (*ProjectMeta, error) {
 func ReadLocalMeta(localRoot string) (*ProjectMeta, error) {
 	p := filepath.Join(localRoot, MetaRelPath)
 	b, err := os.ReadFile(p)
-	if err == nil {
-		if m, perr := parseMetaJSON(b); perr == nil {
-			return m, nil
-		}
-		// Primary meta.json is corrupted/truncated; try legacy fallback before degrading safely.
-		if lb, lerr := os.ReadFile(filepath.Join(localRoot, LegacyMetaRelPath)); lerr == nil {
-			if m, perr := parseMetaJSON(lb); perr == nil {
-				return m, nil
-			}
-		}
-		return &ProjectMeta{Revision: 0, Corrupted: true}, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	b, err = os.ReadFile(filepath.Join(localRoot, LegacyMetaRelPath))
 	if errors.Is(err, os.ErrNotExist) {
 		return &ProjectMeta{Revision: 0}, nil
 	}
@@ -99,23 +82,6 @@ func readRemoteMetaPath(ctx context.Context, rfs fs.Fs, relPath string) ([]byte,
 
 func ReadRemoteMeta(ctx context.Context, rfs fs.Fs) (*ProjectMeta, error) {
 	b, err := readRemoteMetaPath(ctx, rfs, MetaRelPath)
-	if err == nil {
-		if m, perr := parseMetaJSON(b); perr == nil {
-			return m, nil
-		}
-		// Primary remote meta.json is corrupted/truncated (e.g. interrupted inplace write);
-		// try legacy path fallback, otherwise degrade safely with Corrupted=true.
-		if lb, lerr := readRemoteMetaPath(ctx, rfs, LegacyMetaRelPath); lerr == nil {
-			if m, perr := parseMetaJSON(lb); perr == nil {
-				return m, nil
-			}
-		}
-		return &ProjectMeta{Revision: 0, Corrupted: true}, nil
-	}
-	if !errors.Is(err, fs.ErrorObjectNotFound) && !errors.Is(err, fs.ErrorDirNotFound) {
-		return nil, err
-	}
-	b, err = readRemoteMetaPath(ctx, rfs, LegacyMetaRelPath)
 	if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) {
 		return &ProjectMeta{Revision: 0}, nil
 	}
@@ -203,7 +169,7 @@ func remoteDirHasContent(ctx context.Context, rfs fs.Fs) bool {
 	}
 	for _, ent := range entries {
 		name := strings.TrimPrefix(ent.Remote(), "/")
-		if name == "" || name == ".drift" || strings.HasPrefix(name, ".drift/") || name == ".agsync" || strings.HasPrefix(name, ".agsync/") {
+		if name == "" || name == ".drift" || strings.HasPrefix(name, ".drift/") {
 			continue
 		}
 		return true
@@ -311,7 +277,7 @@ func CheckPullSafety(ctx context.Context, localRoot string, lfs fs.Fs, flt *filt
 			return nil
 		}
 		slash := filepath.ToSlash(rel)
-		if slash == ".drift" || strings.HasPrefix(slash, ".drift/") || slash == ".agsync" || strings.HasPrefix(slash, ".agsync/") {
+		if slash == ".drift" || strings.HasPrefix(slash, ".drift/") {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}

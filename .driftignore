@@ -1,6 +1,3 @@
-# Allow Drift to sync local cross-device memory while keeping it gitignored for GitHub
-!PROJECT_MEMORY.md
-
 # Never sync private code-signing keys or keystore configs across devices/NAS
 *.jks
 *.keystore
@@ -9,3 +6,9 @@
 *.pem
 mobile/android/keystore.properties
 signing/**
+
+# Project memory (local.md MUST precede !.memory/** because rclone filters are first-match-wins)
+.memory/local.md
+!.memory/**
+!AGENTS.md
+!CLAUDE.md

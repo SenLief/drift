@@ -56,7 +56,7 @@ func (w *DriveWatcher) log(msg string) {
 }
 
 func shouldSkipDir(name string, ignoreGit bool) bool {
-	if name == ".drift" || name == ".agsync" || name == "node_modules" {
+	if name == ".drift" || name == "node_modules" {
 		return true
 	}
 	return ignoreGit && name == ".git"
@@ -66,12 +66,10 @@ func isInternalMetaPath(root, target string) bool {
 	rel, err := filepath.Rel(root, target)
 	if err != nil {
 		slash := filepath.ToSlash(target)
-		return strings.Contains(slash, "/.drift/") || strings.HasSuffix(slash, "/.drift") ||
-			strings.Contains(slash, "/.agsync/") || strings.HasSuffix(slash, "/.agsync")
+		return strings.Contains(slash, "/.drift/") || strings.HasSuffix(slash, "/.drift")
 	}
 	slash := filepath.ToSlash(rel)
-	return slash == ".drift" || strings.HasPrefix(slash, ".drift/") ||
-		slash == ".agsync" || strings.HasPrefix(slash, ".agsync/")
+	return slash == ".drift" || strings.HasPrefix(slash, ".drift/")
 }
 
 func addRecursive(fw *fsnotify.Watcher, root, startDir string, ignoreGit bool, flt *filter.Filter) error {

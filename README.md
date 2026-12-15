@@ -15,7 +15,7 @@ Drift 专为多设备开发者、NAS 用户以及 AI 工作区 / 项目记忆同
 - **手动同步（Push / Pull）**：
   - 并发 SFTP 传输（大文件走 `sftp.File.ReadFrom` 全窗口流式写入）、实时进度与速度显示、随时暂停与断点续传。
   - **版本锁与覆盖冲突保护**：推送前检测远端是否有更新版本，拉取前检测本地是否有未推送改动，防止误覆盖；推送自动生成远端快照（`_snapshots/`），拉取自动备份本地旧文件到回收站；`.drift/meta.json` 采用原地安全写入与损坏回退。
-  - 支持 `.driftignore` 与 `.gitignore`（`.driftignore` 优先级更高，可用 `!PROJECT_MEMORY.md` 放行被 Git 忽略的跨端记忆文件）以及项目级自定义忽略规则。
+  - 支持 `.driftignore` 与 `.gitignore`（`.driftignore` 优先级更高，可用 `.memory/local.md` + `!.memory/**` 跨端同步被 Git 忽略的项目记忆并隔离本机配置）以及项目级自定义忽略规则。
 - **自动双向同步盘（Sync Drive）与 SyncRPC 加速引擎**：
   - 基于 `fsnotify` 防抖监听 + 定期远端轮询的三路增量双向同步，支持并发扫描与受控并发传输、删除传播与冲突副本保留。
   - **SyncRPC 加速通道（Tailcat 虚拟端口 7778，零 rclone 依赖）**：
@@ -93,7 +93,7 @@ GitHub Actions 会在发布新版本时自动构建并推送 `linux/amd64` 镜�
 # 查看当前版本（与 GitHub Release 标签一致）
 drift version
 
-# 初始化默认配置（~/.config/drift/drift.yaml，自动兼容旧版 agsync.yaml）
+# 初始化默认配置（~/.config/drift/drift.yaml）
 drift init
 
 # 启动中心服务端（内置 Tailcat SFTP + SyncRPC 7778 + 跨网 P2P 快传接收）

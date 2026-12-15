@@ -18,15 +18,15 @@ import (
 
 // --- Drop Server & Resumable Transfer ---
 
-func (a *agsyncApp) isDropServerRunning() bool {
+func (a *driftApp) isDropServerRunning() bool {
 	return a.dropHost.IsLANRunning()
 }
 
-func (a *agsyncApp) isTailcatDropRunning() bool {
+func (a *driftApp) isTailcatDropRunning() bool {
 	return a.dropHost.IsTailcatRunning()
 }
 
-func (a *agsyncApp) handleIncomingDropOffer(o drop.OfferRequest) bool {
+func (a *driftApp) handleIncomingDropOffer(o drop.OfferRequest) bool {
 	kindDesc := fmt.Sprintf("%d 个文件", len(o.Files))
 	if o.Text != "" {
 		kindDesc = "一段文本"
@@ -48,13 +48,13 @@ func (a *agsyncApp) handleIncomingDropOffer(o drop.OfferRequest) bool {
 	return ok
 }
 
-func (a *agsyncApp) onDropRecvProgress(p drop.TransferProgress) {
+func (a *driftApp) onDropRecvProgress(p drop.TransferProgress) {
 	a.runOnMain(func() {
 		a.dropRecvProg.Set(p)
 	})
 }
 
-func (a *agsyncApp) onDropFileReceived(savedPath string) {
+func (a *driftApp) onDropFileReceived(savedPath string) {
 	a.runOnMain(func() {
 		nowStr := time.Now().Format("15:04:05")
 		name := filepath.Base(savedPath)
@@ -70,7 +70,7 @@ func (a *agsyncApp) onDropFileReceived(savedPath string) {
 	})
 }
 
-func (a *agsyncApp) onDropTextReceived(senderName, text string) {
+func (a *driftApp) onDropTextReceived(senderName, text string) {
 	a.runOnMain(func() {
 		nowStr := time.Now().Format("15:04:05")
 		prev := previewText(text, 64)
@@ -98,7 +98,7 @@ func trustedPeerToSavedPeer(p dropengine.TrustedPeer) config.SavedPeer {
 	}
 }
 
-func (a *agsyncApp) syncTrustedPairsFromSlice(peers []config.SavedPeer) {
+func (a *driftApp) syncTrustedPairsFromSlice(peers []config.SavedPeer) {
 	trusted := make([]dropengine.TrustedPeer, 0, len(peers))
 	for _, p := range peers {
 		trusted = append(trusted, dropengine.TrustedPeer{
@@ -113,14 +113,14 @@ func (a *agsyncApp) syncTrustedPairsFromSlice(peers []config.SavedPeer) {
 	a.dropPairs.SetTrusted(trusted)
 }
 
-func (a *agsyncApp) activeCustomDERPNodes() []drop.DERPNode {
+func (a *driftApp) activeCustomDERPNodes() []drop.DERPNode {
 	if !a.cfg.Server.EffectiveUseCustomDERP() {
 		return nil
 	}
 	return tunnel.EnabledDERPNodes(a.cfg.Server.CustomDERPNodes)
 }
 
-func (a *agsyncApp) selfDropAnnounce() droptransport.SelfAnnounce {
+func (a *driftApp) selfDropAnnounce() droptransport.SelfAnnounce {
 	return droptransport.SelfAnnounce{
 		DeviceName: a.cfg.DeviceName,
 		LANURL:     strings.TrimSpace(a.dropListenURL.Peek()),
@@ -129,7 +129,7 @@ func (a *agsyncApp) selfDropAnnounce() droptransport.SelfAnnounce {
 	}
 }
 
-func (a *agsyncApp) handleDropPairRequest(req drop.PairRequest) drop.PairResponse {
+func (a *driftApp) handleDropPairRequest(req drop.PairRequest) drop.PairResponse {
 	return a.dropPairs.HandlePairRequest(req, a.selfDropAnnounce(), func(p dropengine.TrustedPeer) {
 		sp := trustedPeerToSavedPeer(p)
 		a.runOnMain(func() {
@@ -141,7 +141,7 @@ func (a *agsyncApp) handleDropPairRequest(req drop.PairRequest) drop.PairRespons
 	})
 }
 
-func (a *agsyncApp) handleDropPairCheck(req drop.PairCheckRequest) drop.PairCheckResponse {
+func (a *driftApp) handleDropPairCheck(req drop.PairCheckRequest) drop.PairCheckResponse {
 	return a.dropPairs.HandlePairCheck(req, a.selfDropAnnounce(), func(p dropengine.TrustedPeer) {
 		sp := trustedPeerToSavedPeer(p)
 		a.runOnMain(func() {
@@ -150,7 +150,7 @@ func (a *agsyncApp) handleDropPairCheck(req drop.PairCheckRequest) drop.PairChec
 	})
 }
 
-func (a *agsyncApp) upsertSavedPeerOnMain(sp config.SavedPeer, markOnline bool) {
+func (a *driftApp) upsertSavedPeerOnMain(sp config.SavedPeer, markOnline bool) {
 	primary := sp.PrimaryAddr()
 	if primary == "" {
 		return
@@ -195,7 +195,7 @@ func (a *agsyncApp) upsertSavedPeerOnMain(sp config.SavedPeer, markOnline bool) 
 	}
 }
 
-func (a *agsyncApp) setUnifiedDropEnabled(want bool) {
+func (a *driftApp) setUnifiedDropEnabled(want bool) {
 	if a.syncingDropSignals {
 		return
 	}
@@ -214,7 +214,7 @@ func (a *agsyncApp) setUnifiedDropEnabled(want bool) {
 	}
 }
 
-func (a *agsyncApp) applyDropHostState(st dropengine.HostState) {
+func (a *driftApp) applyDropHostState(st dropengine.HostState) {
 	a.syncingDropSignals = true
 	defer func() { a.syncingDropSignals = false }()
 
@@ -246,7 +246,7 @@ func (a *agsyncApp) applyDropHostState(st dropengine.HostState) {
 	}
 }
 
-func (a *agsyncApp) setDropServerEnabled(want bool) {
+func (a *driftApp) setDropServerEnabled(want bool) {
 	if a.syncingDropSignals || want == a.isDropServerRunning() {
 		return
 	}
@@ -257,11 +257,11 @@ func (a *agsyncApp) setDropServerEnabled(want bool) {
 	}
 }
 
-func (a *agsyncApp) toggleDropServer() {
+func (a *driftApp) toggleDropServer() {
 	a.setDropServerEnabled(!a.isDropServerRunning())
 }
 
-func (a *agsyncApp) startDropServer() {
+func (a *driftApp) startDropServer() {
 	if a.isDropServerRunning() {
 		return
 	}
@@ -281,7 +281,7 @@ func (a *agsyncApp) startDropServer() {
 	a.toast(fmt.Sprintf("快传接收已开启 (%s)", st.LANURL))
 }
 
-func (a *agsyncApp) stopDropServer() {
+func (a *driftApp) stopDropServer() {
 	wasRunning := a.dropHost.StopLAN()
 	a.applyDropHostState(a.dropHost.State())
 	if wasRunning {
@@ -289,7 +289,7 @@ func (a *agsyncApp) stopDropServer() {
 	}
 }
 
-func (a *agsyncApp) setTailcatDropEnabled(want bool) {
+func (a *driftApp) setTailcatDropEnabled(want bool) {
 	if a.syncingDropSignals || want == a.isTailcatDropRunning() {
 		return
 	}
@@ -300,7 +300,7 @@ func (a *agsyncApp) setTailcatDropEnabled(want bool) {
 	}
 }
 
-func (a *agsyncApp) startTailcatDropServer() {
+func (a *driftApp) startTailcatDropServer() {
 	if a.isTailcatDropRunning() {
 		return
 	}
@@ -323,7 +323,7 @@ func (a *agsyncApp) startTailcatDropServer() {
 	}
 }
 
-func (a *agsyncApp) stopTailcatDropServer() {
+func (a *driftApp) stopTailcatDropServer() {
 	wasActive := a.dropHost.StopTailcat()
 	a.applyDropHostState(a.dropHost.State())
 	if wasActive {
@@ -331,7 +331,7 @@ func (a *agsyncApp) stopTailcatDropServer() {
 	}
 }
 
-func (a *agsyncApp) copyListenURL() {
+func (a *driftApp) copyListenURL() {
 	u := strings.TrimSpace(a.dropListenURL.Peek())
 	if u == "" {
 		return
@@ -341,7 +341,7 @@ func (a *agsyncApp) copyListenURL() {
 	a.toast("已复制 " + u)
 }
 
-func (a *agsyncApp) copyTailcatURL() {
+func (a *driftApp) copyTailcatURL() {
 	u := strings.TrimSpace(a.dropTailcatURL.Peek())
 	if u == "" {
 		return
@@ -351,7 +351,7 @@ func (a *agsyncApp) copyTailcatURL() {
 	a.toast("已复制跨网 P2P 接收码")
 }
 
-func (a *agsyncApp) openDropQR() {
+func (a *driftApp) openDropQR() {
 	if !a.isDropServerRunning() && !a.isTailcatDropRunning() {
 		a.setUnifiedDropEnabled(true)
 	}
@@ -366,7 +366,7 @@ func (a *agsyncApp) openDropQR() {
 	a.renderPairingQR(code)
 }
 
-func (a *agsyncApp) renderPairingQR(code string) {
+func (a *driftApp) renderPairingQR(code string) {
 	devName := strings.TrimSpace(a.cfg.DeviceName)
 	lanURL := strings.TrimSpace(a.dropListenURL.Peek())
 	tcURL := strings.TrimSpace(a.dropTailcatURL.Peek())
@@ -389,7 +389,7 @@ func (a *agsyncApp) renderPairingQR(code string) {
 	a.renderQRModal("扫码双向配对", subtitle, payload)
 }
 
-func (a *agsyncApp) refreshOpenPairingQR() {
+func (a *driftApp) refreshOpenPairingQR() {
 	if !a.qrModalOpen.Peek() {
 		return
 	}
@@ -414,7 +414,7 @@ func qrModuleScale(modules int) int {
 	return scale
 }
 
-func (a *agsyncApp) renderQRModal(title, subtitle, payload string) {
+func (a *driftApp) renderQRModal(title, subtitle, payload string) {
 	// Screen-displayed QR codes suffer from density/aliasing rather than physical
 	// damage; Low error correction cuts 2+ QR versions vs Medium, and an exact
 	// integer pixel scale per module with Pixelated() guarantees zero blur on
@@ -433,13 +433,13 @@ func (a *agsyncApp) renderQRModal(title, subtitle, payload string) {
 	a.qrModalOpen.Set(true)
 }
 
-func (a *agsyncApp) closeDropQR() {
+func (a *driftApp) closeDropQR() {
 	a.qrModalOpen.Set(false)
 	a.qrModalBitmap.Set(nil)
 	a.dropPairs.ClearActiveQRCode()
 }
 
-func (a *agsyncApp) copyQRPayload() {
+func (a *driftApp) copyQRPayload() {
 	p := strings.TrimSpace(a.qrModalPayload.Peek())
 	if p == "" {
 		return

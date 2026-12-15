@@ -157,14 +157,6 @@ func defaultConfigDir() string {
 	return filepath.Join(dir, "drift")
 }
 
-func legacyConfigPath() string {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(dir, "agsync", "agsync.yaml")
-}
-
 func DefaultConfigPath() string {
 	dir := defaultConfigDir()
 	if dir == "" {
@@ -330,19 +322,10 @@ func (c *Config) normalize() error {
 }
 
 func Load(path string) (*Config, error) {
-	explicit := strings.TrimSpace(path) != ""
-	if !explicit {
+	if strings.TrimSpace(path) == "" {
 		path = DefaultConfigPath()
 	}
 	b, err := os.ReadFile(path)
-	if err != nil && os.IsNotExist(err) && (!explicit || path == DefaultConfigPath()) {
-		if legacy := legacyConfigPath(); legacy != "" {
-			if lb, lerr := os.ReadFile(legacy); lerr == nil {
-				b = lb
-				err = nil
-			}
-		}
-	}
 	if err != nil {
 		return nil, err
 	}

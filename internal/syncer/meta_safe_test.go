@@ -106,14 +106,4 @@ func TestRemoteMetaCorruptedFallbackAndRecovery(t *testing.T) {
 	if err != nil || after.Corrupted || after.Revision != 1 {
 		t.Fatalf("expected clean rev 1 after force push, got %+v err=%v", after, err)
 	}
-
-	// 4. If .drift/meta.json is corrupted but legacy .agsync/meta.json is valid, ReadRemoteMeta falls back cleanly.
-	writeFile(t, filepath.Join(remoteDir, LegacyMetaRelPath), `{"revision":7,"last_device":"legacy","updated_at":"2026-12-09T00:00:00Z"}`)
-	if err := os.WriteFile(filepath.Join(remoteDir, MetaRelPath), []byte("{broken"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	fb, err := ReadRemoteMeta(ctx, rfs)
-	if err != nil || fb.Corrupted || fb.Revision != 7 {
-		t.Fatalf("expected legacy fallback rev 7, got %+v err=%v", fb, err)
-	}
 }

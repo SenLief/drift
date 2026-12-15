@@ -12,7 +12,6 @@ import (
 
 var DefaultExcludeRules = []string{
 	"- .drift/**",
-	"- .agsync/**",
 	"- **/.drift-tmp-*",
 	"- .drift-tmp-*",
 	"- .DS_Store",

@@ -175,7 +175,7 @@ func cleanFileRel(raw string) (string, error) {
 	if idx := strings.IndexByte(cleaned, '/'); idx >= 0 {
 		first = cleaned[:idx]
 	}
-	if first == ".drift" || first == ".agsync" {
+	if first == ".drift" {
 		return "", fmt.Errorf("%w: internal metadata path not allowed", ErrInvalidSubpath)
 	}
 	if strings.HasPrefix(path.Base(cleaned), TempFilePrefix) {

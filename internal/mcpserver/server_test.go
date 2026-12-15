@@ -280,13 +280,12 @@ func TestMCPHandshakeResourcesAndFullWorkflow(t *testing.T) {
 
 func TestResolveEnvAPIKey(t *testing.T) {
 	t.Setenv(EnvAPIKey, "")
-	t.Setenv(LegacyEnvAPIKey, "legacy-secret")
-	if got := ResolveEnvAPIKey(); got != "legacy-secret" {
-		t.Fatalf("expected fallback to %s, got %q", LegacyEnvAPIKey, got)
+	if got := ResolveEnvAPIKey(); got != "" {
+		t.Fatalf("expected empty key when %s is unset, got %q", EnvAPIKey, got)
 	}
 
 	t.Setenv(EnvAPIKey, "  drift-secret  ")
 	if got := ResolveEnvAPIKey(); got != "drift-secret" {
-		t.Fatalf("expected %s precedence, got %q", EnvAPIKey, got)
+		t.Fatalf("expected trimmed %s, got %q", EnvAPIKey, got)
 	}
 }

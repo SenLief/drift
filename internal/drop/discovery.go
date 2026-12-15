@@ -16,7 +16,6 @@ import (
 const (
 	DefaultMulticastAddr = "239.255.77.77:53318"
 	ProtocolTag          = "drift-drop-v1"
-	legacyProtocolTag    = "agsync-drop-v1"
 	peerTTL              = 20 * time.Second
 	beaconInterval       = 5 * time.Second
 )
@@ -380,7 +379,7 @@ func (d *Discovery) Run(ctx context.Context) error {
 			continue
 		}
 		var msg beacon
-		if err := json.Unmarshal(buf[:n], &msg); err != nil || (msg.Proto != ProtocolTag && msg.Proto != legacyProtocolTag) {
+		if err := json.Unmarshal(buf[:n], &msg); err != nil || msg.Proto != ProtocolTag {
 			continue
 		}
 		if msg.NodeKey == "" || msg.Port <= 0 || msg.Port > 65535 {

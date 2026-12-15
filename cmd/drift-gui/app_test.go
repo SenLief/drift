@@ -907,3 +907,66 @@ func TestAddDropPathsMacOSAppBundle(t *testing.T) {
 		t.Fatalf("expected docs marked IsBundle=false, IsDir=true, got %+v", q[1])
 	}
 }
+
+func TestCustomDERPNodeEditAndCancel(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Server.KeyFile = filepath.Join(tmp, "key.json")
+	cfg.Server.CustomDERPNodes = []drop.DERPNode{
+		{Name: "HK-1", Host: "hk1.example.com", DERPPort: 443, STUNPort: 3478, Disabled: true},
+		{Name: "SG-1", Host: "sg1.example.com", DERPPort: 8443, STUNPort: -1, InsecureForTests: true},
+	}
+	app := newApp(cfg, filepath.Join(tmp, "drift.yaml"))
+	defer app.shutdownAll()
+
+	oldKey := tunnel.DERPNodeKey(cfg.Server.CustomDERPNodes[0])
+	app.setDERPProbeResults.Set(map[string]tunnel.DERPProbeResult{
+		oldKey: {OK: true, LatencyMs: 25},
+	})
+
+	// 1. Start editing index 0 and verify form prefill.
+	app.startEditCustomDERPNode(0)
+	if app.derpFormEditIdx.Peek() != 0 || app.derpFormName.Peek() != "HK-1" || app.derpFormHost.Peek() != "hk1.example.com" || app.derpFormPort.Peek() != "443" || app.derpFormSTUN.Peek() != "3478" || app.derpFormInsecure.Peek() {
+		t.Fatalf("unexpected prefill on edit: idx=%d name=%q host=%q port=%q stun=%q insecure=%v",
+			app.derpFormEditIdx.Peek(), app.derpFormName.Peek(), app.derpFormHost.Peek(),
+			app.derpFormPort.Peek(), app.derpFormSTUN.Peek(), app.derpFormInsecure.Peek())
+	}
+
+	// 2. Edit host, port, name, insecure flag and save in place (preserving Disabled=true and clearing stale probe).
+	app.derpFormName.Set("HK-Pro")
+	app.derpFormHost.Set("hk2.example.com")
+	app.derpFormPort.Set("9443")
+	app.derpFormSTUN.Set("3479")
+	app.derpFormInsecure.Set(true)
+	app.addCustomDERPNode()
+
+	if app.derpFormEditIdx.Peek() != -1 || app.derpFormHost.Peek() != "" {
+		t.Fatalf("expected form reset after edit save, got idx=%d host=%q", app.derpFormEditIdx.Peek(), app.derpFormHost.Peek())
+	}
+	nodes := app.setDERPNodes.Peek()
+	if len(nodes) != 2 {
+		t.Fatalf("expected 2 nodes, got %d", len(nodes))
+	}
+	if nodes[0].Name != "HK-Pro" || nodes[0].Host != "hk2.example.com" || nodes[0].DERPPort != 9443 || nodes[0].STUNPort != 3479 || !nodes[0].InsecureForTests || !nodes[0].Disabled {
+		t.Fatalf("unexpected updated node[0]: %+v", nodes[0])
+	}
+	if _, stillCached := app.setDERPProbeResults.Peek()[oldKey]; stillCached {
+		t.Fatalf("expected stale probe result for %s cleared after host/port edit", oldKey)
+	}
+
+	// 3. Start editing index 1 (preserves STUN -1), then remove index 0 -> edit index shifts to 0.
+	app.startEditCustomDERPNode(1)
+	if app.derpFormEditIdx.Peek() != 1 || app.derpFormSTUN.Peek() != "-1" || !app.derpFormInsecure.Peek() {
+		t.Fatalf("unexpected prefill for index 1: idx=%d stun=%q insecure=%v", app.derpFormEditIdx.Peek(), app.derpFormSTUN.Peek(), app.derpFormInsecure.Peek())
+	}
+	app.removeCustomDERPNode(0)
+	if app.derpFormEditIdx.Peek() != 0 {
+		t.Fatalf("expected edit index shifted from 1 to 0, got %d", app.derpFormEditIdx.Peek())
+	}
+
+	// 4. Removing the currently edited node resets edit mode cleanly.
+	app.removeCustomDERPNode(0)
+	if app.derpFormEditIdx.Peek() != -1 || app.derpFormHost.Peek() != "" {
+		t.Fatalf("expected edit canceled when removing edited node, got idx=%d host=%q", app.derpFormEditIdx.Peek(), app.derpFormHost.Peek())
+	}
+}

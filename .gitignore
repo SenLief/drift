@@ -8,10 +8,8 @@ staging/
 
 # Local runtime config, keys & synced data (NEVER commit secrets!)
 drift.yaml
-agsync.yaml
 tailcat_key*.json
 .drift/
-.agsync/
 docker/config/
 docker/data/
 
@@ -23,9 +21,6 @@ docker/data/
 *.pem
 mobile/android/keystore.properties
 signing/
-
-# Local memory & handoff docs
-PROJECT_MEMORY.md
 
 # Mobile build artifacts
 mobile/android/.gradle/
@@ -45,3 +40,9 @@ Thumbs.db
 *.log
 .idea/
 .vscode/
+
+# Local project memory & AI adapters (synced via Drift, not pushed to GitHub)
+.memory/
+AGENTS.md
+CLAUDE.md
+PROJECT_MEMORY.md

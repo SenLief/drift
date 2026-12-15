@@ -26,7 +26,6 @@ const (
 	protocolVersion = "2024-11-05"
 	serverName      = "drift"
 	EnvAPIKey       = "DRIFT_MCP_KEY"
-	LegacyEnvAPIKey = "AGSYNC_MCP_KEY"
 )
 
 type rpcRequest struct {
@@ -80,7 +79,7 @@ type resourceReadParams struct {
 	URI string `json:"uri"`
 }
 
-// Server exposes AgSync sync, remote project discovery, and P2P Drop controls over MCP stdio.
+// Server exposes Drift sync, remote project discovery, and P2P Drop controls over MCP stdio.
 // All requests require a valid API key matching cfg.MCP.APIKey (fail-closed).
 type Server struct {
 	CfgPath string
@@ -96,14 +95,9 @@ type Server struct {
 	writeMu sync.Mutex
 }
 
-// ResolveEnvAPIKey reads DRIFT_MCP_KEY from the environment, falling back to
-// legacy AGSYNC_MCP_KEY for backward compatibility.
+// ResolveEnvAPIKey reads DRIFT_MCP_KEY from the environment.
 func ResolveEnvAPIKey() string {
-	key := strings.TrimSpace(os.Getenv(EnvAPIKey))
-	if key == "" {
-		key = strings.TrimSpace(os.Getenv(LegacyEnvAPIKey))
-	}
-	return key
+	return strings.TrimSpace(os.Getenv(EnvAPIKey))
 }
 
 func NewWithKey(cfgPath, providedKey string) *Server {
@@ -346,10 +340,10 @@ func (s *Server) readResource(uri string) (string, error) {
 	cfg := s.loadCfg()
 	st := s.buildStatusPayload(cfg)
 	switch uri {
-	case "drift://config", "agsync://config":
+	case "drift://config":
 		b, err := json.MarshalIndent(st, "", "  ")
 		return string(b), err
-	case "drift://projects", "agsync://projects":
+	case "drift://projects":
 		b, err := json.MarshalIndent(st["projects"], "", "  ")
 		return string(b), err
 	default:
@@ -509,10 +503,10 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		rawArgs = []byte("{}")
 	}
 	switch name {
-	case "drift_status", "agsync_status":
+	case "drift_status":
 		return jsonResult(s.buildStatusPayload(s.loadCfg()), false)
 
-	case "drift_list_remote_projects", "agsync_list_remote_projects":
+	case "drift_list_remote_projects":
 		cfg := s.loadCfg()
 		dctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()
@@ -538,7 +532,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		return jsonResult(map[string]any{"ok": true, "count": len(items), "remote_projects": items}, false)
 
-	case "drift_add_project", "agsync_add_project":
+	case "drift_add_project":
 		var in struct {
 			Name          string   `json:"name"`
 			LocalPath     string   `json:"local_path"`
@@ -589,7 +583,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		return jsonResult(map[string]any{"ok": true, "project": proj}, false)
 
-	case "drift_update_project", "agsync_update_project":
+	case "drift_update_project":
 		var in struct {
 			Name          string   `json:"name"`
 			LocalPath     *string  `json:"local_path"`
@@ -645,7 +639,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		return jsonResult(map[string]any{"ok": true, "project": p}, false)
 
-	case "drift_remove_project", "agsync_remove_project":
+	case "drift_remove_project":
 		var in struct {
 			Name string `json:"name"`
 		}
@@ -671,7 +665,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		return jsonResult(map[string]any{"ok": true, "removed": in.Name}, false)
 
-	case "drift_push", "drift_pull", "drift_drive_sync", "agsync_push", "agsync_pull", "agsync_drive_sync":
+	case "drift_push", "drift_pull", "drift_drive_sync":
 		var in struct {
 			Project string `json:"project"`
 			Force   bool   `json:"force"`
@@ -686,10 +680,10 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		var sess *remote.Session
 		switch name {
-		case "drift_drive_sync", "agsync_drive_sync":
+		case "drift_drive_sync":
 			sess, err = remote.OpenProjectDrive(ctx, cfg, *proj)
 		default:
-			withSnap := name == "drift_push" || name == "agsync_push"
+			withSnap := name == "drift_push"
 			sess, err = remote.OpenProject(ctx, cfg, *proj, withSnap)
 		}
 		if err != nil {
@@ -702,7 +696,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		opts.OnProgress = func(p syncer.SyncProgress) { lastProg = p }
 
 		switch name {
-		case "drift_push", "agsync_push":
+		case "drift_push":
 			meta, err := syncer.Push(ctx, opts)
 			if err != nil {
 				return syncErrorResult(err, sess.ConnSummary)
@@ -716,7 +710,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 				"bytes_done":   lastProg.BytesDone,
 				"files_done":   lastProg.FilesDone,
 			}, false)
-		case "drift_pull", "agsync_pull":
+		case "drift_pull":
 			meta, err := syncer.Pull(ctx, opts)
 			if err != nil {
 				return syncErrorResult(err, sess.ConnSummary)
@@ -748,7 +742,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			}, false)
 		}
 
-	case "drift_drop_peers", "agsync_drop_peers":
+	case "drift_drop_peers":
 		var in struct {
 			ScanLAN bool `json:"scan_lan"`
 			Probe   bool `json:"probe"`
@@ -790,7 +784,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			"lan_peers":   lanPeers,
 		}, false)
 
-	case "drift_drop_send_files", "agsync_drop_send_files":
+	case "drift_drop_send_files":
 		var in struct {
 			Paths   []string `json:"paths"`
 			Targets []string `json:"targets"`
@@ -816,7 +810,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		return jsonResult(map[string]any{"ok": allOK, "sent_paths": len(in.Paths), "results": results}, !allOK)
 
-	case "drift_drop_send_text", "agsync_drop_send_text":
+	case "drift_drop_send_text":
 		var in struct {
 			Text    string   `json:"text"`
 			Targets []string `json:"targets"`

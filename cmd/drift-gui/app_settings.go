@@ -15,7 +15,7 @@ import (
 
 // --- Settings ---
 
-func (a *agsyncApp) resetSettingsForm() {
+func (a *driftApp) resetSettingsForm() {
 	a.setDeviceName.Set(a.cfg.DeviceName)
 	a.setRemotePeer.Set(a.cfg.Server.RemotePeer)
 	a.setDataDir.Set(a.cfg.Server.DataDir)
@@ -33,9 +33,41 @@ func (a *agsyncApp) resetSettingsForm() {
 	a.setUseCustomDERP.Set(a.cfg.Server.EffectiveUseCustomDERP())
 	a.setDERPFallbackPublic.Set(a.cfg.Server.DERPFallbackPublic)
 	a.setDERPNodes.Set(append([]drop.DERPNode(nil), a.cfg.Server.CustomDERPNodes...))
+	a.cancelEditCustomDERPNode()
 }
 
-func (a *agsyncApp) addCustomDERPNode() {
+func (a *driftApp) startEditCustomDERPNode(idx int) {
+	cur := a.setDERPNodes.Peek()
+	if idx < 0 || idx >= len(cur) {
+		return
+	}
+	node := cur[idx]
+	port := node.DERPPort
+	if port <= 0 {
+		port = 443
+	}
+	stun := node.STUNPort
+	if stun == 0 {
+		stun = 3478
+	}
+	a.derpFormName.Set(node.Name)
+	a.derpFormHost.Set(node.Host)
+	a.derpFormPort.Set(strconv.Itoa(port))
+	a.derpFormSTUN.Set(strconv.Itoa(stun))
+	a.derpFormInsecure.Set(node.InsecureForTests)
+	a.derpFormEditIdx.Set(idx)
+}
+
+func (a *driftApp) cancelEditCustomDERPNode() {
+	a.derpFormEditIdx.Set(-1)
+	a.derpFormName.Set("")
+	a.derpFormHost.Set("")
+	a.derpFormPort.Set("443")
+	a.derpFormSTUN.Set("3478")
+	a.derpFormInsecure.Set(false)
+}
+
+func (a *driftApp) addCustomDERPNode() {
 	host := strings.TrimSpace(a.derpFormHost.Peek())
 	if host == "" {
 		a.toastError("请输入 DERP 服务器主机名或 IP")
@@ -62,27 +94,61 @@ func (a *agsyncApp) addCustomDERPNode() {
 	}
 	cur := append([]drop.DERPNode(nil), a.setDERPNodes.Peek()...)
 	key := tunnel.DERPNodeKey(node)
-	replaced := false
-	for i := range cur {
-		if tunnel.DERPNodeKey(cur[i]) == key {
-			cur[i] = node
-			replaced = true
-			break
+	editIdx := a.derpFormEditIdx.Peek()
+	wasEditing := editIdx >= 0 && editIdx < len(cur)
+	if wasEditing {
+		oldKey := tunnel.DERPNodeKey(cur[editIdx])
+		node.Disabled = cur[editIdx].Disabled
+		node.IPv4 = cur[editIdx].IPv4
+		if oldKey != key {
+			node.IPv4 = ""
+		}
+		cur[editIdx] = node
+		// Deduplicate any other node sharing the same normalized host:port key.
+		dedup := make([]drop.DERPNode, 0, len(cur))
+		for i, item := range cur {
+			if i != editIdx && tunnel.DERPNodeKey(item) == key {
+				continue
+			}
+			dedup = append(dedup, item)
+		}
+		cur = dedup
+		if oldKey != key {
+			probes := a.setDERPProbeResults.Peek()
+			if _, exists := probes[oldKey]; exists {
+				nextProbes := make(map[string]tunnel.DERPProbeResult, len(probes))
+				for k, v := range probes {
+					if k != oldKey {
+						nextProbes[k] = v
+					}
+				}
+				a.setDERPProbeResults.Set(nextProbes)
+			}
+		}
+	} else {
+		replaced := false
+		for i := range cur {
+			if tunnel.DERPNodeKey(cur[i]) == key {
+				node.Disabled = cur[i].Disabled
+				cur[i] = node
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			cur = append(cur, node)
 		}
 	}
-	if !replaced {
-		cur = append(cur, node)
-	}
 	a.setDERPNodes.Set(cur)
-	a.derpFormName.Set("")
-	a.derpFormHost.Set("")
-	a.derpFormPort.Set("443")
-	a.derpFormSTUN.Set("3478")
-	a.derpFormInsecure.Set(false)
-	a.toast("已添加自建 DERP 节点，点击「保存配置」生效")
+	a.cancelEditCustomDERPNode()
+	if wasEditing {
+		a.toast("已更新自建 DERP 节点，点击「保存配置」生效")
+	} else {
+		a.toast("已添加自建 DERP 节点，点击「保存配置」生效")
+	}
 }
 
-func (a *agsyncApp) toggleCustomDERPNode(idx int) {
+func (a *driftApp) toggleCustomDERPNode(idx int) {
 	cur := append([]drop.DERPNode(nil), a.setDERPNodes.Peek()...)
 	if idx < 0 || idx >= len(cur) {
 		return
@@ -91,16 +157,22 @@ func (a *agsyncApp) toggleCustomDERPNode(idx int) {
 	a.setDERPNodes.Set(cur)
 }
 
-func (a *agsyncApp) removeCustomDERPNode(idx int) {
+func (a *driftApp) removeCustomDERPNode(idx int) {
 	cur := append([]drop.DERPNode(nil), a.setDERPNodes.Peek()...)
 	if idx < 0 || idx >= len(cur) {
 		return
 	}
 	cur = append(cur[:idx], cur[idx+1:]...)
 	a.setDERPNodes.Set(cur)
+	editIdx := a.derpFormEditIdx.Peek()
+	if editIdx == idx {
+		a.cancelEditCustomDERPNode()
+	} else if editIdx > idx {
+		a.derpFormEditIdx.Set(editIdx - 1)
+	}
 }
 
-func (a *agsyncApp) probeAllCustomDERPNodes() {
+func (a *driftApp) probeAllCustomDERPNodes() {
 	nodes := append([]drop.DERPNode(nil), a.setDERPNodes.Peek()...)
 	if len(nodes) == 0 {
 		a.toast("请先添加至少一台自建 DERP 节点")
@@ -130,7 +202,7 @@ func (a *agsyncApp) probeAllCustomDERPNodes() {
 	}()
 }
 
-func (a *agsyncApp) saveSettingsForm() {
+func (a *driftApp) saveSettingsForm() {
 	debounce, err := strconv.Atoi(strings.TrimSpace(a.setDebounceMs.Peek()))
 	if err != nil || debounce < 100 {
 		a.toastError("防抖毫秒数必须为 ≥ 100 的整数")
@@ -222,7 +294,7 @@ func (a *agsyncApp) saveSettingsForm() {
 	}
 }
 
-func (a *agsyncApp) copyNodeKey() {
+func (a *driftApp) copyNodeKey() {
 	a.writeClipboard(a.nodeKey)
 	a.appendLog("info", "Settings", "已复制本机 Node Public Key")
 	a.toast("已复制节点公钥")
@@ -239,14 +311,14 @@ func maskSecret(k string) string {
 	return k[:15] + "…" + k[len(k)-6:]
 }
 
-func (a *agsyncApp) mcpCommandPath() string {
+func (a *driftApp) mcpCommandPath() string {
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		return exe
 	}
 	return "drift"
 }
 
-func (a *agsyncApp) ensureMCPKey() (string, bool) {
+func (a *driftApp) ensureMCPKey() (string, bool) {
 	if k := strings.TrimSpace(a.cfg.MCP.APIKey); k != "" {
 		return k, true
 	}
@@ -265,7 +337,7 @@ func (a *agsyncApp) ensureMCPKey() (string, bool) {
 	return k, true
 }
 
-func (a *agsyncApp) rotateMCPKey() {
+func (a *driftApp) rotateMCPKey() {
 	k, err := config.GenerateMCPKey()
 	if err != nil {
 		a.toastError("重置 MCP 密钥失败: " + err.Error())
@@ -281,7 +353,7 @@ func (a *agsyncApp) rotateMCPKey() {
 	a.toast("已重置 MCP 密钥，请同步更新 AI 客户端配置")
 }
 
-func (a *agsyncApp) copyMCPKey() {
+func (a *driftApp) copyMCPKey() {
 	k, ok := a.ensureMCPKey()
 	if !ok {
 		return
@@ -291,7 +363,7 @@ func (a *agsyncApp) copyMCPKey() {
 	a.toast("已复制 MCP 密钥")
 }
 
-func (a *agsyncApp) copyMCPConfig() {
+func (a *driftApp) copyMCPConfig() {
 	k, ok := a.ensureMCPKey()
 	if !ok {
 		return

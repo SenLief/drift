@@ -265,10 +265,7 @@ func isSystemRemoteDir(name string) bool {
 func readRemoteSubMeta(ctx context.Context, root fs.Fs, subpath string) *syncer.ProjectMeta {
 	obj, err := root.NewObject(ctx, path.Join(subpath, syncer.MetaRelPath))
 	if err != nil {
-		obj, err = root.NewObject(ctx, path.Join(subpath, syncer.LegacyMetaRelPath))
-		if err != nil {
-			return nil
-		}
+		return nil
 	}
 	rc, err := obj.Open(ctx)
 	if err != nil {

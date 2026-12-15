@@ -186,7 +186,7 @@ func peersEqual(a, b []drop.PeerInfo) bool {
 	return true
 }
 
-type agsyncApp struct {
+type driftApp struct {
 	cfgPath string
 	cfg     *config.Config
 	nodeKey string
@@ -303,6 +303,7 @@ type agsyncApp struct {
 	derpFormPort          *ui.Signal[string]
 	derpFormSTUN          *ui.Signal[string]
 	derpFormInsecure      *ui.Signal[bool]
+	derpFormEditIdx       *ui.Signal[int]
 	mcpKeyMasked          *ui.Signal[string]
 
 	// Background lifecycle
@@ -346,7 +347,7 @@ type agsyncApp struct {
 	runOnMain          func(func())
 }
 
-func newApp(cfg *config.Config, cfgPath string) *agsyncApp {
+func newApp(cfg *config.Config, cfgPath string) *driftApp {
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
@@ -374,7 +375,7 @@ func newApp(cfg *config.Config, cfgPath string) *agsyncApp {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 
-	a := &agsyncApp{
+	a := &driftApp{
 		cfgPath: cfgPath,
 		cfg:     cfg,
 		nodeKey: nodeKey,
@@ -479,6 +480,7 @@ func newApp(cfg *config.Config, cfgPath string) *agsyncApp {
 		derpFormPort:          ui.NewSignal("443"),
 		derpFormSTUN:          ui.NewSignal("3478"),
 		derpFormInsecure:      ui.NewSignal(false),
+		derpFormEditIdx:       ui.NewSignal(-1),
 		mcpKeyMasked:          ui.NewSignal(maskSecret(cfg.MCP.APIKey)),
 
 		bgCtx:         bgCtx,
@@ -547,19 +549,19 @@ func defaultApplyTheme(mode int) {
 	}
 }
 
-func (a *agsyncApp) toast(msg string) {
+func (a *driftApp) toast(msg string) {
 	if a.uiCtx != nil {
 		a.uiCtx.Toast(msg)
 	}
 }
 
-func (a *agsyncApp) toastError(msg string) {
+func (a *driftApp) toastError(msg string) {
 	if a.uiCtx != nil {
 		a.uiCtx.AddToast(ui.Toast{ID: msg, Title: msg, Type: "error"})
 	}
 }
 
-func (a *agsyncApp) openFolder(dir string, createIfMissing bool) {
+func (a *driftApp) openFolder(dir string, createIfMissing bool) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		a.toastError("目录路径为空")
@@ -580,7 +582,7 @@ func (a *agsyncApp) openFolder(dir string, createIfMissing bool) {
 
 // openFileDialog invokes the native file/folder picker off the UI thread so macOS
 // modal sheets never stall or re-enter the active input event handler.
-func (a *agsyncApp) openFileDialog(opts mygo.OpenDialogOptions, onPicked func([]string), onErr func(error)) {
+func (a *driftApp) openFileDialog(opts mygo.OpenDialogOptions, onPicked func([]string), onErr func(error)) {
 	if opts.Parent == nil {
 		opts.Parent = a.win
 	}
@@ -610,7 +612,7 @@ func (a *agsyncApp) openFileDialog(opts mygo.OpenDialogOptions, onPicked func([]
 	}()
 }
 
-func (a *agsyncApp) appendLog(level, source, msg string) {
+func (a *driftApp) appendLog(level, source, msg string) {
 	cur := append([]logEntry(nil), a.logs.Peek()...)
 	entry := logEntry{
 		ID:     a.nextLogID,
@@ -628,7 +630,7 @@ func (a *agsyncApp) appendLog(level, source, msg string) {
 	a.status.Set(fmt.Sprintf("[%s] %s", source, msg))
 }
 
-func (a *agsyncApp) setProjectState(name string, st projectStatus) {
+func (a *driftApp) setProjectState(name string, st projectStatus) {
 	cur := maps.Clone(a.projStates.Peek())
 	if cur == nil {
 		cur = map[string]projectStatus{}
@@ -637,7 +639,7 @@ func (a *agsyncApp) setProjectState(name string, st projectStatus) {
 	a.projStates.Set(cur)
 }
 
-func (a *agsyncApp) updateProjectState(name string, fn func(*projectStatus)) {
+func (a *driftApp) updateProjectState(name string, fn func(*projectStatus)) {
 	cur := maps.Clone(a.projStates.Peek())
 	if cur == nil {
 		cur = map[string]projectStatus{}
@@ -648,7 +650,7 @@ func (a *agsyncApp) updateProjectState(name string, fn func(*projectStatus)) {
 	a.projStates.Set(cur)
 }
 
-func (a *agsyncApp) findLatestProject(name string) (config.ProjectConfig, bool) {
+func (a *driftApp) findLatestProject(name string) (config.ProjectConfig, bool) {
 	for _, p := range a.projects.Peek() {
 		if p.Name == name {
 			return p, true
@@ -657,7 +659,7 @@ func (a *agsyncApp) findLatestProject(name string) (config.ProjectConfig, bool) 
 	return config.ProjectConfig{}, false
 }
 
-func (a *agsyncApp) driveProjectCount() int {
+func (a *driftApp) driveProjectCount() int {
 	n := 0
 	for _, p := range a.projects.Get() {
 		if p.Mode == config.ModeDrive {
@@ -667,7 +669,7 @@ func (a *agsyncApp) driveProjectCount() int {
 	return n
 }
 
-func (a *agsyncApp) driveProjectCountPeek() int {
+func (a *driftApp) driveProjectCountPeek() int {
 	n := 0
 	for _, p := range a.projects.Peek() {
 		if p.Mode == config.ModeDrive {
@@ -677,7 +679,7 @@ func (a *agsyncApp) driveProjectCountPeek() int {
 	return n
 }
 
-func (a *agsyncApp) filteredProjects() []config.ProjectConfig {
+func (a *driftApp) filteredProjects() []config.ProjectConfig {
 	all := a.projects.Get()
 	mode := a.projFilterMode.Get()
 	q := strings.ToLower(strings.TrimSpace(a.projSearch.Get()))
@@ -697,7 +699,7 @@ func (a *agsyncApp) filteredProjects() []config.ProjectConfig {
 	return out
 }
 
-func (a *agsyncApp) filteredLogs() []logEntry {
+func (a *driftApp) filteredLogs() []logEntry {
 	all := a.logs.Get()
 	lvl := a.logFilter.Get()
 	q := strings.ToLower(strings.TrimSpace(a.logSearch.Get()))
@@ -725,7 +727,7 @@ func (a *agsyncApp) filteredLogs() []logEntry {
 	return out
 }
 
-func (a *agsyncApp) copyAllLogs() {
+func (a *driftApp) copyAllLogs() {
 	entries := a.logs.Peek()
 	var sb strings.Builder
 	for _, e := range entries {
@@ -735,7 +737,7 @@ func (a *agsyncApp) copyAllLogs() {
 	a.toast("已复制全部日志")
 }
 
-func (a *agsyncApp) startBackgroundServices() {
+func (a *driftApp) startBackgroundServices() {
 	// Automatically start the Sync Drive daemon whenever active (unpaused) Drive projects exist.
 	a.reconcileDriveDaemon()
 	// On-demand LocalSend-style discovery: no permanent background UDP polling loop.
@@ -745,7 +747,7 @@ func (a *agsyncApp) startBackgroundServices() {
 	}
 }
 
-func (a *agsyncApp) shutdownAll() {
+func (a *driftApp) shutdownAll() {
 	a.cancelDropSend()
 	a.syncMu.Lock()
 	for name, cancel := range a.syncCancels {

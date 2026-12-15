@@ -24,14 +24,14 @@ import (
 
 // --- Saved Remote Peers (Contacts Book) ---
 
-func (a *agsyncApp) openAddSavedPeer(prefillAddr string) {
+func (a *driftApp) openAddSavedPeer(prefillAddr string) {
 	a.peerFormName.Set("")
 	a.peerFormAddr.Set(strings.TrimSpace(prefillAddr))
 	a.peerFormErr.Set("")
 	a.peerModalOpen.Set(true)
 }
 
-func (a *agsyncApp) savePeerForm() {
+func (a *driftApp) savePeerForm() {
 	addr := config.NormalizeDropAddr(a.peerFormAddr.Peek())
 	if addr == "" {
 		a.peerFormErr.Set("请填写对方的 tailcat://tc... 或 http://... 地址")
@@ -70,7 +70,7 @@ func (a *agsyncApp) savePeerForm() {
 	a.probeSingleSavedPeer(addr, name)
 }
 
-func (a *agsyncApp) probeSingleSavedPeer(addr, name string) {
+func (a *driftApp) probeSingleSavedPeer(addr, name string) {
 	cfgCopy := *a.cfg
 	a.bgWG.Add(1)
 	go func() {
@@ -99,7 +99,7 @@ func (a *agsyncApp) probeSingleSavedPeer(addr, name string) {
 	}()
 }
 
-func (a *agsyncApp) deleteSavedPeer(addr string) {
+func (a *driftApp) deleteSavedPeer(addr string) {
 	cur := a.savedPeers.Peek()
 	next := make([]config.SavedPeer, 0, len(cur))
 	removedName := addr
@@ -127,7 +127,7 @@ func (a *agsyncApp) deleteSavedPeer(addr string) {
 	a.toast("已移除设备 " + removedName)
 }
 
-func (a *agsyncApp) toggleDropTarget(p unifiedDropPeer) {
+func (a *driftApp) toggleDropTarget(p unifiedDropPeer) {
 	if p.Unpaired {
 		a.toastError(fmt.Sprintf("「%s」已移除配对，请重新扫码配对", p.Name))
 		return
@@ -148,7 +148,7 @@ func (a *agsyncApp) toggleDropTarget(p unifiedDropPeer) {
 	a.selectedTargets.Set(sel)
 }
 
-func (a *agsyncApp) selectAllOnlineTargets() {
+func (a *driftApp) selectAllOnlineTargets() {
 	sel := make(map[string]bool)
 	for _, p := range a.unifiedDropPeersPeek() {
 		if p.Online {
@@ -158,11 +158,11 @@ func (a *agsyncApp) selectAllOnlineTargets() {
 	a.selectedTargets.Set(sel)
 }
 
-func (a *agsyncApp) clearSelectedTargets() {
+func (a *driftApp) clearSelectedTargets() {
 	a.selectedTargets.Set(map[string]bool{})
 }
 
-func (a *agsyncApp) toggleSelectAllOnlineTargets() {
+func (a *driftApp) toggleSelectAllOnlineTargets() {
 	online := 0
 	for _, p := range a.unifiedDropPeersPeek() {
 		if p.Online {
@@ -176,7 +176,7 @@ func (a *agsyncApp) toggleSelectAllOnlineTargets() {
 	}
 }
 
-func (a *agsyncApp) pruneOfflineSelections() {
+func (a *driftApp) pruneOfflineSelections() {
 	onlineSet := make(map[string]bool)
 	for _, p := range a.unifiedDropPeersPeek() {
 		if p.Online {
@@ -297,15 +297,15 @@ func buildUnifiedDropPeers(saved []config.SavedPeer, lanPeers []drop.PeerInfo, s
 	return out
 }
 
-func (a *agsyncApp) unifiedDropPeers() []unifiedDropPeer {
+func (a *driftApp) unifiedDropPeers() []unifiedDropPeer {
 	return buildUnifiedDropPeers(a.savedPeers.Get(), a.peers.Get(), a.peerStatus.Get())
 }
 
-func (a *agsyncApp) unifiedDropPeersPeek() []unifiedDropPeer {
+func (a *driftApp) unifiedDropPeersPeek() []unifiedDropPeer {
 	return buildUnifiedDropPeers(a.savedPeers.Peek(), a.peers.Peek(), a.peerStatus.Peek())
 }
 
-func (a *agsyncApp) selectedOnlineTargets() []unifiedDropPeer {
+func (a *driftApp) selectedOnlineTargets() []unifiedDropPeer {
 	sel := a.selectedTargets.Get()
 	all := a.unifiedDropPeers()
 	out := make([]unifiedDropPeer, 0, len(sel))
@@ -317,7 +317,7 @@ func (a *agsyncApp) selectedOnlineTargets() []unifiedDropPeer {
 	return out
 }
 
-func (a *agsyncApp) selectedOnlineTargetsPeek() []unifiedDropPeer {
+func (a *driftApp) selectedOnlineTargetsPeek() []unifiedDropPeer {
 	sel := a.selectedTargets.Peek()
 	all := a.unifiedDropPeersPeek()
 	out := make([]unifiedDropPeer, 0, len(sel))
@@ -329,7 +329,7 @@ func (a *agsyncApp) selectedOnlineTargetsPeek() []unifiedDropPeer {
 	return out
 }
 
-func (a *agsyncApp) onlineDropPeerCount() int {
+func (a *driftApp) onlineDropPeerCount() int {
 	n := 0
 	for _, p := range a.unifiedDropPeers() {
 		if p.Online {
@@ -339,7 +339,7 @@ func (a *agsyncApp) onlineDropPeerCount() int {
 	return n
 }
 
-func (a *agsyncApp) refreshDropPeers() {
+func (a *driftApp) refreshDropPeers() {
 	if a.dropScanning.Peek() {
 		return
 	}
@@ -521,7 +521,7 @@ func (a *agsyncApp) refreshDropPeers() {
 	}()
 }
 
-func (a *agsyncApp) addDropPaths(paths []string) {
+func (a *driftApp) addDropPaths(paths []string) {
 	if len(paths) == 0 {
 		return
 	}
@@ -562,7 +562,7 @@ func (a *agsyncApp) addDropPaths(paths []string) {
 	a.toast(fmt.Sprintf("已添加 %d 项到待发送列表（共 %d 项）", added, len(cur)))
 }
 
-func (a *agsyncApp) removeDropQueueItem(path string) {
+func (a *driftApp) removeDropQueueItem(path string) {
 	cur := a.dropQueue.Peek()
 	next := make([]pendingDropItem, 0, len(cur))
 	for _, it := range cur {
@@ -573,11 +573,11 @@ func (a *agsyncApp) removeDropQueueItem(path string) {
 	a.dropQueue.Set(next)
 }
 
-func (a *agsyncApp) clearDropQueue() {
+func (a *driftApp) clearDropQueue() {
 	a.dropQueue.Set([]pendingDropItem{})
 }
 
-func (a *agsyncApp) pickDropItems(directory bool) {
+func (a *driftApp) pickDropItems(directory bool) {
 	title := "添加要发送的文件（支持多选）"
 	if directory {
 		title = "添加要发送的文件夹"
@@ -598,7 +598,7 @@ func (a *agsyncApp) pickDropItems(directory bool) {
 	)
 }
 
-func (a *agsyncApp) sendDropQueue(explicitURL, explicitLabel string) {
+func (a *driftApp) sendDropQueue(explicitURL, explicitLabel string) {
 	items := a.dropQueue.Peek()
 	if len(items) == 0 {
 		a.toastError("请先添加要发送的文件或文件夹")
@@ -611,7 +611,7 @@ func (a *agsyncApp) sendDropQueue(explicitURL, explicitLabel string) {
 	a.sendPathsToTargets(paths, a.resolveTargetsOrFallback(explicitURL, explicitLabel))
 }
 
-func (a *agsyncApp) sendToPeer(p unifiedDropPeer) {
+func (a *driftApp) sendToPeer(p unifiedDropPeer) {
 	if !p.Online {
 		a.toastError(fmt.Sprintf("「%s」当前离线，无法发送", p.Name))
 		return
@@ -623,7 +623,7 @@ func (a *agsyncApp) sendToPeer(p unifiedDropPeer) {
 	a.sendDropQueue(p.Addr, p.Name)
 }
 
-func (a *agsyncApp) togglePauseDropSend() {
+func (a *driftApp) togglePauseDropSend() {
 	a.dropSendMu.Lock()
 	pc := a.dropSendPause
 	a.dropSendMu.Unlock()
@@ -643,7 +643,7 @@ func (a *agsyncApp) togglePauseDropSend() {
 	}
 }
 
-func (a *agsyncApp) cancelDropSend() {
+func (a *driftApp) cancelDropSend() {
 	a.dropSendMu.Lock()
 	cancel := a.dropSendCancel
 	pc := a.dropSendPause
@@ -678,14 +678,14 @@ func fanOutDropTargets(ctx context.Context, targets []unifiedDropPeer, fn func(t
 	)
 }
 
-func (a *agsyncApp) resolveTargetsOrFallback(explicitURL, explicitLabel string) []unifiedDropPeer {
+func (a *driftApp) resolveTargetsOrFallback(explicitURL, explicitLabel string) []unifiedDropPeer {
 	if explicitURL != "" {
 		return []unifiedDropPeer{{Addr: explicitURL, Name: explicitLabel, Online: true}}
 	}
 	return a.selectedOnlineTargetsPeek()
 }
 
-func (a *agsyncApp) sendPathsToTargets(paths []string, targets []unifiedDropPeer) {
+func (a *driftApp) sendPathsToTargets(paths []string, targets []unifiedDropPeer) {
 	if len(paths) == 0 {
 		return
 	}
@@ -848,7 +848,7 @@ func (a *agsyncApp) sendPathsToTargets(paths []string, targets []unifiedDropPeer
 	}()
 }
 
-func (a *agsyncApp) markPeerUnpaired(addr string) {
+func (a *driftApp) markPeerUnpaired(addr string) {
 	next := maps.Clone(a.peerStatus.Peek())
 	if next == nil {
 		next = make(map[string]peerPresence, 1)
@@ -858,7 +858,7 @@ func (a *agsyncApp) markPeerUnpaired(addr string) {
 	a.pruneOfflineSelections()
 }
 
-func (a *agsyncApp) applyPeerCheckOutcome(primary string, out droptransport.PeerCheckOutcome) {
+func (a *driftApp) applyPeerCheckOutcome(primary string, out droptransport.PeerCheckOutcome) {
 	if primary == "" {
 		return
 	}
@@ -877,7 +877,7 @@ func (a *agsyncApp) applyPeerCheckOutcome(primary string, out droptransport.Peer
 	a.peerStatus.Set(next)
 }
 
-func (a *agsyncApp) appendDropHistory(item dropHistoryItem) {
+func (a *driftApp) appendDropHistory(item dropHistoryItem) {
 	if item.Time == "" {
 		item.Time = time.Now().Format("15:04:05")
 	}
@@ -894,12 +894,12 @@ func (a *agsyncApp) appendDropHistory(item dropHistoryItem) {
 	a.dropHistory.Set(cur)
 }
 
-func (a *agsyncApp) clearDropHistory() {
+func (a *driftApp) clearDropHistory() {
 	a.dropHistory.Set([]dropHistoryItem{})
 	a.toast("已清空传输历史")
 }
 
-func (a *agsyncApp) pasteClipboardToDropText() {
+func (a *driftApp) pasteClipboardToDropText() {
 	txt := a.readClipboard()
 	if strings.TrimSpace(txt) == "" {
 		a.toast("剪贴板暂无文本")
@@ -908,7 +908,7 @@ func (a *agsyncApp) pasteClipboardToDropText() {
 	a.dropTextInput.Set(txt)
 }
 
-func (a *agsyncApp) copyDropText(txt string) {
+func (a *driftApp) copyDropText(txt string) {
 	if txt == "" {
 		return
 	}
@@ -916,11 +916,11 @@ func (a *agsyncApp) copyDropText(txt string) {
 	a.toast("已复制到剪贴板")
 }
 
-func (a *agsyncApp) sendDropText(text, explicitURL, explicitLabel string) {
+func (a *driftApp) sendDropText(text, explicitURL, explicitLabel string) {
 	a.sendDropTextToTargets(text, a.resolveTargetsOrFallback(explicitURL, explicitLabel))
 }
 
-func (a *agsyncApp) sendDropTextToTargets(text string, targets []unifiedDropPeer) {
+func (a *driftApp) sendDropTextToTargets(text string, targets []unifiedDropPeer) {
 	if strings.TrimSpace(text) == "" {
 		a.toastError("请输入要发送的文本内容")
 		return

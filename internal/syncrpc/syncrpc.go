@@ -415,11 +415,11 @@ type dirDevIno struct {
 	ok  bool
 }
 
-// isInternalPrunedDir prunes ONLY deterministic internal metadata directories
-// at the project root (.drift and .agsync). All user-facing filtering (.git,
+// isInternalPrunedDir prunes ONLY the deterministic internal metadata directory
+// at the project root (.drift). All user-facing filtering (.git,
 // .gitignore, .driftignore, extra_ignores) stays on the client via BuildFilter.
 func isInternalPrunedDir(relPath string) bool {
-	return relPath == ".drift" || relPath == ".agsync"
+	return relPath == ".drift"
 }
 
 func walkRootManifest(ctx context.Context, scanRoot *os.Root, emit func(ManifestEntry) error, onUnknownDir func(string)) error {

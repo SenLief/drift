@@ -80,7 +80,7 @@ func TestTailcatSSHHandlerWithRcloneSFTP(t *testing.T) {
 	rfs, err := syncer.OpenSFTPFs(ctx, syncer.SFTPTarget{
 		RemoteName: "remote",
 		HostPort:   fwd.Addr(),
-		User:       "agsync",
+		User:       "drift",
 		RemotePath: "demo",
 	})
 	if err != nil {
@@ -132,8 +132,8 @@ func TestDiscoverRemoteProjects(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	dataDir := filepath.Join(tmp, "data")
-	_ = os.MkdirAll(filepath.Join(dataDir, "alpha", ".agsync"), 0o755)
-	_ = os.WriteFile(filepath.Join(dataDir, "alpha", ".agsync", "meta.json"),
+	_ = os.MkdirAll(filepath.Join(dataDir, "alpha", ".drift"), 0o755)
+	_ = os.WriteFile(filepath.Join(dataDir, "alpha", ".drift", "meta.json"),
 		[]byte(`{"revision":3,"last_device":"mac-b","updated_at":"2026-12-09T20:00:00Z"}`), 0o644)
 	_ = os.MkdirAll(filepath.Join(dataDir, "beta"), 0o755)
 	_ = os.MkdirAll(filepath.Join(dataDir, "_snapshots", "alpha"), 0o755)

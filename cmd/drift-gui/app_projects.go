@@ -18,7 +18,7 @@ import (
 
 // --- Project CRUD ---
 
-func (a *agsyncApp) openAddProject() {
+func (a *driftApp) openAddProject() {
 	a.editingOrigName = ""
 	a.formName.Set("")
 	a.formLocalPath.Set("")
@@ -31,7 +31,7 @@ func (a *agsyncApp) openAddProject() {
 	a.projectModalOpen.Set(true)
 }
 
-func (a *agsyncApp) discoverRemoteProjects() {
+func (a *driftApp) discoverRemoteProjects() {
 	if a.remoteDiscovering.Peek() {
 		return
 	}
@@ -64,7 +64,7 @@ func (a *agsyncApp) discoverRemoteProjects() {
 	}()
 }
 
-func (a *agsyncApp) selectRemoteProject(rp remote.RemoteProjectInfo) {
+func (a *driftApp) selectRemoteProject(rp remote.RemoteProjectInfo) {
 	a.formRemotePath.Set(rp.Subpath)
 	if strings.TrimSpace(a.formName.Peek()) == "" {
 		a.formName.Set(rp.Subpath)
@@ -72,7 +72,7 @@ func (a *agsyncApp) selectRemoteProject(rp remote.RemoteProjectInfo) {
 	a.toast("已关联远端项目: " + rp.Subpath)
 }
 
-func (a *agsyncApp) hasLocalProjectSubpath(subpath string) bool {
+func (a *driftApp) hasLocalProjectSubpath(subpath string) bool {
 	for _, p := range a.projects.Get() {
 		if p.RemoteSubpath == subpath {
 			return true
@@ -81,7 +81,7 @@ func (a *agsyncApp) hasLocalProjectSubpath(subpath string) bool {
 	return false
 }
 
-func (a *agsyncApp) openEditProjectByName(name string) {
+func (a *driftApp) openEditProjectByName(name string) {
 	p, ok := a.findLatestProject(name)
 	if !ok {
 		return
@@ -101,7 +101,7 @@ func (a *agsyncApp) openEditProjectByName(name string) {
 	a.projectModalOpen.Set(true)
 }
 
-func (a *agsyncApp) pickProjectDir() {
+func (a *driftApp) pickProjectDir() {
 	a.openFileDialog(
 		mygo.OpenDialogOptions{Title: "选择项目本地目录", Directory: true},
 		func(paths []string) {
@@ -119,7 +119,7 @@ func (a *agsyncApp) pickProjectDir() {
 	)
 }
 
-func (a *agsyncApp) saveProjectForm() {
+func (a *driftApp) saveProjectForm() {
 	name := strings.TrimSpace(a.formName.Peek())
 	localPath := strings.TrimSpace(a.formLocalPath.Peek())
 	remotePath := strings.TrimSpace(a.formRemotePath.Peek())
@@ -191,7 +191,7 @@ func (a *agsyncApp) saveProjectForm() {
 	}
 }
 
-func (a *agsyncApp) toggleProjectDrivePause(name string) {
+func (a *driftApp) toggleProjectDrivePause(name string) {
 	projs := append([]config.ProjectConfig(nil), a.projects.Peek()...)
 	idx := -1
 	for i := range projs {
@@ -226,12 +226,12 @@ func (a *agsyncApp) toggleProjectDrivePause(name string) {
 	a.reconcileDriveDaemon()
 }
 
-func (a *agsyncApp) requestDeleteProject(name string) {
+func (a *driftApp) requestDeleteProject(name string) {
 	a.pendingDeleteName.Set(name)
 	a.deleteConfirmOpen.Set(true)
 }
 
-func (a *agsyncApp) confirmDeleteProject() {
+func (a *driftApp) confirmDeleteProject() {
 	target := a.pendingDeleteName.Peek()
 	a.deleteConfirmOpen.Set(false)
 	if target == "" {
@@ -267,12 +267,12 @@ func (a *agsyncApp) confirmDeleteProject() {
 
 // --- Real Sync (with Progress, Multi-Thread, Pause & Resume) ---
 
-func (a *agsyncApp) requestForcePush(name string) {
+func (a *driftApp) requestForcePush(name string) {
 	a.pendingForceName.Set(name)
 	a.forceConfirmOpen.Set(true)
 }
 
-func (a *agsyncApp) pauseSync(name string) {
+func (a *driftApp) pauseSync(name string) {
 	a.syncMu.Lock()
 	cancel := a.syncCancels[name]
 	if cancel != nil {
@@ -284,7 +284,7 @@ func (a *agsyncApp) pauseSync(name string) {
 	}
 }
 
-func (a *agsyncApp) resumeSync(name string) {
+func (a *driftApp) resumeSync(name string) {
 	st := a.projStates.Peek()[name]
 	if !st.Paused || st.Action == "" {
 		return
@@ -292,7 +292,7 @@ func (a *agsyncApp) resumeSync(name string) {
 	a.runSyncByName(name, st.Action, st.Force)
 }
 
-func (a *agsyncApp) cancelSync(name string) {
+func (a *driftApp) cancelSync(name string) {
 	a.syncMu.Lock()
 	a.syncPausedReq[name] = false
 	cancel := a.syncCancels[name]
@@ -310,7 +310,7 @@ func (a *agsyncApp) cancelSync(name string) {
 	}
 }
 
-func (a *agsyncApp) runSyncByName(name, action string, force bool) {
+func (a *driftApp) runSyncByName(name, action string, force bool) {
 	proj, ok := a.findLatestProject(name)
 	if !ok {
 		return
@@ -318,7 +318,7 @@ func (a *agsyncApp) runSyncByName(name, action string, force bool) {
 	a.runSyncAction(proj, action, force)
 }
 
-func (a *agsyncApp) runSyncAction(proj config.ProjectConfig, action string, force bool) {
+func (a *driftApp) runSyncAction(proj config.ProjectConfig, action string, force bool) {
 	if latest, ok := a.findLatestProject(proj.Name); ok {
 		proj = latest
 	}
@@ -520,7 +520,7 @@ func (a *agsyncApp) runSyncAction(proj config.ProjectConfig, action string, forc
 	}()
 }
 
-func (a *agsyncApp) activeDriveCount() int {
+func (a *driftApp) activeDriveCount() int {
 	n := 0
 	for _, p := range a.projects.Get() {
 		if p.Mode == config.ModeDrive && !p.Paused {
@@ -530,7 +530,7 @@ func (a *agsyncApp) activeDriveCount() int {
 	return n
 }
 
-func (a *agsyncApp) activeDriveProjectsPeek() []config.ProjectConfig {
+func (a *driftApp) activeDriveProjectsPeek() []config.ProjectConfig {
 	var out []config.ProjectConfig
 	for _, p := range a.projects.Peek() {
 		if p.Mode == config.ModeDrive && !p.Paused {
@@ -547,7 +547,7 @@ func driveWorkerSig(cfg *config.Config, p config.ProjectConfig) string {
 		cfg.Drive.Checkers, cfg.Drive.MultiThreadStreams, p.IgnoreGit, strings.Join(p.ExtraIgnores, ","))
 }
 
-func (a *agsyncApp) spawnDriveWorkerLocked(cfgCopy config.Config, proj config.ProjectConfig, sig string) {
+func (a *driftApp) spawnDriveWorkerLocked(cfgCopy config.Config, proj config.ProjectConfig, sig string) {
 	wctx, cancel := context.WithCancel(a.bgCtx)
 	a.driveWorkers[proj.Name] = &driveWorker{sig: sig, cancel: cancel}
 	a.daemonWG.Add(1)
@@ -639,7 +639,7 @@ func (a *agsyncApp) spawnDriveWorkerLocked(cfgCopy config.Config, proj config.Pr
 
 // reconcileDriveDaemon incrementally reconciles per-project Drive workers so pausing,
 // resuming, editing, adding, or removing one project never disconnects other live projects.
-func (a *agsyncApp) reconcileDriveDaemon() {
+func (a *driftApp) reconcileDriveDaemon() {
 	active := a.activeDriveProjectsPeek()
 	cfgCopy := *a.cfg
 	desired := make(map[string]config.ProjectConfig, len(active))
@@ -685,7 +685,7 @@ func (a *agsyncApp) reconcileDriveDaemon() {
 	}
 }
 
-func (a *agsyncApp) toggleDriveDaemon() {
+func (a *driftApp) toggleDriveDaemon() {
 	if a.daemonRunning.Peek() {
 		a.stopDriveDaemon()
 		return
@@ -705,7 +705,7 @@ func (a *agsyncApp) toggleDriveDaemon() {
 	a.toast("自动同步盘已启动")
 }
 
-func (a *agsyncApp) stopDriveDaemon() {
+func (a *driftApp) stopDriveDaemon() {
 	a.daemonMu.Lock()
 	toCancel := make([]context.CancelFunc, 0, len(a.driveWorkers))
 	for name, w := range a.driveWorkers {

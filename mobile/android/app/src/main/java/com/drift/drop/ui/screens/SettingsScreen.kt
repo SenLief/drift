@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.QrCodeScanner
@@ -91,7 +92,8 @@ fun SettingsScreen(
     var showAdvanced by remember { mutableStateOf(false) }
     var showLogs by remember { mutableStateOf(false) }
     var showAddPeerDialog by remember { mutableStateOf(false) }
-    var showAddDerpDialog by remember { mutableStateOf(false) }
+    var showDerpDialog by remember { mutableStateOf(false) }
+    var editingDerpIndex by remember { mutableStateOf<Int?>(null) }
     var showQrScanner by remember { mutableStateOf(false) }
 
     val commitSettings = {
@@ -392,6 +394,14 @@ fun SettingsScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
+                            IconButton(
+                                onClick = {
+                                    editingDerpIndex = idx
+                                    showDerpDialog = true
+                                },
+                            ) {
+                                Icon(Icons.Outlined.Edit, contentDescription = "编辑 DERP 节点")
+                            }
                             TextButton(
                                 onClick = {
                                     val updated = settings.customDerpNodes.toMutableList()
@@ -414,7 +424,10 @@ fun SettingsScreen(
                 }
 
                 OutlinedButton(
-                    onClick = { showAddDerpDialog = true },
+                    onClick = {
+                        editingDerpIndex = null
+                        showDerpDialog = true
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -564,15 +577,25 @@ fun SettingsScreen(
         }
     }
 
-    if (showAddDerpDialog) {
-        var nameInput by remember { mutableStateOf("") }
-        var hostInput by remember { mutableStateOf("") }
-        var portInput by remember { mutableStateOf("443") }
-        var stunInput by remember { mutableStateOf("3478") }
-        var insecureTls by remember { mutableStateOf(false) }
+    if (showDerpDialog) {
+        val editIdx = editingDerpIndex
+        val editingNode = editIdx?.let { settings.customDerpNodes.getOrNull(it) }
+        val isEditing = editingNode != null
+        var nameInput by remember(editIdx, showDerpDialog) { mutableStateOf(editingNode?.name.orEmpty()) }
+        var hostInput by remember(editIdx, showDerpDialog) { mutableStateOf(editingNode?.host.orEmpty()) }
+        var portInput by remember(editIdx, showDerpDialog) {
+            mutableStateOf((editingNode?.derpPort?.takeIf { it in 1..65535 } ?: 443).toString())
+        }
+        var stunInput by remember(editIdx, showDerpDialog) {
+            mutableStateOf((editingNode?.stunPort?.takeIf { it != 0 } ?: 3478).toString())
+        }
+        var insecureTls by remember(editIdx, showDerpDialog) { mutableStateOf(editingNode?.insecureForTests ?: false) }
         AlertDialog(
-            onDismissRequest = { showAddDerpDialog = false },
-            title = { Text("添加自建 DERP 节点") },
+            onDismissRequest = {
+                showDerpDialog = false
+                editingDerpIndex = null
+            },
+            title = { Text(if (isEditing) "编辑自建 DERP 节点" else "添加自建 DERP 节点") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
@@ -599,7 +622,9 @@ fun SettingsScreen(
                         )
                         OutlinedTextField(
                             value = stunInput,
-                            onValueChange = { stunInput = it.filter(Char::isDigit) },
+                            onValueChange = { raw ->
+                                stunInput = raw.filterIndexed { i, c -> c.isDigit() || (i == 0 && c == '-') }
+                            },
                             label = { Text("STUN 端口") },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
@@ -627,23 +652,57 @@ fun SettingsScreen(
                             onShowToast("请输入主机名或 IP")
                             return@Button
                         }
-                        val node = CustomDerpNodeDto(
-                            name = nameInput.trim(),
-                            host = host,
-                            derpPort = portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 443,
-                            stunPort = stunInput.toIntOrNull()?.coerceIn(1, 65535) ?: 3478,
-                            insecureForTests = insecureTls,
-                        )
-                        val updated = settings.customDerpNodes.filterNot { it.key() == node.key() } + node
+                        val parsedStun = stunInput.toIntOrNull()?.let { p ->
+                            if (p == 0 || p !in -1..65535) 3478 else p
+                        } ?: 3478
+                        val nextPort = portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 443
+                        val node = if (editingNode != null) {
+                            val nextKey = "${host.lowercase()}:$nextPort"
+                            editingNode.copy(
+                                name = nameInput.trim(),
+                                host = host,
+                                derpPort = nextPort,
+                                stunPort = parsedStun,
+                                ipv4 = if (editingNode.key() == nextKey) editingNode.ipv4 else "",
+                                insecureForTests = insecureTls,
+                            )
+                        } else {
+                            CustomDerpNodeDto(
+                                name = nameInput.trim(),
+                                host = host,
+                                derpPort = nextPort,
+                                stunPort = parsedStun,
+                                insecureForTests = insecureTls,
+                            )
+                        }
+                        val updated = if (editingNode != null && editIdx != null) {
+                            settings.customDerpNodes.mapIndexedNotNull { idx, item ->
+                                when {
+                                    idx == editIdx -> node
+                                    item.key() == node.key() -> null
+                                    else -> item
+                                }
+                            }
+                        } else {
+                            val existing = settings.customDerpNodes.firstOrNull { it.key() == node.key() }
+                            val merged = if (existing != null) node.copy(disabled = existing.disabled) else node
+                            settings.customDerpNodes.filterNot { it.key() == merged.key() } + merged
+                        }
                         repo.saveSettings(settings.copy(customDerpNodes = updated))
-                        showAddDerpDialog = false
+                        showDerpDialog = false
+                        editingDerpIndex = null
                     },
                 ) {
-                    Text("添加")
+                    Text(if (isEditing) "保存" else "添加")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showAddDerpDialog = false }) {
+                TextButton(
+                    onClick = {
+                        showDerpDialog = false
+                        editingDerpIndex = null
+                    },
+                ) {
                     Text("取消")
                 }
             },

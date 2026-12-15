@@ -78,7 +78,7 @@ func main() {
 	}
 
 	// Keep GUI launches quiet unless DRIFT_DEBUG=1 is explicitly set.
-	if os.Getenv("DRIFT_DEBUG") == "" && os.Getenv("AGSYNC_DEBUG") == "" {
+	if os.Getenv("DRIFT_DEBUG") == "" {
 		log.SetOutput(io.Discard)
 	}
 	cfgPath := config.DefaultConfigPath()

@@ -24,8 +24,7 @@ import (
 )
 
 const (
-	DriveStateRelPath       = ".drift/state.json"
-	legacyDriveStateRelPath = ".agsync/state.json"
+	DriveStateRelPath = ".drift/state.json"
 
 	DefaultMaxDeleteRatio    = 0.30
 	DefaultMaxDeleteCount    = 50
@@ -76,10 +75,7 @@ func LoadDriveState(localRoot string) (*DriveState, error) {
 	p := filepath.Join(localRoot, DriveStateRelPath)
 	b, err := os.ReadFile(p)
 	if errors.Is(err, os.ErrNotExist) {
-		b, err = os.ReadFile(filepath.Join(localRoot, legacyDriveStateRelPath))
-		if errors.Is(err, os.ErrNotExist) {
-			return &DriveState{Files: map[string]FileSig{}}, nil
-		}
+		return &DriveState{Files: map[string]FileSig{}}, nil
 	}
 	if err != nil {
 		return nil, err

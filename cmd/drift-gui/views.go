@@ -14,7 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func (a *agsyncApp) view() {
+func (a *driftApp) view() {
 	a.uiCtx = ui.Current()
 
 	// Keyboard shortcuts: Cmd+1..5 switch pages, Cmd+N new project, Cmd+, settings.
@@ -101,7 +101,7 @@ func (a *agsyncApp) view() {
 	a.confirmDialogs()
 }
 
-func (a *agsyncApp) sidebar() {
+func (a *driftApp) sidebar() {
 	ui.Column().Style(sidebarPane).Children(func() {
 		ui.Row().Style(brandRow).Children(func() {
 			ui.Image(brandLogo).Style(brandMark)
@@ -169,7 +169,7 @@ func (a *agsyncApp) sidebar() {
 	})
 }
 
-func (a *agsyncApp) footer() {
+func (a *driftApp) footer() {
 	ui.Row().Style(footerBar).Children(func() {
 		ui.Text(func() string { return "状态: " + a.status.Get() }).Style(footerText, growFlex)
 		ui.Text("版本: " + version.Display()).Style(footerText)
@@ -179,7 +179,7 @@ func (a *agsyncApp) footer() {
 
 // --- 1. Overview Page ---
 
-func (a *agsyncApp) overviewPage() {
+func (a *driftApp) overviewPage() {
 	ui.Row().Style(headerRow).Children(func() {
 		ui.Column().Style(growCol).Children(func() {
 			ui.Text("概览").Style(pageTitleStyle)
@@ -304,7 +304,7 @@ func (a *agsyncApp) overviewPage() {
 
 // --- 2. Projects & Sync Drive Page ---
 
-func (a *agsyncApp) projectsPage() {
+func (a *driftApp) projectsPage() {
 	ui.Row().Style(headerRow).Children(func() {
 		ui.Column().Style(growCol).Children(func() {
 			ui.Text("同步项目与自动同步盘").Style(pageTitleStyle)
@@ -339,7 +339,7 @@ func (a *agsyncApp) projectsPage() {
 	})
 }
 
-func (a *agsyncApp) projectCard(proj config.ProjectConfig) {
+func (a *driftApp) projectCard(proj config.ProjectConfig) {
 	isDrive := proj.Mode == config.ModeDrive
 	ui.Column().Style(cardStyle).Children(func() {
 		ui.Row().Style(headerRow).Children(func() {
@@ -488,7 +488,7 @@ func (a *agsyncApp) projectCard(proj config.ProjectConfig) {
 
 // --- 3. Drop Workbench Page ---
 
-func (a *agsyncApp) dropPage() {
+func (a *driftApp) dropPage() {
 	ui.Row().Style(headerRow).Children(func() {
 		ui.Column().Style(growCol).Children(func() {
 			ui.Text("极速快传").Style(pageTitleStyle)
@@ -966,7 +966,7 @@ func renderLogRow(e logEntry) {
 	})
 }
 
-func (a *agsyncApp) logsPage() {
+func (a *driftApp) logsPage() {
 	ui.Row().Style(headerRow).Children(func() {
 		ui.Column().Style(growCol).Children(func() {
 			ui.Text("活动日志").Style(pageTitleStyle)
@@ -1004,7 +1004,7 @@ func formFieldRow(label string, control func()) {
 	})
 }
 
-func (a *agsyncApp) settingsPage() {
+func (a *driftApp) settingsPage() {
 	ui.Row().Style(headerRow).Children(func() {
 		ui.Column().Style(growCol).Children(func() {
 			ui.Text("偏好设置").Style(pageTitleStyle)
@@ -1020,7 +1020,7 @@ func (a *agsyncApp) settingsPage() {
 	ui.Column().Style(cardStyle).Children(func() {
 		ui.Text("外观与设备身份").Style(sectionTitle)
 		formFieldRow("当前版本", func() {
-			ui.Text("Drift " + version.Full()).Style(monoSmall, growFlex)
+			ui.Text("Drift "+version.Full()).Style(monoSmall, growFlex)
 		})
 		formFieldRow("界面主题", func() {
 			ui.Segmented(a.themeMode, "跟随系统", "浅色", "深色")
@@ -1132,6 +1132,7 @@ func (a *agsyncApp) settingsPage() {
 		ui.Dynamic(func() {
 			nodes := a.setDERPNodes.Get()
 			probes := a.setDERPProbeResults.Get()
+			editingIdx := a.derpFormEditIdx.Get()
 			if len(nodes) == 0 {
 				ui.Text("暂未配置自建 DERP 节点；可添加多台独立 DERP 实现自动测速选优与容灾切换。").Style(mutedText)
 				return
@@ -1140,6 +1141,7 @@ func (a *agsyncApp) settingsPage() {
 				for i, n := range nodes {
 					idx := i
 					node := n
+					isEditing := editingIdx == idx
 					key := tunnel.DERPNodeKey(node)
 					pr, hasProbe := probes[key]
 					title := node.Name
@@ -1159,7 +1161,9 @@ func (a *agsyncApp) settingsPage() {
 						sub += " · 跳过TLS校验"
 					}
 					statusText := "已启用"
-					if node.Disabled {
+					if isEditing {
+						statusText = "编辑中"
+					} else if node.Disabled {
 						statusText = "已停用"
 					} else if hasProbe {
 						if pr.OK {
@@ -1168,19 +1172,24 @@ func (a *agsyncApp) settingsPage() {
 							statusText = "不可达"
 						}
 					}
+					borderColor := s.Palette.Border
+					if isEditing {
+						borderColor = pillBlueFg
+					}
 					ui.Row().Style(s.Of(
 						s.Align(s.Center),
 						s.Gap(10),
 						s.Padding(8, 10),
 						s.Radius(8),
 						s.BorderWidth(1),
-						s.BorderColor(s.Palette.Border),
+						s.BorderColor(borderColor),
 					)).Children(func() {
 						ui.Column().Style(growCol).Children(func() {
 							ui.Text(title).Style(bodyText)
 							ui.Text(sub).Style(monoSmall)
 						})
 						ui.Text(statusText).Style(mutedText)
+						ui.Button("编辑").OnClick(func() { a.startEditCustomDERPNode(idx) })
 						toggleLabel := "停用"
 						if node.Disabled {
 							toggleLabel = "启用"
@@ -1197,10 +1206,18 @@ func (a *agsyncApp) settingsPage() {
 			ui.TextInput(a.derpFormHost).Placeholder("主机名或 IP（如 derp.example.com）").Style(growFlex)
 			ui.TextInput(a.derpFormPort).Placeholder("443").Style(s.Width(72))
 			ui.TextInput(a.derpFormSTUN).Placeholder("3478").Style(s.Width(72))
-			ui.Button("+ 添加节点").OnClick(a.addCustomDERPNode)
+			ui.Button(func() string {
+				if a.derpFormEditIdx.Get() >= 0 {
+					return "保存节点"
+				}
+				return "+ 添加节点"
+			}).OnClick(a.addCustomDERPNode)
+			ui.Show(func() bool { return a.derpFormEditIdx.Get() >= 0 }, func() {
+				ui.Button("取消").OnClick(a.cancelEditCustomDERPNode)
+			})
 		})
 		formFieldRow("自签证书选项", func() {
-			ui.Switch(a.derpFormInsecure, "新增节点跳过 TLS 证书校验（仅自签证书使用）")
+			ui.Switch(a.derpFormInsecure, "跳过 TLS 证书校验（仅自签证书使用）")
 		})
 	})
 
@@ -1244,7 +1261,7 @@ func (a *agsyncApp) settingsPage() {
 
 // --- Modals & Confirmation Dialogs ---
 
-func (a *agsyncApp) projectModal() {
+func (a *driftApp) projectModal() {
 	ui.Dialog(a.projectModalOpen, func(panel ui.Element) {
 		panel.Style(modalPanel)
 		ui.Text(func() string {
@@ -1320,7 +1337,7 @@ func (a *agsyncApp) projectModal() {
 	})
 }
 
-func (a *agsyncApp) savedPeerModal() {
+func (a *driftApp) savedPeerModal() {
 	ui.Dialog(a.peerModalOpen, func(panel ui.Element) {
 		panel.Style(modalPanel)
 		ui.Text("添加常用跨网设备").Style(modalTitle)
@@ -1343,7 +1360,7 @@ func (a *agsyncApp) savedPeerModal() {
 	})
 }
 
-func (a *agsyncApp) dropQRModal() {
+func (a *driftApp) dropQRModal() {
 	ui.Dialog(a.qrModalOpen, func(panel ui.Element) {
 		panel.Style(s.Of(s.Width(420), s.Gap(14), s.Align(s.Center)))
 		ui.Text(func() string { return a.qrModalTitle.Get() }).Style(modalTitle)
@@ -1372,7 +1389,7 @@ func (a *agsyncApp) dropQRModal() {
 	})
 }
 
-func (a *agsyncApp) confirmDialogs() {
+func (a *driftApp) confirmDialogs() {
 	ui.AlertDialog(
 		a.deleteConfirmOpen,
 		func() string { return fmt.Sprintf("移除项目「%s」？", a.pendingDeleteName.Get()) },
