@@ -6,7 +6,7 @@ import "strings"
 // It can be overridden at build time via:
 //
 //	-ldflags "-X github.com/drift/drift/internal/version.Version=v0.0.4"
-var Version = "v0.1.0"
+var Version = "v0.1.1"
 
 // Commit is an optional short git commit hash injected at build time.
 var Commit = ""
