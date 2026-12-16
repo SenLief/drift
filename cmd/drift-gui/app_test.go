@@ -11,11 +11,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/drift/drift/internal/config"
 	"github.com/drift/drift/internal/drop"
+	"github.com/drift/drift/internal/droptransport"
 	"github.com/drift/drift/internal/tunnel"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -968,5 +970,102 @@ func TestCustomDERPNodeEditAndCancel(t *testing.T) {
 	app.removeCustomDERPNode(0)
 	if app.derpFormEditIdx.Peek() != -1 || app.derpFormHost.Peek() != "" {
 		t.Fatalf("expected edit canceled when removing edited node, got idx=%d host=%q", app.derpFormEditIdx.Peek(), app.derpFormHost.Peek())
+	}
+}
+
+func TestSendToPeerPairedUsesLANFastPath(t *testing.T) {
+	tmp := t.TempDir()
+	recvDir := filepath.Join(tmp, "peer-recv")
+	if err := os.MkdirAll(recvDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	const tok = "pair-lan-fastpath-token"
+	var checkHit, offerHit atomic.Bool
+	rec := drop.NewReceiver(recvDir, func(o drop.OfferRequest) bool {
+		offerHit.Store(true)
+		return true
+	})
+	rec.OnPairCheck = func(req drop.PairCheckRequest) drop.PairCheckResponse {
+		checkHit.Store(true)
+		if req.PairToken != tok {
+			return drop.PairCheckResponse{Valid: false, Reason: "unpaired"}
+		}
+		return drop.PairCheckResponse{
+			Valid:      true,
+			DeviceName: "MyPhone",
+			LANURL:     "http://" + ln.Addr().String(),
+			TailcatURL: "tailcat://tcFakeUnreachablePeer999",
+		}
+	}
+	go rec.Serve(ln)
+	defer rec.Shutdown(context.Background())
+
+	srcFile := filepath.Join(tmp, "fast.txt")
+	if err := os.WriteFile(srcFile, []byte("lan fast path payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	lanURL := "http://" + ln.Addr().String()
+	cfg := config.DefaultConfig()
+	cfg.DeviceName = "MacBook"
+	cfg.Server.KeyFile = filepath.Join(tmp, "key.json")
+	cfg.Drop.ReceiveDir = filepath.Join(tmp, "self-recv")
+	cfg.Drop.SavedPeers = []config.SavedPeer{
+		{
+			Name:        "MyPhone",
+			Addr:        "tailcat://tcFakeUnreachablePeer999",
+			LANAddr:     lanURL,
+			TailcatAddr: "tailcat://tcFakeUnreachablePeer999",
+			PairToken:   tok,
+		},
+	}
+
+	app := newApp(cfg, filepath.Join(tmp, "drift.yaml"))
+	defer app.shutdownAll()
+	app.saveConfig = func(string, *config.Config) error { return nil }
+	app.sendDropFn = func(context.Context, *config.Config, string, string, []string, *drop.PauseController, func(drop.TransferProgress)) error {
+		t.Fatal("legacy single-URL sendDropFn must NOT be used for paired peer with LANAddr")
+		return nil
+	}
+	app.peerStatus.Set(map[string]peerPresence{
+		"tailcat://tcFakeUnreachablePeer999": {Checked: true, Online: true, RouteKind: "lan"},
+	})
+	app.addDropPaths([]string{srcFile})
+
+	peers := app.unifiedDropPeersPeek()
+	if len(peers) != 1 {
+		t.Fatalf("expected 1 unified peer, got %d", len(peers))
+	}
+	app.sendToPeer(peers[0])
+	app.bgWG.Wait()
+	if app.dropSending.Peek() {
+		t.Fatal("expected dropSending=false after send completes")
+	}
+	if !checkHit.Load() || !offerHit.Load() {
+		t.Fatalf("expected LAN /v1/pair/check and /v1/offer hit, got check=%v offer=%v", checkHit.Load(), offerHit.Load())
+	}
+	got, err := os.ReadFile(filepath.Join(recvDir, "fast.txt"))
+	if err != nil || string(got) != "lan fast path payload" {
+		t.Fatalf("expected received LAN file content, got %q err=%v", string(got), err)
+	}
+	st := app.peerStatus.Peek()["tailcat://tcFakeUnreachablePeer999"]
+	if st.RouteKind != "lan" || !strings.Contains(st.ConnSummary, "局域网直连") {
+		t.Fatalf("expected RouteKind=lan after sendToPeer, got %+v", st)
+	}
+
+	// Verify applyPeerCheckOutcome persists a refreshed PeerLANURL into savedPeers.
+	app.applyPeerCheckOutcome("tailcat://tcFakeUnreachablePeer999", droptransport.PeerCheckOutcome{
+		Status:     droptransport.PeerStatusOnline,
+		RouteKind:  "lan",
+		PeerLANURL: "http://192.168.1.99:7777",
+	})
+	if app.savedPeers.Peek()[0].LANAddr != "http://192.168.1.99:7777" {
+		t.Fatalf("expected savedPeer LANAddr refreshed, got %q", app.savedPeers.Peek()[0].LANAddr)
 	}
 }

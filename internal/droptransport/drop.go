@@ -48,10 +48,10 @@ type SelfAnnounce struct {
 // PeerCheckOutcome reports reachability, mutual pairing validity, optimal active route
 // (LAN HTTP fast-path vs Tailcat P2P), latency, and any refreshed remote endpoints.
 type PeerCheckOutcome struct {
-	Status         string        // "online", "unpaired", or "offline"
-	ActiveURL      string        // optimal endpoint to use for transfer
-	RouteKind      string        // "lan" or "tailcat"
-	ConnSummary    string        // live path summary, e.g. "局域网直连 (2ms)", "P2P 直连 ...", "DERP-hkg 中继 (45ms)"
+	Status         string // "online", "unpaired", or "offline"
+	ActiveURL      string // optimal endpoint to use for transfer
+	RouteKind      string // "lan" or "tailcat"
+	ConnSummary    string // live path summary, e.g. "局域网直连 (2ms)", "P2P 直连 ...", "DERP-hkg 中继 (45ms)"
 	Latency        time.Duration
 	PeerName       string
 	PeerLANURL     string
@@ -222,10 +222,63 @@ func PairWithPeer(ctx context.Context, keyFile, lanAddr, tailcatAddr string, req
 	return drop.PairResponse{}, "", errors.New("no reachable address for pairing")
 }
 
+func isLoopbackHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return true
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if h == "" || h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func tryLANPairCheck(ctx context.Context, keyFile, lanAddr, token string, self SelfAnnounce, timeout time.Duration) (PeerCheckOutcome, bool) {
+	lanCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	start := time.Now()
+	d, err := dialDrop(lanCtx, keyFile, lanAddr, timeout)
+	if err != nil {
+		return PeerCheckOutcome{}, false
+	}
+	defer d.cleanup()
+	res, cerr := drop.CheckPair(lanCtx, d.client, d.baseURL, drop.PairCheckRequest{
+		PairToken:      token,
+		PeerName:       self.DeviceName,
+		PeerLANURL:     self.LANURL,
+		PeerTailcatURL: self.TailcatURL,
+		DERPNodes:      self.DERPNodes,
+	})
+	if errors.Is(cerr, drop.ErrUnpaired) {
+		return PeerCheckOutcome{Status: PeerStatusUnpaired, ActiveURL: lanAddr, RouteKind: "lan"}, true
+	}
+	if cerr != nil {
+		return PeerCheckOutcome{}, false
+	}
+	lat := time.Since(start)
+	return PeerCheckOutcome{
+		Status:         PeerStatusOnline,
+		ActiveURL:      lanAddr,
+		RouteKind:      "lan",
+		ConnSummary:    fmt.Sprintf("局域网直连 (%dms)", lat.Milliseconds()),
+		Latency:        lat,
+		PeerName:       res.DeviceName,
+		PeerLANURL:     res.LANURL,
+		PeerTailcatURL: res.TailcatURL,
+		PeerDERPNodes:  res.DERPNodes,
+	}, true
+}
+
 // ResolveAndVerifyPeer implements Strategy B smart routing + pre-send verification:
-//  1. Tries LAN HTTP fast-path first (fast 900ms timeout, full LAN speed & offline-capable).
+//  1. Tries LAN HTTP fast-path first (fast 1.2s timeout, full LAN speed & offline-capable).
 //  2. Silently falls back to Tailcat P2P if LAN is unavailable.
-//  3. When PairToken is present, calls POST /v1/pair/check to verify mutual trust and detect
+//  3. When Tailcat returns a refreshed PeerLANURL different from the previously tried LANAddr,
+//     immediately probes that fresh LAN endpoint so transfers upgrade to LAN without waiting.
+//  4. When PairToken is present, calls POST /v1/pair/check to verify mutual trust and detect
 //     remote removal (Status="unpaired") while refreshing any updated LAN/Tailcat addresses.
 func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, self SelfAnnounce) PeerCheckOutcome {
 	lanAddr := strings.TrimSpace(route.LANAddr)
@@ -235,38 +288,8 @@ func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, 
 	// 1. LAN HTTP fast-path
 	if lanAddr != "" {
 		if token != "" {
-			lanCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-			start := time.Now()
-			d, err := dialDrop(lanCtx, keyFile, lanAddr, 1200*time.Millisecond)
-			if err == nil {
-				res, cerr := drop.CheckPair(lanCtx, d.client, d.baseURL, drop.PairCheckRequest{
-					PairToken:      token,
-					PeerName:       self.DeviceName,
-					PeerLANURL:     self.LANURL,
-					PeerTailcatURL: self.TailcatURL,
-					DERPNodes:      self.DERPNodes,
-				})
-				d.cleanup()
-				cancel()
-				if errors.Is(cerr, drop.ErrUnpaired) {
-					return PeerCheckOutcome{Status: PeerStatusUnpaired, ActiveURL: lanAddr, RouteKind: "lan"}
-				}
-				if cerr == nil {
-					lat := time.Since(start)
-					return PeerCheckOutcome{
-						Status:         PeerStatusOnline,
-						ActiveURL:      lanAddr,
-						RouteKind:      "lan",
-						ConnSummary:    fmt.Sprintf("局域网直连 (%dms)", lat.Milliseconds()),
-						Latency:        lat,
-						PeerName:       res.DeviceName,
-						PeerLANURL:     res.LANURL,
-						PeerTailcatURL: res.TailcatURL,
-						PeerDERPNodes:  res.DERPNodes,
-					}
-				}
-			} else {
-				cancel()
+			if out, ok := tryLANPairCheck(ctx, keyFile, lanAddr, token, self, 1200*time.Millisecond); ok {
+				return out
 			}
 		} else {
 			if ok, lat := probeTCP(ctx, lanAddr, 900*time.Millisecond); ok {
@@ -330,6 +353,21 @@ func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, 
 					if peerTC == "" && idx > 0 {
 						peerTC = candTC
 					}
+					freshLAN := strings.TrimSpace(res.LANURL)
+					if freshLAN != "" && freshLAN != lanAddr && !isLoopbackHTTPURL(freshLAN) {
+						if lanOut, ok := tryLANPairCheck(ctx, keyFile, freshLAN, token, self, 800*time.Millisecond); ok && lanOut.Status == PeerStatusOnline {
+							if lanOut.PeerLANURL == "" {
+								lanOut.PeerLANURL = freshLAN
+							}
+							if lanOut.PeerTailcatURL == "" {
+								lanOut.PeerTailcatURL = peerTC
+							}
+							if len(lanOut.PeerDERPNodes) == 0 {
+								lanOut.PeerDERPNodes = res.DERPNodes
+							}
+							return lanOut, false
+						}
+					}
 					return PeerCheckOutcome{
 						Status:         PeerStatusOnline,
 						ActiveURL:      candTC,
@@ -337,7 +375,7 @@ func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, 
 						ConnSummary:    cs,
 						Latency:        time.Since(start),
 						PeerName:       res.DeviceName,
-						PeerLANURL:     res.LANURL,
+						PeerLANURL:     freshLAN,
 						PeerTailcatURL: peerTC,
 						PeerDERPNodes:  res.DERPNodes,
 					}, false

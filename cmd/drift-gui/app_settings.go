@@ -10,6 +10,7 @@ import (
 	"github.com/drift/drift/internal/config"
 	"github.com/drift/drift/internal/drop"
 	"github.com/drift/drift/internal/mcpserver"
+	"github.com/drift/drift/internal/remote"
 	"github.com/drift/drift/internal/tunnel"
 )
 
@@ -18,6 +19,7 @@ import (
 func (a *driftApp) resetSettingsForm() {
 	a.setDeviceName.Set(a.cfg.DeviceName)
 	a.setRemotePeer.Set(a.cfg.Server.RemotePeer)
+	a.setRemoteLANAddr.Set(a.cfg.Server.RemoteLANAddr)
 	a.setDataDir.Set(a.cfg.Server.DataDir)
 	a.setSSHUser.Set(a.cfg.Server.SSHUser)
 	a.setSSHKeyFile.Set(a.cfg.Server.SSHKeyFile)
@@ -241,6 +243,8 @@ func (a *driftApp) saveSettingsForm() {
 	}
 	a.cfg.DeviceName = devName
 	a.cfg.Server.RemotePeer = strings.TrimSpace(a.setRemotePeer.Peek())
+	a.cfg.Server.RemoteLANAddr = strings.TrimSpace(a.setRemoteLANAddr.Peek())
+	remote.ResetLANSyncCache()
 	a.cfg.Server.DataDir = strings.TrimSpace(a.setDataDir.Peek())
 	a.cfg.Server.SSHUser = strings.TrimSpace(a.setSSHUser.Peek())
 	a.cfg.Server.SSHKeyFile = strings.TrimSpace(a.setSSHKeyFile.Peek())

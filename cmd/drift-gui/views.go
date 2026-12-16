@@ -1035,9 +1035,12 @@ func (a *driftApp) settingsPage() {
 	})
 
 	ui.Column().Style(cardStyle).Children(func() {
-		ui.Text("远端同步节点 (Tailcat SFTP / 本地后端)").Style(sectionTitle)
+		ui.Text("远端同步节点 (局域网直连优先 · Tailcat 隧道兜底)").Style(sectionTitle)
 		formFieldRow("远端 Tailcat 地址", func() {
 			ui.TextInput(a.setRemotePeer).Placeholder("留空则同步到本地数据目录；远程填写 tc... 地址").Style(growFlex)
+		})
+		formFieldRow("局域网直连地址", func() {
+			ui.TextInput(a.setRemoteLANAddr).Placeholder("可选，留空自动发现同局域网 NAS；跨网段可填如 192.168.1.10:7778").Style(growFlex)
 		})
 		formFieldRow("本地数据目录", func() {
 			ui.TextInput(a.setDataDir).Style(growFlex)

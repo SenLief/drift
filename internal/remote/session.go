@@ -52,6 +52,200 @@ func OpenProjectDrive(ctx context.Context, cfg *config.Config, proj config.Proje
 	return openProjectInternal(ctx, cfg, proj, false, true)
 }
 
+type lanCacheEntry struct {
+	addr      string // empty means negative cache (not on same LAN)
+	expiresAt time.Time
+}
+
+var (
+	lanSyncCacheMu sync.Mutex
+	lanSyncCache   = map[string]lanCacheEntry{}
+)
+
+const (
+	lanCachePositiveTTL = 5 * time.Minute
+	lanCacheNegativeTTL = 20 * time.Second
+	lanProbeTimeout     = 700 * time.Millisecond
+)
+
+// ResetLANSyncCache clears the cached LAN sync discovery map (useful on network switch or tests).
+func ResetLANSyncCache() {
+	lanSyncCacheMu.Lock()
+	clear(lanSyncCache)
+	lanSyncCacheMu.Unlock()
+}
+
+func resolveLANSyncCandidate(ctx context.Context, cfg *config.Config) (addr string, serverKey string, discovered bool) {
+	if explicit := tunnel.NormalizeLANSyncAddr(cfg.Server.RemoteLANAddr); explicit != "" {
+		return explicit, "", false
+	}
+	serverPub, _, err := tunnel.ParseTailcatServerIdentity(cfg.Server.RemotePeer)
+	if err != nil {
+		return "", "", false
+	}
+	serverKey = serverPub.String()
+	now := time.Now()
+	lanSyncCacheMu.Lock()
+	if ent, ok := lanSyncCache[serverKey]; ok && now.Before(ent.expiresAt) {
+		lanSyncCacheMu.Unlock()
+		return ent.addr, serverKey, true
+	}
+	lanSyncCacheMu.Unlock()
+
+	found, derr := tunnel.DiscoverLANSyncServer(ctx, serverPub, cfg.Drop.MulticastAddr, 350*time.Millisecond)
+	lanSyncCacheMu.Lock()
+	if derr == nil && found != "" {
+		lanSyncCache[serverKey] = lanCacheEntry{addr: found, expiresAt: time.Now().Add(lanCachePositiveTTL)}
+	} else {
+		lanSyncCache[serverKey] = lanCacheEntry{addr: "", expiresAt: time.Now().Add(lanCacheNegativeTTL)}
+	}
+	lanSyncCacheMu.Unlock()
+	return found, serverKey, true
+}
+
+func invalidateLANSyncCache(serverKey string) {
+	if serverKey == "" {
+		return
+	}
+	lanSyncCacheMu.Lock()
+	lanSyncCache[serverKey] = lanCacheEntry{addr: "", expiresAt: time.Now().Add(lanCacheNegativeTTL)}
+	lanSyncCacheMu.Unlock()
+}
+
+func openSessionViaDialer(
+	ctx context.Context,
+	cfg *config.Config,
+	proj config.ProjectConfig,
+	withSnapshot, lazySFTP bool,
+	connSummary string,
+	connMode syncer.ConnMode,
+	dialPort func(ctx context.Context, port uint16) (net.Conn, error),
+	onCleanup func(),
+) (*Session, error) {
+	fwd, err := tunnel.NewForwarder(ctx, func(dctx context.Context) (net.Conn, error) {
+		return dialPort(dctx, tunnel.SFTPPort)
+	})
+	if err != nil {
+		if onCleanup != nil {
+			onCleanup()
+		}
+		return nil, err
+	}
+
+	idleTimeout := time.Duration(cfg.Drive.SFTPIdleTimeoutSec) * time.Second
+	target := syncer.SFTPTarget{
+		RemoteName:               "remote",
+		HostPort:                 fwd.Addr(),
+		User:                     cfg.Server.SSHUser,
+		SSHPrivateKey:            cfg.Server.SSHKeyFile,
+		RemotePath:               proj.RemoteSubpath,
+		IdleTimeout:              idleTimeout,
+		DisableMultithreadUpload: true,
+	}
+	rpcClient := syncrpc.NewClient(syncrpc.ClientOptions{
+		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+			return dialPort(dctx, syncrpc.VirtualPort)
+		},
+		ProbeTimeout:    time.Duration(cfg.Drive.ProbeTimeoutMs) * time.Millisecond,
+		ManifestTimeout: time.Duration(cfg.Drive.ManifestTimeoutSec) * time.Second,
+	})
+
+	if lazySFTP && !withSnapshot {
+		var (
+			rfsMu  sync.Mutex
+			cached fs.Fs
+		)
+		opener := func(octx context.Context) (fs.Fs, error) {
+			rfsMu.Lock()
+			defer rfsMu.Unlock()
+			if cached != nil {
+				return cached, nil
+			}
+			r, oerr := syncer.OpenSFTPFs(octx, target)
+			if oerr != nil {
+				if dialErr := fwd.LastError(); dialErr != nil {
+					return nil, fmt.Errorf("dial port %d failed: %w (sftp: %v)", tunnel.SFTPPort, dialErr, oerr)
+				}
+				return nil, oerr
+			}
+			cached = r
+			return cached, nil
+		}
+		return &Session{
+			OpenRemoteFs: opener,
+			SyncRPC:      rpcClient,
+			ConnSummary:  connSummary,
+			ConnMode:     connMode,
+			Cleanup: func() {
+				rpcClient.Close()
+				rfsMu.Lock()
+				r := cached
+				rfsMu.Unlock()
+				if r != nil {
+					shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					syncer.ShutdownFs(shutCtx, r)
+					cancel()
+				}
+				_ = fwd.Close()
+				if onCleanup != nil {
+					onCleanup()
+				}
+			},
+		}, nil
+	}
+
+	rfs, err := syncer.OpenSFTPFs(ctx, target)
+	if err != nil {
+		rpcClient.Close()
+		dialErr := fwd.LastError()
+		_ = fwd.Close()
+		if onCleanup != nil {
+			onCleanup()
+		}
+		if dialErr != nil {
+			return nil, fmt.Errorf("dial port %d failed: %w (sftp: %v)", tunnel.SFTPPort, dialErr, err)
+		}
+		return nil, err
+	}
+
+	var snapFs fs.Fs
+	if withSnapshot {
+		snapTarget := target
+		snapTarget.RemotePath = syncer.SnapshotSubpath(proj.Name, time.Now())
+		snapFs, err = syncer.OpenSFTPFs(ctx, snapTarget)
+		if err != nil {
+			rpcClient.Close()
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			syncer.ShutdownFs(shutCtx, rfs)
+			cancel()
+			_ = fwd.Close()
+			if onCleanup != nil {
+				onCleanup()
+			}
+			return nil, err
+		}
+	}
+
+	return &Session{
+		RemoteFs:    rfs,
+		SnapFs:      snapFs,
+		SyncRPC:     rpcClient,
+		ConnSummary: connSummary,
+		ConnMode:    connMode,
+		Cleanup: func() {
+			rpcClient.Close()
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			syncer.ShutdownFs(shutCtx, snapFs)
+			syncer.ShutdownFs(shutCtx, rfs)
+			_ = fwd.Close()
+			if onCleanup != nil {
+				onCleanup()
+			}
+		},
+	}, nil
+}
+
 func openProjectInternal(ctx context.Context, cfg *config.Config, proj config.ProjectConfig, withSnapshot, lazySFTP bool) (*Session, error) {
 	if strings.TrimSpace(cfg.Server.RemotePeer) == "" {
 		dir := filepath.Join(cfg.Server.DataDir, proj.RemoteSubpath)
@@ -76,134 +270,59 @@ func openProjectInternal(ctx context.Context, cfg *config.Config, proj config.Pr
 		}, nil
 	}
 
+	// Strategy B (LAN-first -> Tailcat fallback): try authenticated LAN direct TCP first
+	// (either configured Server.RemoteLANAddr or multicast-discovered NAS matching ServerPublic).
+	if lanAddr, serverKey, discovered := resolveLANSyncCandidate(ctx, cfg); lanAddr != "" {
+		probeCtx, cancel := context.WithTimeout(ctx, lanProbeTimeout)
+		rtt, perr := tunnel.ProbeLANSync(probeCtx, cfg.Server.KeyFile, cfg.Server.RemotePeer, lanAddr)
+		cancel()
+		if perr == nil {
+			summary := fmt.Sprintf("局域网直连 (%dms)", rtt.Milliseconds())
+			lanSess, lerr := openSessionViaDialer(
+				ctx, cfg, proj, withSnapshot, lazySFTP,
+				summary, syncer.ConnModeLAN,
+				func(dctx context.Context, port uint16) (net.Conn, error) {
+					conn, _, derr := tunnel.DialLANSync(dctx, cfg.Server.KeyFile, cfg.Server.RemotePeer, lanAddr, port)
+					return conn, derr
+				},
+				nil,
+			)
+			if lerr == nil {
+				return lanSess, nil
+			}
+		}
+		if discovered {
+			invalidateLANSyncCache(serverKey)
+		}
+	}
+
+	// Fallback: Tailcat WireGuard P2P / custom DERP tunnel.
 	openTailcatSFTP := func() (*Session, bool, error) {
 		lease, err := droptransport.AcquireTailcat(ctx, cfg.Server.KeyFile, cfg.Server.RemotePeer)
 		if err != nil {
 			return nil, false, err
 		}
-
-		fwd, err := tunnel.NewForwarder(ctx, func(dctx context.Context) (net.Conn, error) {
-			conn, derr := lease.Client.DialTCPPort(dctx, tunnel.SFTPPort)
-			if derr != nil && dctx.Err() == nil {
-				lease.Invalidate()
-			}
-			return conn, derr
-		})
-		if err != nil {
-			lease.Release()
-			return nil, lease.Reused, err
-		}
-
-		idleTimeout := time.Duration(cfg.Drive.SFTPIdleTimeoutSec) * time.Second
-		target := syncer.SFTPTarget{
-			RemoteName:               "remote",
-			HostPort:                 fwd.Addr(),
-			User:                     cfg.Server.SSHUser,
-			SSHPrivateKey:            cfg.Server.SSHKeyFile,
-			RemotePath:               proj.RemoteSubpath,
-			IdleTimeout:              idleTimeout,
-			DisableMultithreadUpload: true,
-		}
-		rpcClient := syncrpc.NewClient(syncrpc.ClientOptions{
-			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
-				return lease.Client.DialTCPPort(dctx, syncrpc.VirtualPort)
+		sess, err := openSessionViaDialer(
+			ctx, cfg, proj, withSnapshot, lazySFTP,
+			lease.ConnSummary, syncer.ClassifyConnMode(lease.ConnSummary),
+			func(dctx context.Context, port uint16) (net.Conn, error) {
+				conn, derr := lease.Client.DialTCPPort(dctx, port)
+				if derr != nil && dctx.Err() == nil {
+					lease.Invalidate()
+				}
+				return conn, derr
 			},
-			ProbeTimeout:    time.Duration(cfg.Drive.ProbeTimeoutMs) * time.Millisecond,
-			ManifestTimeout: time.Duration(cfg.Drive.ManifestTimeoutSec) * time.Second,
-		})
-
-		if lazySFTP && !withSnapshot {
-			var (
-				rfsMu  sync.Mutex
-				cached fs.Fs
-			)
-			opener := func(octx context.Context) (fs.Fs, error) {
-				rfsMu.Lock()
-				defer rfsMu.Unlock()
-				if cached != nil {
-					return cached, nil
-				}
-				r, oerr := syncer.OpenSFTPFs(octx, target)
-				if oerr != nil {
-					if dialErr := fwd.LastError(); dialErr != nil {
-						return nil, fmt.Errorf("tailcat dial port %d failed: %w (sftp: %v)", tunnel.SFTPPort, dialErr, oerr)
-					}
-					return nil, oerr
-				}
-				cached = r
-				return cached, nil
-			}
-			return &Session{
-				OpenRemoteFs: opener,
-				SyncRPC:      rpcClient,
-				ConnSummary:  lease.ConnSummary,
-				ConnMode:     syncer.ClassifyConnMode(lease.ConnSummary),
-				Cleanup: func() {
-					rpcClient.Close()
-					rfsMu.Lock()
-					r := cached
-					rfsMu.Unlock()
-					if r != nil {
-						shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-						syncer.ShutdownFs(shutCtx, r)
-						cancel()
-					}
-					_ = fwd.Close()
-					lease.Release()
-				},
-			}, lease.Reused, nil
-		}
-
-		rfs, err := syncer.OpenSFTPFs(ctx, target)
+			func() {
+				lease.Release()
+			},
+		)
 		if err != nil {
-			rpcClient.Close()
-			dialErr := fwd.LastError()
-			_ = fwd.Close()
 			if lease.Reused && ctx.Err() == nil {
 				lease.Invalidate()
 			}
-			lease.Release()
-			if dialErr != nil {
-				return nil, lease.Reused, fmt.Errorf("tailcat dial port %d failed: %w (sftp: %v)", tunnel.SFTPPort, dialErr, err)
-			}
 			return nil, lease.Reused, err
 		}
-
-		var snapFs fs.Fs
-		if withSnapshot {
-			snapTarget := target
-			snapTarget.RemotePath = syncer.SnapshotSubpath(proj.Name, time.Now())
-			snapFs, err = syncer.OpenSFTPFs(ctx, snapTarget)
-			if err != nil {
-				rpcClient.Close()
-				shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				syncer.ShutdownFs(shutCtx, rfs)
-				cancel()
-				_ = fwd.Close()
-				if lease.Reused && ctx.Err() == nil {
-					lease.Invalidate()
-				}
-				lease.Release()
-				return nil, lease.Reused, err
-			}
-		}
-
-		return &Session{
-			RemoteFs:    rfs,
-			SnapFs:      snapFs,
-			SyncRPC:     rpcClient,
-			ConnSummary: lease.ConnSummary,
-			ConnMode:    syncer.ClassifyConnMode(lease.ConnSummary),
-			Cleanup: func() {
-				rpcClient.Close()
-				shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				defer cancel()
-				syncer.ShutdownFs(shutCtx, snapFs)
-				syncer.ShutdownFs(shutCtx, rfs)
-				_ = fwd.Close()
-				lease.Release()
-			},
-		}, lease.Reused, nil
+		return sess, lease.Reused, nil
 	}
 
 	sess, reused, err := openTailcatSFTP()

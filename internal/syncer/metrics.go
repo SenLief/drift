@@ -14,6 +14,7 @@ type ConnMode string
 
 const (
 	ConnModeLocal   ConnMode = "local"
+	ConnModeLAN     ConnMode = "lan_direct"
 	ConnModeP2P     ConnMode = "p2p_direct"
 	ConnModeDERP    ConnMode = "derp_relay"
 	ConnModeTailcat ConnMode = "tailcat"
@@ -31,6 +32,8 @@ func ClassifyConnMode(summary string) ConnMode {
 	switch {
 	case strings.Contains(s, "本地") || lower == "local":
 		return ConnModeLocal
+	case strings.Contains(s, "局域网") || lower == "lan" || lower == "lan_direct":
+		return ConnModeLAN
 	case strings.Contains(lower, "p2p") || strings.Contains(s, "直连"):
 		return ConnModeP2P
 	case strings.Contains(lower, "derp") || strings.Contains(s, "中继"):

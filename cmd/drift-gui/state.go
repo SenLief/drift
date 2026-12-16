@@ -280,6 +280,7 @@ type driftApp struct {
 	// Settings form signals
 	setDeviceName         *ui.Signal[string]
 	setRemotePeer         *ui.Signal[string]
+	setRemoteLANAddr      *ui.Signal[string]
 	setDataDir            *ui.Signal[string]
 	setSSHUser            *ui.Signal[string]
 	setSSHKeyFile         *ui.Signal[string]
@@ -457,6 +458,7 @@ func newApp(cfg *config.Config, cfgPath string) *driftApp {
 
 		setDeviceName:         ui.NewSignal(cfg.DeviceName),
 		setRemotePeer:         ui.NewSignal(cfg.Server.RemotePeer),
+		setRemoteLANAddr:      ui.NewSignal(cfg.Server.RemoteLANAddr),
 		setDataDir:            ui.NewSignal(cfg.Server.DataDir),
 		setSSHUser:            ui.NewSignal(cfg.Server.SSHUser),
 		setSSHKeyFile:         ui.NewSignal(cfg.Server.SSHKeyFile),

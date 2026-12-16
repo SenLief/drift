@@ -717,7 +717,9 @@ class DriftRepository(private val appContext: Context) : EventListener {
     }
 
     private fun applySendRouteOutcomes(results: List<TargetResultDto>) {
-        val valid = results.filter { it.addr.isNotBlank() && (it.routeKind.isNotBlank() || it.connSummary.isNotBlank()) }
+        val valid = results.filter {
+            it.addr.isNotBlank() && (it.routeKind.isNotBlank() || it.connSummary.isNotBlank() || it.lanAddr.isNotBlank() || it.tailcatAddr.isNotBlank())
+        }
         if (valid.isEmpty()) return
         _peerStatus.update { cur ->
             cur.toMutableMap().apply {
@@ -733,6 +735,24 @@ class DriftRepository(private val appContext: Context) : EventListener {
                     )
                 }
             }
+        }
+        var savedMutated = false
+        val updatedSaved = _savedPeers.value.map { sp ->
+            val match = valid.firstOrNull { it.addr == sp.primaryAddr() } ?: return@map sp
+            val nextLan = match.lanAddr.ifBlank { sp.lanAddr }
+            val nextTc = match.tailcatAddr.ifBlank { sp.tailcatAddr }
+            val nextPrimary = nextTc.ifBlank { nextLan.ifBlank { sp.addr } }
+            if (nextLan != sp.lanAddr || nextTc != sp.tailcatAddr) {
+                savedMutated = true
+                sp.copy(addr = nextPrimary, lanAddr = nextLan, tailcatAddr = nextTc)
+            } else {
+                sp
+            }
+        }
+        if (savedMutated) {
+            _savedPeers.value = updatedSaved
+            prefs.saveSavedPeers(updatedSaved)
+            syncTrustedPeersToCore(engine, updatedSaved)
         }
     }
 

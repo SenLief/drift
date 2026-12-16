@@ -599,6 +599,10 @@ func (a *driftApp) pickDropItems(directory bool) {
 }
 
 func (a *driftApp) sendDropQueue(explicitURL, explicitLabel string) {
+	a.sendDropQueueToTargets(a.resolveTargetsOrFallback(explicitURL, explicitLabel))
+}
+
+func (a *driftApp) sendDropQueueToTargets(targets []unifiedDropPeer) {
 	items := a.dropQueue.Peek()
 	if len(items) == 0 {
 		a.toastError("请先添加要发送的文件或文件夹")
@@ -608,7 +612,7 @@ func (a *driftApp) sendDropQueue(explicitURL, explicitLabel string) {
 	for _, it := range items {
 		paths = append(paths, it.Path)
 	}
-	a.sendPathsToTargets(paths, a.resolveTargetsOrFallback(explicitURL, explicitLabel))
+	a.sendPathsToTargets(paths, targets)
 }
 
 func (a *driftApp) sendToPeer(p unifiedDropPeer) {
@@ -620,7 +624,7 @@ func (a *driftApp) sendToPeer(p unifiedDropPeer) {
 		a.sendDropTextToTargets(a.dropTextInput.Peek(), []unifiedDropPeer{p})
 		return
 	}
-	a.sendDropQueue(p.Addr, p.Name)
+	a.sendDropQueueToTargets([]unifiedDropPeer{p})
 }
 
 func (a *driftApp) togglePauseDropSend() {
@@ -680,6 +684,17 @@ func fanOutDropTargets(ctx context.Context, targets []unifiedDropPeer, fn func(t
 
 func (a *driftApp) resolveTargetsOrFallback(explicitURL, explicitLabel string) []unifiedDropPeer {
 	if explicitURL != "" {
+		norm := config.NormalizeDropAddr(explicitURL)
+		for _, p := range a.unifiedDropPeersPeek() {
+			if p.Addr == explicitURL || p.Addr == norm || p.Key == explicitURL || p.Key == norm ||
+				(p.LANAddr != "" && p.LANAddr == explicitURL) ||
+				(p.TailcatAddr != "" && p.TailcatAddr == norm) {
+				if explicitLabel != "" && p.Name == "" {
+					p.Name = explicitLabel
+				}
+				return []unifiedDropPeer{p}
+			}
+		}
 		return []unifiedDropPeer{{Addr: explicitURL, Name: explicitLabel, Online: true}}
 	}
 	return a.selectedOnlineTargetsPeek()
@@ -875,6 +890,41 @@ func (a *driftApp) applyPeerCheckOutcome(primary string, out droptransport.PeerC
 		Latency:     out.Latency,
 	}
 	a.peerStatus.Set(next)
+
+	if out.Status != droptransport.PeerStatusOnline {
+		return
+	}
+	// Persist any refreshed LAN/Tailcat endpoints returned by /v1/pair/check so
+	// subsequent transfers immediately hit the peer's latest LAN address.
+	cur := a.savedPeers.Peek()
+	for _, sp := range cur {
+		if sp.PrimaryAddr() != primary {
+			continue
+		}
+		changed := false
+		nextSP := sp
+		if out.PeerName != "" && out.PeerName != sp.Name {
+			nextSP.Name = out.PeerName
+			changed = true
+		}
+		if out.PeerLANURL != "" && out.PeerLANURL != sp.LANAddr {
+			nextSP.LANAddr = out.PeerLANURL
+			changed = true
+		}
+		if out.PeerTailcatURL != "" && out.PeerTailcatURL != sp.TailcatAddr {
+			nextSP.TailcatAddr = out.PeerTailcatURL
+			nextSP.Addr = out.PeerTailcatURL
+			changed = true
+		}
+		if incomingDERP := tunnel.EnabledDERPNodes(out.PeerDERPNodes); len(incomingDERP) > 0 && !slices.Equal(incomingDERP, sp.DERPNodes) {
+			nextSP.DERPNodes = incomingDERP
+			changed = true
+		}
+		if changed {
+			a.upsertSavedPeerOnMain(nextSP, false)
+		}
+		break
+	}
 }
 
 func (a *driftApp) appendDropHistory(item dropHistoryItem) {

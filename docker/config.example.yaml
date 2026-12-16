@@ -6,12 +6,24 @@ server:
   key_file: /config/tailcat_key.json
   # 所有同步项目及 _snapshots 快照的存放根目录
   data_dir: /data
+  # 局域网直连同步端口（默认 7778，采用与 Tailcat 相同的双向密钥鉴权；设为 -1 关闭）
+  lan_port: 7778
   # 允许接入的客户端公钥白名单（在客户端 GUI「偏好设置 → 复制公钥」获取）
   # 留空表示任何持有 Tailcat Address (tc...) 的客户端均可接入；建议正式使用后填上白名单
   allow_peers: []
   #  - nodekey:替换为客户端1的公钥
   #  - nodekey:替换为客户端2的公钥
   ssh_user: drift
+
+  # === 可选：自建 DERP 中继服务器（支持多台自动测速选优与容灾切换）===
+  # use_custom_derp: true
+  # derp_fallback_public: true
+  # custom_derp_nodes:
+  #   - name: 香港-1
+  #     host: derp-hk.example.com
+  #     derp_port: 443
+  #     stun_port: 3478          # 若未开放 STUN 填 -1
+  #     insecure_for_tests: false
 
 drop:
   enable_lan: true

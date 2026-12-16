@@ -1043,6 +1043,8 @@ func (e *Engine) SendText(targetsJSON string, text string) (string, error) {
 				RouteKind:   resolvedRoute.RouteKind,
 				ConnSummary: resolvedRoute.ConnSummary,
 				LatencyMs:   resolvedRoute.Latency.Milliseconds(),
+				LANAddr:     resolvedRoute.PeerLANURL,
+				TailcatAddr: resolvedRoute.PeerTailcatURL,
 			}
 			if err != nil {
 				if res.Unpaired {
@@ -1211,8 +1213,10 @@ func (e *Engine) StartSendFiles(reqJSON string) (string, error) {
 					RouteKind:   resolvedRoute.RouteKind,
 					ConnSummary: resolvedRoute.ConnSummary,
 					LatencyMs:   resolvedRoute.Latency.Milliseconds(),
-					OK:       err == nil,
-					Unpaired: errors.Is(err, drop.ErrUnpaired),
+					LANAddr:     resolvedRoute.PeerLANURL,
+					TailcatAddr: resolvedRoute.PeerTailcatURL,
+					OK:          err == nil,
+					Unpaired:    errors.Is(err, drop.ErrUnpaired),
 				}
 				if err != nil {
 					if res.Unpaired {

@@ -37,13 +37,82 @@ type beacon struct {
 	Port       int    `json:"port"`
 }
 
-// LocalLANIPs returns sorted non-loopback IPv4 addresses on active network interfaces.
+var excludedIfacePrefixes = []string{
+	"utun", "tun", "tap", "ppp", "tailscale", "wg",
+	"docker", "br-", "veth", "virbr", "vmnet", "vboxnet",
+	"bridge", "awdl", "llw", "anpi", "ap",
+	"clash", "meta", "mihomo", "sing", "wintun", "zerotier", "zt", "hamachi",
+}
+
+func isVirtualOrTunnelInterface(ifi net.Interface) bool {
+	if ifi.Flags&net.FlagPointToPoint != 0 {
+		return true
+	}
+	name := strings.ToLower(strings.TrimSpace(ifi.Name))
+	for _, prefix := range excludedIfacePrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	if strings.Contains(name, "vethernet (wsl") || strings.Contains(name, "vethernet (default switch") ||
+		strings.Contains(name, "clash") || strings.Contains(name, "mihomo") || strings.Contains(name, "tailscale") ||
+		strings.Contains(name, "wintun") || strings.Contains(name, "virtualbox") || strings.Contains(name, "vmware") {
+		return true
+	}
+	return false
+}
+
+func isExcludedLANIPv4(v4 net.IP) bool {
+	if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() || v4.IsMulticast() || v4.IsUnspecified() {
+		return true
+	}
+	// Exclude CGNAT / Tailscale (100.64.0.0/10).
+	if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+		return true
+	}
+	// Exclude RFC 2544 / Clash & mihomo TUN fake-ip range (198.18.0.0/15).
+	if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
+		return true
+	}
+	return false
+}
+
+func lanInterfaceRank(name string, v4 net.IP) int {
+	n := strings.ToLower(strings.TrimSpace(name))
+	ifaceBonus := 20
+	switch {
+	case n == "en0" || strings.HasPrefix(n, "wlan") || strings.HasPrefix(n, "wl") || strings.Contains(n, "wi-fi") || strings.Contains(n, "wifi"):
+		ifaceBonus = 0
+	case strings.HasPrefix(n, "en") || strings.HasPrefix(n, "eth") || strings.Contains(n, "ethernet") || strings.Contains(n, "以太网"):
+		ifaceBonus = 5
+	}
+	ipRank := 50
+	switch {
+	case v4[0] == 192 && v4[1] == 168:
+		ipRank = 0
+	case v4[0] == 10:
+		ipRank = 10
+	case v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31:
+		ipRank = 20
+	}
+	return ipRank + ifaceBonus
+}
+
+type rankedLANIP struct {
+	ip   string
+	rank int
+}
+
+// LocalLANIPs returns prioritized physical LAN IPv4 addresses on active network
+// interfaces, excluding virtual/TUN/Docker/Tailscale/Fake-IP adapters so QR codes
+// and LAN announcements advertise real reachable LAN endpoints first.
 func LocalLANIPs() []string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil
 	}
-	var ips []string
+	var primary []rankedLANIP
+	var fallback []string
 	for _, ifi := range ifaces {
 		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
 			continue
@@ -52,20 +121,48 @@ func LocalLANIPs() []string {
 		if err != nil {
 			continue
 		}
+		isVirt := isVirtualOrTunnelInterface(ifi)
 		for _, a := range addrs {
 			ipNet, ok := a.(*net.IPNet)
 			if !ok || ipNet.IP == nil {
 				continue
 			}
 			v4 := ipNet.IP.To4()
-			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+			if isExcludedLANIPv4(v4) {
 				continue
 			}
-			ips = append(ips, v4.String())
+			if isVirt {
+				fallback = append(fallback, v4.String())
+				continue
+			}
+			primary = append(primary, rankedLANIP{
+				ip:   v4.String(),
+				rank: lanInterfaceRank(ifi.Name, v4),
+			})
 		}
 	}
-	slices.Sort(ips)
-	return slices.Compact(ips)
+	if len(primary) > 0 {
+		slices.SortFunc(primary, func(a, b rankedLANIP) int {
+			if c := cmp.Compare(a.rank, b.rank); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.ip, b.ip)
+		})
+		out := make([]string, 0, len(primary))
+		for _, p := range primary {
+			if len(out) == 0 || out[len(out)-1] != p.ip {
+				out = append(out, p.ip)
+			}
+		}
+		return out
+	}
+	slices.Sort(fallback)
+	return slices.Compact(fallback)
+}
+
+// PrimaryMulticastInterface returns the best physical multicast-capable LAN interface.
+func PrimaryMulticastInterface() *net.Interface {
+	return primaryMulticastInterface()
 }
 
 func primaryMulticastInterface() *net.Interface {
@@ -73,9 +170,14 @@ func primaryMulticastInterface() *net.Interface {
 	if err != nil {
 		return nil
 	}
+	var best *net.Interface
+	bestRank := 1 << 30
 	for i := range ifaces {
 		ifi := &ifaces[i]
 		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagMulticast == 0 || ifi.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if isVirtualOrTunnelInterface(*ifi) {
 			continue
 		}
 		addrs, err := ifi.Addrs()
@@ -84,13 +186,19 @@ func primaryMulticastInterface() *net.Interface {
 		}
 		for _, a := range addrs {
 			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil {
-				if v4 := ipNet.IP.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsLinkLocalUnicast() {
-					return ifi
+				v4 := ipNet.IP.To4()
+				if isExcludedLANIPv4(v4) {
+					continue
+				}
+				r := lanInterfaceRank(ifi.Name, v4)
+				if r < bestRank {
+					bestRank = r
+					best = ifi
 				}
 			}
 		}
 	}
-	return nil
+	return best
 }
 
 type Discovery struct {

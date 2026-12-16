@@ -162,6 +162,8 @@ data class TargetResultDto(
     @SerialName("route_kind") val routeKind: String = "",
     @SerialName("conn_summary") val connSummary: String = "",
     @SerialName("latency_ms") val latencyMs: Long = 0L,
+    @SerialName("lan_addr") val lanAddr: String = "",
+    @SerialName("tailcat_addr") val tailcatAddr: String = "",
     val error: String = "",
 )
 

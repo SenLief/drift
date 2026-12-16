@@ -6,11 +6,15 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/drift/drift/internal/config"
+	"github.com/drift/drift/internal/drop"
 	"github.com/drift/drift/internal/syncer"
+	"github.com/drift/drift/internal/syncrpc"
 	"github.com/drift/drift/internal/tunnel"
 	"github.com/tailscale/tailcat"
 )
@@ -149,5 +153,151 @@ func TestDiscoverRemoteProjects(t *testing.T) {
 	}
 	if len(found) != 2 || found[0].Subpath != "alpha" || found[0].Revision != 3 || found[0].LastDevice != "mac-b" || found[1].Subpath != "beta" {
 		t.Fatalf("unexpected discovered remote projects: %+v", found)
+	}
+}
+
+func TestOpenProjectAndDriveLANFirst(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ResetLANSyncCache()
+
+	tmp := t.TempDir()
+	srvData := filepath.Join(tmp, "srv-data")
+	locDir := filepath.Join(tmp, "client-proj")
+	if err := os.MkdirAll(srvData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(locDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(locDir, "hello.txt"), []byte("hello lan direct sync"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srvPK, err := tunnel.LoadOrCreateKey(filepath.Join(tmp, "srv_key.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvPSK, err := srvPK.PSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliKeyFile := filepath.Join(tmp, "cli_key.json")
+	if _, err := tunnel.LoadOrCreateKey(cliKeyFile); err != nil {
+		t.Fatal(err)
+	}
+
+	tcSrv := &tailcat.Server{
+		Key:          srvPK.NodeKey,
+		PresharedKey: srvPSK,
+	}
+	sshHandler := tcSrv.SSHConnHandler(tailcat.SSHOptions{
+		Files: &tailcat.FileService{
+			Dir:  srvData,
+			Mode: tailcat.FileServeRW,
+		},
+	})
+	syncRPCLn := drop.NewChanListener()
+	syncRPCSrv := syncrpc.NewServer(srvData, syncrpc.AccessRW)
+	go func() { _ = syncRPCSrv.Serve(syncRPCLn) }()
+	defer syncRPCLn.Close()
+
+	lanSrv, err := tunnel.StartLANSyncServer(ctx, tunnel.LANSyncServerOptions{
+		Port:         0,
+		PrivateKey:   srvPK.NodeKey,
+		PresharedKey: srvPSK,
+		Handlers: map[uint16]func(net.Conn){
+			tunnel.SFTPPort:     sshHandler,
+			syncrpc.VirtualPort: syncRPCLn.Enqueue,
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartLANSyncServer failed: %v", err)
+	}
+	defer lanSrv.Close()
+
+	pubText, err := srvPK.NodeKey.Public().MarshalText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var srvPubTC tailcat.NodePublic
+	if err := srvPubTC.UnmarshalText(pubText); err != nil {
+		t.Fatal(err)
+	}
+	remoteTC := string((&tailcat.ConnInfo{
+		ServerPublic: srvPubTC,
+		PresharedKey: srvPSK,
+		RegionID:     1,
+	}).Addr())
+
+	cfg := config.DefaultConfig()
+	cfg.DeviceName = "mac-lan"
+	cfg.Server.KeyFile = cliKeyFile
+	cfg.Server.RemotePeer = remoteTC
+	cfg.Server.RemoteLANAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(lanSrv.Port()))
+	cfg.Server.SSHUser = "drift"
+
+	proj := config.ProjectConfig{
+		Name:          "demo",
+		LocalPath:     locDir,
+		RemoteSubpath: "demo",
+		Mode:          config.ModeDrive,
+		IgnoreGit:     true,
+	}
+
+	// 1. Push via LAN direct SFTP (bypassing Tailcat completely).
+	sess, err := OpenProject(ctx, cfg, proj, false)
+	if err != nil {
+		t.Fatalf("OpenProject LAN-first failed: %v", err)
+	}
+	if sess.ConnMode != syncer.ConnModeLAN || !strings.Contains(sess.ConnSummary, "局域网直连") {
+		sess.Cleanup()
+		t.Fatalf("expected LAN direct session, got mode=%v summary=%q", sess.ConnMode, sess.ConnSummary)
+	}
+	meta, err := syncer.Push(ctx, BuildSyncOptions(cfg, proj, sess, false))
+	sess.Cleanup()
+	if err != nil {
+		t.Fatalf("Push over LAN failed: %v", err)
+	}
+	if meta.Revision != 1 {
+		t.Fatalf("expected rev 1, got %d", meta.Revision)
+	}
+	got, err := os.ReadFile(filepath.Join(srvData, "demo", "hello.txt"))
+	if err != nil || string(got) != "hello lan direct sync" {
+		t.Fatalf("server file mismatch: got %q err=%v", string(got), err)
+	}
+
+	// 2. DriveSync via LAN direct SyncRPC (Manifest + BatchPut) + lazy SFTP.
+	if err := os.WriteFile(filepath.Join(locDir, "note.txt"), []byte("batch rpc over lan"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	driveSess, err := OpenProjectDrive(ctx, cfg, proj)
+	if err != nil {
+		t.Fatalf("OpenProjectDrive LAN-first failed: %v", err)
+	}
+	if driveSess.ConnMode != syncer.ConnModeLAN || !strings.Contains(driveSess.ConnSummary, "局域网直连") {
+		driveSess.Cleanup()
+		t.Fatalf("expected LAN direct drive session, got mode=%v summary=%q", driveSess.ConnMode, driveSess.ConnSummary)
+	}
+	sum, err := syncer.DriveSync(ctx, BuildSyncOptions(cfg, proj, driveSess, false))
+	driveSess.Cleanup()
+	if err != nil {
+		t.Fatalf("DriveSync over LAN failed: %v", err)
+	}
+	if sum.Uploaded < 1 {
+		t.Fatalf("expected at least 1 uploaded file via LAN DriveSync, got %+v", sum)
+	}
+	gotNote, err := os.ReadFile(filepath.Join(srvData, "demo", "note.txt"))
+	if err != nil || string(gotNote) != "batch rpc over lan" {
+		t.Fatalf("server note.txt mismatch: got %q err=%v", string(gotNote), err)
+	}
+
+	// 3. DiscoverRemoteProjects also works via LAN direct.
+	found, err := DiscoverRemoteProjects(ctx, cfg)
+	if err != nil {
+		t.Fatalf("DiscoverRemoteProjects over LAN failed: %v", err)
+	}
+	if len(found) != 1 || found[0].Subpath != "demo" || found[0].Revision != 1 {
+		t.Fatalf("unexpected discovered projects over LAN: %+v", found)
 	}
 }

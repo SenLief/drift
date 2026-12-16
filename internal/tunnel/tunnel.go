@@ -128,18 +128,25 @@ func ParseDERPRegion(raw string) (*tailcfg.DERPRegion, error) {
 }
 
 type SFTPServerOptions struct {
-	KeyFile      string
-	DataDir      string
-	AllowPeers   []string
-	PresharedKey string
-	Region       *tailcfg.DERPRegion
-	ExtraTCP     map[uint16]func(net.Conn)
+	KeyFile          string
+	DataDir          string
+	AllowPeers       []string
+	PresharedKey     string
+	Region           *tailcfg.DERPRegion
+	ExtraTCP         map[uint16]func(net.Conn)
+	EnableLAN        bool
+	LANPort          int // 0 with EnableLAN=true picks ephemeral port; <0 disables LAN listener
+	LANMulticastAddr string
 }
 
 type SFTPServer struct {
-	Server *tailcat.Server
-	PubKey key.NodePublic
-	Addr   tailcat.Addr
+	Server  *tailcat.Server
+	LANSync *LANSyncServer
+	PubKey  key.NodePublic
+	Addr    tailcat.Addr
+	LANAddr string
+	LANPort int
+	LANWarn string
 }
 
 func newBaseTailcatServer(keyFile, presharedKey string, allowPeers []string, region *tailcfg.DERPRegion) (*tailcat.Server, key.NodePublic, error) {
@@ -221,15 +228,33 @@ func StartSFTPServer(ctx context.Context, opts SFTPServerOptions) (*SFTPServer, 
 	if err := srv.StartContext(ctx); err != nil {
 		return nil, err
 	}
-	return &SFTPServer{
+
+	out := &SFTPServer{
 		Server: srv,
 		PubKey: pubKey,
 		Addr:   srv.TailcatAddr(),
-	}, nil
+	}
+	if opts.EnableLAN && opts.LANPort >= 0 {
+		lanSrv, lanErr := startLANSyncServer(ctx, opts.LANPort, opts.LANMulticastAddr, srv.Key, srv.PresharedKey, srv.AllowClient, handlers)
+		if lanErr != nil {
+			out.LANWarn = lanErr.Error()
+		} else if lanSrv != nil {
+			out.LANSync = lanSrv
+			out.LANAddr = lanSrv.Addr()
+			out.LANPort = lanSrv.Port()
+		}
+	}
+	return out, nil
 }
 
 func (s *SFTPServer) Close() error {
-	if s == nil || s.Server == nil {
+	if s == nil {
+		return nil
+	}
+	if s.LANSync != nil {
+		_ = s.LANSync.Close()
+	}
+	if s.Server == nil {
 		return nil
 	}
 	return s.Server.Close()

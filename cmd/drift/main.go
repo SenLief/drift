@@ -158,13 +158,20 @@ func main() {
 				extraTCP[drop.VirtualPort] = dropLn.Enqueue
 			}
 
+			lanPort := cfg.Server.LANPort
+			if lanPort == 0 {
+				lanPort = tunnel.DefaultLANSyncPort
+			}
 			srv, err := tunnel.StartSFTPServer(ctx, tunnel.SFTPServerOptions{
-				KeyFile:      cfg.Server.KeyFile,
-				DataDir:      cfg.Server.DataDir,
-				AllowPeers:   cfg.Server.AllowPeers,
-				PresharedKey: cfg.Server.Preshared,
-				Region:       region,
-				ExtraTCP:     extraTCP,
+				KeyFile:          cfg.Server.KeyFile,
+				DataDir:          cfg.Server.DataDir,
+				AllowPeers:       cfg.Server.AllowPeers,
+				PresharedKey:     cfg.Server.Preshared,
+				Region:           region,
+				ExtraTCP:         extraTCP,
+				EnableLAN:        lanPort >= 0,
+				LANPort:          lanPort,
+				LANMulticastAddr: cfg.Drop.MulticastAddr,
 			})
 			if err != nil {
 				_ = syncRPCLn.Close()
@@ -191,6 +198,11 @@ func main() {
 			fmt.Printf("Drift SFTP Server %s listening.\n", version.Full())
 			fmt.Println("Node Public Key:", srv.PubKey.String())
 			fmt.Println("Tailcat Address:", srv.Addr)
+			if srv.LANAddr != "" {
+				fmt.Println("LAN Sync Address:", srv.LANAddr)
+			} else if srv.LANWarn != "" {
+				fmt.Fprintf(os.Stderr, "[LAN Sync] disabled: %s\n", srv.LANWarn)
+			}
 			if !disableDrop {
 				fmt.Println("Tailcat Drop Dir:", cfg.Drop.ReceiveDir)
 			}

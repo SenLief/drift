@@ -485,3 +485,35 @@ func TestDropMacOSAppBundleSingleFile(t *testing.T) {
 		t.Fatalf("expected release-dir/Nested.app.zip: %v", err)
 	}
 }
+
+func TestLANInterfaceFilteringAndRanking(t *testing.T) {
+	if !isVirtualOrTunnelInterface(net.Interface{Name: "utun0", Flags: net.FlagUp | net.FlagPointToPoint | net.FlagMulticast}) {
+		t.Fatal("expected utun0 PointToPoint interface to be excluded")
+	}
+	if !isVirtualOrTunnelInterface(net.Interface{Name: "docker0", Flags: net.FlagUp | net.FlagMulticast}) {
+		t.Fatal("expected docker0 to be excluded")
+	}
+	if !isVirtualOrTunnelInterface(net.Interface{Name: "Meta", Flags: net.FlagUp | net.FlagMulticast}) {
+		t.Fatal("expected Clash/mihomo Meta TUN interface to be excluded")
+	}
+	if isVirtualOrTunnelInterface(net.Interface{Name: "en0", Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast}) {
+		t.Fatal("expected physical en0 NOT to be excluded")
+	}
+
+	if !isExcludedLANIPv4(net.ParseIP("198.18.0.1").To4()) {
+		t.Fatal("expected mihomo fake-ip 198.18.0.1 to be excluded")
+	}
+	if !isExcludedLANIPv4(net.ParseIP("100.64.1.2").To4()) {
+		t.Fatal("expected CGNAT/Tailscale 100.64.1.2 to be excluded")
+	}
+	if isExcludedLANIPv4(net.ParseIP("192.168.1.20").To4()) {
+		t.Fatal("expected 192.168.1.20 NOT to be excluded")
+	}
+	if isExcludedLANIPv4(net.ParseIP("10.255.21.184").To4()) {
+		t.Fatal("expected 10.255.21.184 NOT to be excluded")
+	}
+
+	if rWifi, rOther := lanInterfaceRank("en0", net.ParseIP("192.168.1.20").To4()), lanInterfaceRank("eth1", net.ParseIP("172.16.0.5").To4()); rWifi >= rOther {
+		t.Fatalf("expected en0 192.168.1.20 rank (%d) < eth1 172.16.0.5 rank (%d)", rWifi, rOther)
+	}
+}

@@ -120,10 +120,27 @@ func (a *driftApp) activeCustomDERPNodes() []drop.DERPNode {
 	return tunnel.EnabledDERPNodes(a.cfg.Server.CustomDERPNodes)
 }
 
+func (a *driftApp) currentSelfLANURL() string {
+	hostPrev := a.dropHost.State().LANURL
+	curSig := strings.TrimSpace(a.dropListenURL.Peek())
+	// Respect explicit overrides (e.g. unit tests) when dropListenURL differs from hostPrev.
+	if hostPrev == "" || curSig != hostPrev {
+		return curSig
+	}
+	next, changed := a.dropHost.RefreshLANURL()
+	if changed && next != "" {
+		a.runOnMain(func() {
+			a.dropListenURL.Set(next)
+		})
+		return next
+	}
+	return curSig
+}
+
 func (a *driftApp) selfDropAnnounce() droptransport.SelfAnnounce {
 	return droptransport.SelfAnnounce{
 		DeviceName: a.cfg.DeviceName,
-		LANURL:     strings.TrimSpace(a.dropListenURL.Peek()),
+		LANURL:     a.currentSelfLANURL(),
 		TailcatURL: strings.TrimSpace(a.dropTailcatURL.Peek()),
 		DERPNodes:  a.activeCustomDERPNodes(),
 	}
@@ -355,7 +372,7 @@ func (a *driftApp) openDropQR() {
 	if !a.isDropServerRunning() && !a.isTailcatDropRunning() {
 		a.setUnifiedDropEnabled(true)
 	}
-	lanURL := strings.TrimSpace(a.dropListenURL.Peek())
+	lanURL := a.currentSelfLANURL()
 	tcURL := strings.TrimSpace(a.dropTailcatURL.Peek())
 	if lanURL == "" && tcURL == "" {
 		a.toastError("请先开启快传接收服务")
@@ -368,7 +385,7 @@ func (a *driftApp) openDropQR() {
 
 func (a *driftApp) renderPairingQR(code string) {
 	devName := strings.TrimSpace(a.cfg.DeviceName)
-	lanURL := strings.TrimSpace(a.dropListenURL.Peek())
+	lanURL := a.currentSelfLANURL()
 	tcURL := strings.TrimSpace(a.dropTailcatURL.Peek())
 
 	payload := drop.BuildPairingQR(devName, lanURL, tcURL, code)

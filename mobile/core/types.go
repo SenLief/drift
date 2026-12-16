@@ -36,21 +36,21 @@ type EventListener interface {
 
 // EngineConfig configures the mobile Drop Engine.
 type EngineConfig struct {
-	DataDir        string   `json:"data_dir"`
-	ReceiveDir     string   `json:"receive_dir"`
-	DeviceName     string   `json:"device_name"`
-	Port           int      `json:"port,omitempty"`
-	MulticastAddr  string   `json:"multicast_addr,omitempty"`
-	AutoAccept     bool     `json:"auto_accept"`
+	DataDir            string          `json:"data_dir"`
+	ReceiveDir         string          `json:"receive_dir"`
+	DeviceName         string          `json:"device_name"`
+	Port               int             `json:"port,omitempty"`
+	MulticastAddr      string          `json:"multicast_addr,omitempty"`
+	AutoAccept         bool            `json:"auto_accept"`
 	AllowPeers         []string        `json:"allow_peers,omitempty"`
 	PresharedKey       string          `json:"preshared_key,omitempty"`
 	UseCustomDERP      bool            `json:"use_custom_derp,omitempty"`
 	DERPFallbackPublic bool            `json:"derp_fallback_public,omitempty"`
 	CustomDERPNodes    []drop.DERPNode `json:"custom_derp_nodes,omitempty"`
 	DERPMapJSON        string          `json:"derp_map_json,omitempty"`
-	MemLimitMB     int      `json:"mem_limit_mb,omitempty"`
-	IdleGraceSec   int      `json:"idle_grace_sec,omitempty"`
-	OfferTimeoutMs int      `json:"offer_timeout_ms,omitempty"`
+	MemLimitMB         int             `json:"mem_limit_mb,omitempty"`
+	IdleGraceSec       int             `json:"idle_grace_sec,omitempty"`
+	OfferTimeoutMs     int             `json:"offer_timeout_ms,omitempty"`
 }
 
 // ReceiverState describes the live status of the unified receiver (LAN fast-path + Tailcat P2P).
@@ -163,6 +163,8 @@ type TargetResult struct {
 	RouteKind   string `json:"route_kind,omitempty"`
 	ConnSummary string `json:"conn_summary,omitempty"`
 	LatencyMs   int64  `json:"latency_ms,omitempty"`
+	LANAddr     string `json:"lan_addr,omitempty"`
+	TailcatAddr string `json:"tailcat_addr,omitempty"`
 	Error       string `json:"error,omitempty"`
 }
 

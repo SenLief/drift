@@ -76,6 +76,7 @@ type Host struct {
 	lanLn         net.Listener
 	lanPort       int
 	lanURL        string
+	lanHostFixed  bool
 	lanErr        string
 	lanDiscCancel context.CancelFunc
 	lanWG         sync.WaitGroup
@@ -264,6 +265,7 @@ func (h *Host) StartLAN(cfg LANConfig) (HostState, error) {
 	h.lanLn = ln
 	h.lanPort = boundPort
 	h.lanURL = listenURL
+	h.lanHostFixed = strings.TrimSpace(cfg.LANHost) != ""
 	h.lanErr = ""
 	h.lanWG.Add(1)
 	var discCtx context.Context
@@ -297,6 +299,30 @@ func (h *Host) StartLAN(cfg LANConfig) (HostState, error) {
 	h.log("ok", "LAN", fmt.Sprintf("局域网快传接收已监听 %s -> %s", listenURL, cfg.ReceiveDir))
 	h.emitState()
 	return h.State(), nil
+}
+
+// RefreshLANURL re-evaluates the current best physical LAN IP while the LAN
+// HTTP listener is active (e.g. after switching Wi-Fi), returning the updated URL
+// and whether it changed.
+func (h *Host) RefreshLANURL() (string, bool) {
+	h.mu.Lock()
+	if h.lanLn == nil || h.lanHostFixed {
+		url := h.lanURL
+		h.mu.Unlock()
+		return url, false
+	}
+	port := h.lanPort
+	prev := h.lanURL
+	next := fmt.Sprintf("http://%s:%d", resolveLANHost(""), port)
+	changed := next != prev
+	if changed {
+		h.lanURL = next
+	}
+	h.mu.Unlock()
+	if changed {
+		h.emitState()
+	}
+	return next, changed
 }
 
 // RefreshLANAnnouncer updates LANURL and restarts the LAN multicast announcer when

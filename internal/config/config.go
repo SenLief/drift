@@ -71,6 +71,8 @@ type ServerConfig struct {
 	DataDir            string          `yaml:"data_dir"`
 	AllowPeers         []string        `yaml:"allow_peers,omitempty"`
 	RemotePeer         string          `yaml:"remote_peer,omitempty"`
+	RemoteLANAddr      string          `yaml:"remote_lan_addr,omitempty"`
+	LANPort            int             `yaml:"lan_port,omitempty"` // Server-side LAN direct sync port (default 7778; <0 disables)
 	Preshared          string          `yaml:"preshared_key,omitempty"`
 	UseCustomDERP      bool            `yaml:"use_custom_derp,omitempty"`
 	DERPFallbackPublic bool            `yaml:"derp_fallback_public,omitempty"`
