@@ -408,26 +408,7 @@ func (a *driftApp) refreshDropPeers() {
 					Latency:     out.Latency,
 				}
 				if out.Status == droptransport.PeerStatusOnline {
-					changed := false
-					nextSP := sp
-					if out.PeerName != "" && out.PeerName != sp.Name {
-						nextSP.Name = out.PeerName
-						changed = true
-					}
-					if out.PeerLANURL != "" && out.PeerLANURL != sp.LANAddr {
-						nextSP.LANAddr = out.PeerLANURL
-						changed = true
-					}
-					if out.PeerTailcatURL != "" && out.PeerTailcatURL != sp.TailcatAddr {
-						nextSP.TailcatAddr = out.PeerTailcatURL
-						nextSP.Addr = out.PeerTailcatURL
-						changed = true
-					}
-					if incomingDERP := tunnel.EnabledDERPNodes(out.PeerDERPNodes); len(incomingDERP) > 0 && !slices.Equal(incomingDERP, sp.DERPNodes) {
-						nextSP.DERPNodes = incomingDERP
-						changed = true
-					}
-					if changed {
+					if nextSP, changed := mergePeerCheckIntoSavedPeer(sp, out); changed {
 						updatedPeers = append(updatedPeers, nextSP)
 					}
 				}
@@ -873,6 +854,29 @@ func (a *driftApp) markPeerUnpaired(addr string) {
 	a.pruneOfflineSelections()
 }
 
+func mergePeerCheckIntoSavedPeer(sp config.SavedPeer, out droptransport.PeerCheckOutcome) (config.SavedPeer, bool) {
+	changed := false
+	nextSP := sp
+	if out.PeerName != "" && out.PeerName != sp.Name {
+		nextSP.Name = out.PeerName
+		changed = true
+	}
+	if out.PeerLANURL != "" && out.PeerLANURL != sp.LANAddr {
+		nextSP.LANAddr = out.PeerLANURL
+		changed = true
+	}
+	if out.PeerTailcatURL != "" && out.PeerTailcatURL != sp.TailcatAddr {
+		nextSP.TailcatAddr = out.PeerTailcatURL
+		nextSP.Addr = out.PeerTailcatURL
+		changed = true
+	}
+	if incomingDERP := tunnel.EnabledDERPNodes(out.PeerDERPNodes); len(incomingDERP) > 0 && !slices.Equal(incomingDERP, sp.DERPNodes) {
+		nextSP.DERPNodes = incomingDERP
+		changed = true
+	}
+	return nextSP, changed
+}
+
 func (a *driftApp) applyPeerCheckOutcome(primary string, out droptransport.PeerCheckOutcome) {
 	if primary == "" {
 		return
@@ -896,31 +900,11 @@ func (a *driftApp) applyPeerCheckOutcome(primary string, out droptransport.PeerC
 	}
 	// Persist any refreshed LAN/Tailcat endpoints returned by /v1/pair/check so
 	// subsequent transfers immediately hit the peer's latest LAN address.
-	cur := a.savedPeers.Peek()
-	for _, sp := range cur {
+	for _, sp := range a.savedPeers.Peek() {
 		if sp.PrimaryAddr() != primary {
 			continue
 		}
-		changed := false
-		nextSP := sp
-		if out.PeerName != "" && out.PeerName != sp.Name {
-			nextSP.Name = out.PeerName
-			changed = true
-		}
-		if out.PeerLANURL != "" && out.PeerLANURL != sp.LANAddr {
-			nextSP.LANAddr = out.PeerLANURL
-			changed = true
-		}
-		if out.PeerTailcatURL != "" && out.PeerTailcatURL != sp.TailcatAddr {
-			nextSP.TailcatAddr = out.PeerTailcatURL
-			nextSP.Addr = out.PeerTailcatURL
-			changed = true
-		}
-		if incomingDERP := tunnel.EnabledDERPNodes(out.PeerDERPNodes); len(incomingDERP) > 0 && !slices.Equal(incomingDERP, sp.DERPNodes) {
-			nextSP.DERPNodes = incomingDERP
-			changed = true
-		}
-		if changed {
+		if nextSP, changed := mergePeerCheckIntoSavedPeer(sp, out); changed {
 			a.upsertSavedPeerOnMain(nextSP, false)
 		}
 		break

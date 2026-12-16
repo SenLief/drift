@@ -355,7 +355,7 @@ func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, 
 					}
 					freshLAN := strings.TrimSpace(res.LANURL)
 					if freshLAN != "" && freshLAN != lanAddr && !isLoopbackHTTPURL(freshLAN) {
-						if lanOut, ok := tryLANPairCheck(ctx, keyFile, freshLAN, token, self, 800*time.Millisecond); ok && lanOut.Status == PeerStatusOnline {
+						if lanOut, ok := tryLANPairCheck(ctx, keyFile, freshLAN, token, self, 500*time.Millisecond); ok && lanOut.Status == PeerStatusOnline {
 							if lanOut.PeerLANURL == "" {
 								lanOut.PeerLANURL = freshLAN
 							}

@@ -77,6 +77,7 @@ type Host struct {
 	lanPort       int
 	lanURL        string
 	lanHostFixed  bool
+	lanRefreshAt  time.Time
 	lanErr        string
 	lanDiscCancel context.CancelFunc
 	lanWG         sync.WaitGroup
@@ -266,6 +267,7 @@ func (h *Host) StartLAN(cfg LANConfig) (HostState, error) {
 	h.lanPort = boundPort
 	h.lanURL = listenURL
 	h.lanHostFixed = strings.TrimSpace(cfg.LANHost) != ""
+	h.lanRefreshAt = time.Now()
 	h.lanErr = ""
 	h.lanWG.Add(1)
 	var discCtx context.Context
@@ -301,19 +303,46 @@ func (h *Host) StartLAN(cfg LANConfig) (HostState, error) {
 	return h.State(), nil
 }
 
+const lanURLRefreshCooldown = 3 * time.Second
+
 // RefreshLANURL re-evaluates the current best physical LAN IP while the LAN
-// HTTP listener is active (e.g. after switching Wi-Fi), returning the updated URL
-// and whether it changed.
+// HTTP listener is active (throttled to at most once every 3s to avoid repeated
+// net.Interfaces syscalls on hot paths).
 func (h *Host) RefreshLANURL() (string, bool) {
+	return h.refreshLANURL(false)
+}
+
+// RefreshLANURLNow immediately re-evaluates the current best physical LAN IP
+// without waiting for the cooldown (e.g. when opening the pairing QR modal).
+func (h *Host) RefreshLANURLNow() (string, bool) {
+	return h.refreshLANURL(true)
+}
+
+func (h *Host) refreshLANURL(force bool) (string, bool) {
 	h.mu.Lock()
 	if h.lanLn == nil || h.lanHostFixed {
 		url := h.lanURL
 		h.mu.Unlock()
 		return url, false
 	}
+	now := time.Now()
+	if !force && now.Sub(h.lanRefreshAt) < lanURLRefreshCooldown {
+		url := h.lanURL
+		h.mu.Unlock()
+		return url, false
+	}
 	port := h.lanPort
 	prev := h.lanURL
+	h.lanRefreshAt = now
+	h.mu.Unlock()
+
 	next := fmt.Sprintf("http://%s:%d", resolveLANHost(""), port)
+	h.mu.Lock()
+	if h.lanLn == nil || h.lanPort != port {
+		url := h.lanURL
+		h.mu.Unlock()
+		return url, false
+	}
 	changed := next != prev
 	if changed {
 		h.lanURL = next

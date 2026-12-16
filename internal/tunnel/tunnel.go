@@ -397,6 +397,19 @@ func (f *Forwarder) untrack(c net.Conn) {
 	f.mu.Unlock()
 }
 
+var forwarderBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 128*1024)
+		return &b
+	},
+}
+
+func copyWithPool(dst io.Writer, src io.Reader) {
+	bp := forwarderBufPool.Get().(*[]byte)
+	defer forwarderBufPool.Put(bp)
+	_, _ = io.CopyBuffer(dst, src, *bp)
+}
+
 func (f *Forwarder) acceptLoop(ctx context.Context) {
 	defer f.wg.Done()
 	for {
@@ -439,11 +452,11 @@ func (f *Forwarder) acceptLoop(ctx context.Context) {
 
 			done := make(chan struct{}, 2)
 			go func() {
-				_, _ = io.Copy(rc, lc)
+				copyWithPool(rc, lc)
 				done <- struct{}{}
 			}()
 			go func() {
-				_, _ = io.Copy(lc, rc)
+				copyWithPool(lc, rc)
 				done <- struct{}{}
 			}()
 

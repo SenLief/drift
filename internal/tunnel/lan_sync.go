@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -327,6 +328,88 @@ func (s *LANSyncServer) handleConn(conn net.Conn) {
 	handler(conn)
 }
 
+type cachedServerIdentity struct {
+	pub     key.NodePublic
+	psk     tailcat.PresharedKey
+	pskText []byte
+}
+
+type cachedClientKey struct {
+	modTime time.Time
+	size    int64
+	priv    key.NodePrivate
+	pubText []byte
+}
+
+var (
+	lanServerIDCacheMu sync.RWMutex
+	lanServerIDCache   = map[string]cachedServerIdentity{}
+
+	lanClientKeyCacheMu sync.RWMutex
+	lanClientKeyCache   = map[string]cachedClientKey{}
+)
+
+func loadCachedServerIdentity(remotePeer string) (cachedServerIdentity, error) {
+	norm := strings.TrimSpace(remotePeer)
+	lanServerIDCacheMu.RLock()
+	if c, ok := lanServerIDCache[norm]; ok {
+		lanServerIDCacheMu.RUnlock()
+		return c, nil
+	}
+	lanServerIDCacheMu.RUnlock()
+
+	pub, psk, err := ParseTailcatServerIdentity(norm)
+	if err != nil {
+		return cachedServerIdentity{}, err
+	}
+	pskText, err := psk.MarshalText()
+	if err != nil {
+		return cachedServerIdentity{}, err
+	}
+	entry := cachedServerIdentity{pub: pub, psk: psk, pskText: pskText}
+	lanServerIDCacheMu.Lock()
+	if len(lanServerIDCache) > 64 {
+		clear(lanServerIDCache)
+	}
+	lanServerIDCache[norm] = entry
+	lanServerIDCacheMu.Unlock()
+	return entry, nil
+}
+
+func loadCachedClientKey(keyFile string) (key.NodePrivate, []byte, error) {
+	if fi, err := os.Stat(keyFile); err == nil {
+		lanClientKeyCacheMu.RLock()
+		if c, ok := lanClientKeyCache[keyFile]; ok && c.size == fi.Size() && c.modTime.Equal(fi.ModTime()) {
+			lanClientKeyCacheMu.RUnlock()
+			return c.priv, c.pubText, nil
+		}
+		lanClientKeyCacheMu.RUnlock()
+	}
+
+	pk, err := LoadOrCreateKey(keyFile)
+	if err != nil {
+		return key.NodePrivate{}, nil, err
+	}
+	pubText, err := pk.NodeKey.Public().MarshalText()
+	if err != nil {
+		return key.NodePrivate{}, nil, err
+	}
+	if fi, err := os.Stat(keyFile); err == nil {
+		lanClientKeyCacheMu.Lock()
+		if len(lanClientKeyCache) > 32 {
+			clear(lanClientKeyCache)
+		}
+		lanClientKeyCache[keyFile] = cachedClientKey{
+			modTime: fi.ModTime(),
+			size:    fi.Size(),
+			priv:    pk.NodeKey,
+			pubText: pubText,
+		}
+		lanClientKeyCacheMu.Unlock()
+	}
+	return pk.NodeKey, pubText, nil
+}
+
 // DialLANSync opens a direct TCP connection to a Drift NAS over LAN and performs
 // 1-RTT mutual cryptographic authentication using the client's NodePrivate key and
 // the server's NodePublic + PresharedKey parsed from remoteTailcatAddr.
@@ -335,19 +418,11 @@ func DialLANSync(ctx context.Context, keyFile, remoteTailcatAddr, lanHostPort st
 	if lanHostPort == "" {
 		return nil, 0, errors.New("empty lan sync address")
 	}
-	serverPub, psk, err := ParseTailcatServerIdentity(remoteTailcatAddr)
+	srvID, err := loadCachedServerIdentity(remoteTailcatAddr)
 	if err != nil {
 		return nil, 0, err
 	}
-	pk, err := LoadOrCreateKey(keyFile)
-	if err != nil {
-		return nil, 0, err
-	}
-	pubText, err := pk.NodeKey.Public().MarshalText()
-	if err != nil {
-		return nil, 0, err
-	}
-	pskText, err := psk.MarshalText()
+	clientPriv, pubText, err := loadCachedClientKey(keyFile)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -357,11 +432,11 @@ func DialLANSync(ctx context.Context, keyFile, remoteTailcatAddr, lanHostPort st
 		return nil, 0, err
 	}
 
-	plain := make([]byte, 0, lanSyncNonceBytes+2+len(pskText))
+	plain := make([]byte, 0, lanSyncNonceBytes+2+len(srvID.pskText))
 	plain = append(plain, nonce[:]...)
 	plain = binary.BigEndian.AppendUint16(plain, servicePort)
-	plain = append(plain, pskText...)
-	sealed := pk.NodeKey.SealTo(serverPub, plain)
+	plain = append(plain, srvID.pskText...)
+	sealed := clientPriv.SealTo(srvID.pub, plain)
 
 	start := time.Now()
 	var dialer net.Dialer
@@ -408,7 +483,7 @@ func DialLANSync(ctx context.Context, keyFile, remoteTailcatAddr, lanHostPort st
 		return nil, 0, fmt.Errorf("%w: %v", ErrLANSyncAuthFailed, err)
 	}
 
-	ackPlain, ok := pk.NodeKey.OpenFrom(serverPub, ackBox)
+	ackPlain, ok := clientPriv.OpenFrom(srvID.pub, ackBox)
 	expectedAck := make([]byte, 0, 3+lanSyncNonceBytes+2)
 	expectedAck = append(expectedAck, 'O', 'K', ':')
 	expectedAck = append(expectedAck, nonce[:]...)
@@ -439,24 +514,32 @@ type lanSyncBeacon struct {
 	Port    int    `json:"port"`
 }
 
-func runLANSyncAnnouncer(ctx context.Context, serverPub key.NodePublic, port int, multicastAddr string) error {
+func openLANSyncMulticast(multicastAddr string) (*net.UDPConn, *net.UDPAddr, error) {
 	if strings.TrimSpace(multicastAddr) == "" {
 		multicastAddr = drop.DefaultMulticastAddr
 	}
 	gaddr, err := net.ResolveUDPAddr("udp4", multicastAddr)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	ifi := drop.PrimaryMulticastInterface()
 	conn, err := net.ListenMulticastUDP("udp4", ifi, gaddr)
 	if err != nil {
 		conn, err = net.ListenMulticastUDP("udp4", nil, gaddr)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
-	defer conn.Close()
 	_ = ipv4.NewPacketConn(conn).SetMulticastLoopback(true)
+	return conn, gaddr, nil
+}
+
+func runLANSyncAnnouncer(ctx context.Context, serverPub key.NodePublic, port int, multicastAddr string) error {
+	conn, gaddr, err := openLANSyncMulticast(multicastAddr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
 
 	selfKey := serverPub.String()
 	sendAnnounce := func() {
@@ -513,26 +596,14 @@ func runLANSyncAnnouncer(ctx context.Context, serverPub key.NodePublic, port int
 // DiscoverLANSyncServer sends a short UDP multicast probe on the local network to
 // locate the Drift NAS matching serverPub, returning "<ip>:<port>" when found.
 func DiscoverLANSyncServer(ctx context.Context, serverPub key.NodePublic, multicastAddr string, timeout time.Duration) (string, error) {
-	if strings.TrimSpace(multicastAddr) == "" {
-		multicastAddr = drop.DefaultMulticastAddr
-	}
 	if timeout <= 0 {
 		timeout = 350 * time.Millisecond
 	}
-	gaddr, err := net.ResolveUDPAddr("udp4", multicastAddr)
+	conn, gaddr, err := openLANSyncMulticast(multicastAddr)
 	if err != nil {
 		return "", err
 	}
-	ifi := drop.PrimaryMulticastInterface()
-	conn, err := net.ListenMulticastUDP("udp4", ifi, gaddr)
-	if err != nil {
-		conn, err = net.ListenMulticastUDP("udp4", nil, gaddr)
-		if err != nil {
-			return "", err
-		}
-	}
 	defer conn.Close()
-	_ = ipv4.NewPacketConn(conn).SetMulticastLoopback(true)
 
 	deadline := time.Now().Add(timeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {

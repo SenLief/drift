@@ -64,7 +64,7 @@ var (
 
 const (
 	lanCachePositiveTTL = 5 * time.Minute
-	lanCacheNegativeTTL = 20 * time.Second
+	lanCacheNegativeTTL = 2 * time.Minute // > DefaultPollIntervalSec (45s) so off-LAN polls pay 0ms overhead
 	lanProbeTimeout     = 700 * time.Millisecond
 )
 
@@ -75,40 +75,48 @@ func ResetLANSyncCache() {
 	lanSyncCacheMu.Unlock()
 }
 
-func resolveLANSyncCandidate(ctx context.Context, cfg *config.Config) (addr string, serverKey string, discovered bool) {
+func resolveLANSyncCandidate(ctx context.Context, cfg *config.Config) (addr string, cacheKey string) {
+	now := time.Now()
 	if explicit := tunnel.NormalizeLANSyncAddr(cfg.Server.RemoteLANAddr); explicit != "" {
-		return explicit, "", false
+		cacheKey = "explicit:" + explicit
+		lanSyncCacheMu.Lock()
+		if ent, ok := lanSyncCache[cacheKey]; ok && now.Before(ent.expiresAt) {
+			lanSyncCacheMu.Unlock()
+			return ent.addr, cacheKey
+		}
+		lanSyncCacheMu.Unlock()
+		return explicit, cacheKey
 	}
+
 	serverPub, _, err := tunnel.ParseTailcatServerIdentity(cfg.Server.RemotePeer)
 	if err != nil {
-		return "", "", false
+		return "", ""
 	}
-	serverKey = serverPub.String()
-	now := time.Now()
+	cacheKey = "disc:" + serverPub.String()
 	lanSyncCacheMu.Lock()
-	if ent, ok := lanSyncCache[serverKey]; ok && now.Before(ent.expiresAt) {
+	if ent, ok := lanSyncCache[cacheKey]; ok && now.Before(ent.expiresAt) {
 		lanSyncCacheMu.Unlock()
-		return ent.addr, serverKey, true
+		return ent.addr, cacheKey
 	}
 	lanSyncCacheMu.Unlock()
 
 	found, derr := tunnel.DiscoverLANSyncServer(ctx, serverPub, cfg.Drop.MulticastAddr, 350*time.Millisecond)
 	lanSyncCacheMu.Lock()
 	if derr == nil && found != "" {
-		lanSyncCache[serverKey] = lanCacheEntry{addr: found, expiresAt: time.Now().Add(lanCachePositiveTTL)}
+		lanSyncCache[cacheKey] = lanCacheEntry{addr: found, expiresAt: time.Now().Add(lanCachePositiveTTL)}
 	} else {
-		lanSyncCache[serverKey] = lanCacheEntry{addr: "", expiresAt: time.Now().Add(lanCacheNegativeTTL)}
+		lanSyncCache[cacheKey] = lanCacheEntry{addr: "", expiresAt: time.Now().Add(lanCacheNegativeTTL)}
 	}
 	lanSyncCacheMu.Unlock()
-	return found, serverKey, true
+	return found, cacheKey
 }
 
-func invalidateLANSyncCache(serverKey string) {
-	if serverKey == "" {
+func invalidateLANSyncCache(cacheKey string) {
+	if cacheKey == "" {
 		return
 	}
 	lanSyncCacheMu.Lock()
-	lanSyncCache[serverKey] = lanCacheEntry{addr: "", expiresAt: time.Now().Add(lanCacheNegativeTTL)}
+	lanSyncCache[cacheKey] = lanCacheEntry{addr: "", expiresAt: time.Now().Add(lanCacheNegativeTTL)}
 	lanSyncCacheMu.Unlock()
 }
 
@@ -272,7 +280,7 @@ func openProjectInternal(ctx context.Context, cfg *config.Config, proj config.Pr
 
 	// Strategy B (LAN-first -> Tailcat fallback): try authenticated LAN direct TCP first
 	// (either configured Server.RemoteLANAddr or multicast-discovered NAS matching ServerPublic).
-	if lanAddr, serverKey, discovered := resolveLANSyncCandidate(ctx, cfg); lanAddr != "" {
+	if lanAddr, cacheKey := resolveLANSyncCandidate(ctx, cfg); lanAddr != "" {
 		probeCtx, cancel := context.WithTimeout(ctx, lanProbeTimeout)
 		rtt, perr := tunnel.ProbeLANSync(probeCtx, cfg.Server.KeyFile, cfg.Server.RemotePeer, lanAddr)
 		cancel()
@@ -291,9 +299,7 @@ func openProjectInternal(ctx context.Context, cfg *config.Config, proj config.Pr
 				return lanSess, nil
 			}
 		}
-		if discovered {
-			invalidateLANSyncCache(serverKey)
-		}
+		invalidateLANSyncCache(cacheKey)
 	}
 
 	// Fallback: Tailcat WireGuard P2P / custom DERP tunnel.

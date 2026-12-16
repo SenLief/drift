@@ -301,3 +301,20 @@ func TestOpenProjectAndDriveLANFirst(t *testing.T) {
 		t.Fatalf("unexpected discovered projects over LAN: %+v", found)
 	}
 }
+
+func TestLANSyncExplicitAddrNegativeCache(t *testing.T) {
+	ResetLANSyncCache()
+	cfg := config.DefaultConfig()
+	cfg.Server.RemoteLANAddr = "192.0.2.1:7778"
+
+	addr1, key1 := resolveLANSyncCandidate(context.Background(), cfg)
+	if addr1 != "192.0.2.1:7778" || key1 == "" {
+		t.Fatalf("expected explicit addr on first lookup, got addr=%q key=%q", addr1, key1)
+	}
+	invalidateLANSyncCache(key1)
+
+	addr2, _ := resolveLANSyncCandidate(context.Background(), cfg)
+	if addr2 != "" {
+		t.Fatalf("expected negative-cached empty addr on second lookup, got %q", addr2)
+	}
+}
