@@ -2,8 +2,10 @@ package watcher
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,4 +73,70 @@ func TestDriveWatcherInitialAndDynamicSubdirSync(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("watcher Run did not exit promptly after context cancel")
 	}
+}
+
+func TestDriveWatcherLANUpgradeOnTickerAndNotify(t *testing.T) {
+	runCase := func(t *testing.T, viaNotify bool) {
+		t.Helper()
+		tmp := t.TempDir()
+		loc := filepath.Join(tmp, "loc")
+		rem := filepath.Join(tmp, "rem")
+		if err := os.MkdirAll(loc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rfs, err := syncer.OpenLocalFs(context.Background(), rem)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var lanReady atomic.Bool
+		notifyCh := make(chan struct{}, 1)
+		iv := 30 * time.Millisecond
+		if viaNotify {
+			iv = time.Hour
+		}
+
+		w := New(Options{
+			SyncOpts: syncer.SyncOptions{
+				ProjectName: "upgrade-test",
+				DeviceName:  "mac",
+				LocalDir:    loc,
+				RemoteFs:    rfs,
+				IgnoreGit:   true,
+			},
+			Debounce:           100 * time.Millisecond,
+			PollInterval:       time.Hour,
+			LANUpgradeInterval: iv,
+			LANUpgradeNotify:   notifyCh,
+			LANUpgradeCheck: func(context.Context) bool {
+				return lanReady.Load()
+			},
+		})
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- w.Run(ctx)
+		}()
+
+		time.Sleep(80 * time.Millisecond)
+		lanReady.Store(true)
+		if viaNotify {
+			notifyCh <- struct{}{}
+		}
+
+		select {
+		case runErr := <-errCh:
+			if !errors.Is(runErr, ErrUpgradeToLAN) {
+				t.Fatalf("expected ErrUpgradeToLAN, got %v", runErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for DriveWatcher to return ErrUpgradeToLAN")
+		}
+	}
+
+	t.Run("PeriodicTicker", func(t *testing.T) { runCase(t, false) })
+	t.Run("NetworkChangeNotify", func(t *testing.T) { runCase(t, true) })
 }

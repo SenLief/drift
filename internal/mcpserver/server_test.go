@@ -12,6 +12,7 @@ import (
 
 	"github.com/drift/drift/internal/config"
 	"github.com/drift/drift/internal/drop"
+	"github.com/drift/drift/internal/droptransport"
 )
 
 func callStdio(t *testing.T, srv *Server, reqs ...map[string]any) []rpcResponse {
@@ -287,5 +288,84 @@ func TestResolveEnvAPIKey(t *testing.T) {
 	t.Setenv(EnvAPIKey, "  drift-secret  ")
 	if got := ResolveEnvAPIKey(); got != "drift-secret" {
 		t.Fatalf("expected trimmed %s, got %q", EnvAPIKey, got)
+	}
+}
+
+func TestMCPDropUsesDualPathLANFirstRoute(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "drift.yaml")
+	const apiKey = "drift_mcp_route_test_key_0123456789"
+	cfg := config.DefaultConfig()
+	cfg.MCP.APIKey = apiKey
+	cfg.Server.KeyFile = filepath.Join(tmp, "key.json")
+	cfg.Drop.SavedPeers = []config.SavedPeer{
+		{
+			Name:        "Pixel9",
+			NodeKey:     "nodekey:pixel9-abc",
+			Addr:        "tailcat://tcPixel999",
+			LANAddr:     "http://192.168.1.88:7777",
+			TailcatAddr: "tailcat://tcPixel999",
+			PairToken:   "pair-tok-pixel9",
+			DERPNodes:   []drop.DERPNode{{Name: "HK", Host: "derp.example.com", DERPPort: 443}},
+		},
+	}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewWithKey(cfgPath, apiKey)
+	var gotFilesRoute, gotTextRoute droptransport.PeerRoute
+	srv.VerifyPeerRouteFn = func(_ context.Context, _ *config.Config, sp config.SavedPeer) droptransport.PeerCheckOutcome {
+		if sp.LANAddr != "http://192.168.1.88:7777" || sp.NodeKey != "nodekey:pixel9-abc" || sp.PairToken != "pair-tok-pixel9" {
+			t.Fatalf("VerifyPeerRouteFn missing peer route metadata: %+v", sp)
+		}
+		return droptransport.PeerCheckOutcome{
+			Status:      droptransport.PeerStatusOnline,
+			ActiveURL:   sp.LANAddr,
+			RouteKind:   "lan",
+			ConnSummary: "局域网直连 (2ms)",
+			Latency:     2 * time.Millisecond,
+		}
+	}
+	srv.SendDropFilesRouteFn = func(_ context.Context, _ *config.Config, route droptransport.PeerRoute, _ string, _ []string, onRoute func(droptransport.PeerCheckOutcome)) error {
+		gotFilesRoute = route
+		if onRoute != nil {
+			onRoute(droptransport.PeerCheckOutcome{Status: droptransport.PeerStatusOnline, RouteKind: "lan", ConnSummary: "局域网直连 (2ms)"})
+		}
+		return nil
+	}
+	srv.SendDropTextRouteFn = func(_ context.Context, _ *config.Config, route droptransport.PeerRoute, _ string, onRoute func(droptransport.PeerCheckOutcome)) error {
+		gotTextRoute = route
+		if onRoute != nil {
+			onRoute(droptransport.PeerCheckOutcome{Status: droptransport.PeerStatusOnline, RouteKind: "lan", ConnSummary: "局域网直连 (1ms)"})
+		}
+		return nil
+	}
+
+	resps := callStdio(t, srv,
+		map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "drift_drop_peers", "arguments": map[string]any{"probe": true}},
+		},
+		map[string]any{
+			"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+			"params": map[string]any{"name": "drift_drop_send_files", "arguments": map[string]any{"paths": []string{"/tmp/a.txt"}, "targets": []string{"Pixel9"}}},
+		},
+		map[string]any{
+			"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+			"params": map[string]any{"name": "drift_drop_send_text", "arguments": map[string]any{"text": "hi lan", "targets": []string{"Pixel9"}}},
+		},
+	)
+	if gotFilesRoute.LANAddr != "http://192.168.1.88:7777" || gotFilesRoute.TailcatAddr != "tailcat://tcPixel999" || gotFilesRoute.PairToken != "pair-tok-pixel9" || len(gotFilesRoute.DERPNodes) != 1 {
+		t.Fatalf("unexpected MCP files route: %+v", gotFilesRoute)
+	}
+	if gotTextRoute.LANAddr != "http://192.168.1.88:7777" || gotTextRoute.NodeKey != "nodekey:pixel9-abc" {
+		t.Fatalf("unexpected MCP text route: %+v", gotTextRoute)
+	}
+	peersOut := extractToolJSON(t, resps[0])
+	saved := peersOut["saved_peers"].([]any)
+	first := saved[0].(map[string]any)
+	if first["route_kind"] != "lan" || first["online"] != true {
+		t.Fatalf("expected MCP probe to report route_kind=lan, got %+v", first)
 	}
 }

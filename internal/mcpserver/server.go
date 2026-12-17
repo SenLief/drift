@@ -16,6 +16,7 @@ import (
 
 	"github.com/drift/drift/internal/config"
 	"github.com/drift/drift/internal/drop"
+	"github.com/drift/drift/internal/droptransport"
 	"github.com/drift/drift/internal/remote"
 	"github.com/drift/drift/internal/syncer"
 	"github.com/drift/drift/internal/tunnel"
@@ -86,11 +87,15 @@ type Server struct {
 	AuthKey string
 
 	// Injectable hooks for deterministic testing.
-	DiscoverRemoteFn func(context.Context, *config.Config) ([]remote.RemoteProjectInfo, error)
-	ScanLANFn        func(context.Context, drop.PeerInfo, string, time.Duration) ([]drop.PeerInfo, error)
-	ProbePeerFn      func(context.Context, *config.Config, string) (bool, time.Duration)
-	SendDropFilesFn  func(context.Context, *config.Config, string, []string) error
-	SendDropTextFn   func(context.Context, *config.Config, string, string) error
+	DiscoverRemoteFn     func(context.Context, *config.Config) ([]remote.RemoteProjectInfo, error)
+	ScanLANFn            func(context.Context, drop.PeerInfo, string, time.Duration) ([]drop.PeerInfo, error)
+	VerifyPeerRouteFn    func(context.Context, *config.Config, config.SavedPeer) droptransport.PeerCheckOutcome
+	SendDropFilesRouteFn func(context.Context, *config.Config, droptransport.PeerRoute, string, []string, func(droptransport.PeerCheckOutcome)) error
+	SendDropTextRouteFn  func(context.Context, *config.Config, droptransport.PeerRoute, string, func(droptransport.PeerCheckOutcome)) error
+	// Legacy single-URL hooks (when explicitly overridden in tests, take precedence).
+	ProbePeerFn     func(context.Context, *config.Config, string) (bool, time.Duration)
+	SendDropFilesFn func(context.Context, *config.Config, string, []string) error
+	SendDropTextFn  func(context.Context, *config.Config, string, string) error
 
 	writeMu sync.Mutex
 }
@@ -105,13 +110,13 @@ func NewWithKey(cfgPath, providedKey string) *Server {
 		cfgPath = config.DefaultConfigPath()
 	}
 	return &Server{
-		CfgPath:          cfgPath,
-		AuthKey:          strings.TrimSpace(providedKey),
-		DiscoverRemoteFn: remote.DiscoverRemoteProjects,
-		ScanLANFn:        drop.ScanOnce,
-		ProbePeerFn:      remote.ProbeDropPeer,
-		SendDropFilesFn:  remote.SendDrop,
-		SendDropTextFn:   remote.SendDropText,
+		CfgPath:              cfgPath,
+		AuthKey:              strings.TrimSpace(providedKey),
+		DiscoverRemoteFn:     remote.DiscoverRemoteProjects,
+		ScanLANFn:            drop.ScanOnce,
+		VerifyPeerRouteFn:    remote.VerifyDropPeerRoute,
+		SendDropFilesRouteFn: remote.SendDropFilesRoute,
+		SendDropTextRouteFn:  remote.SendDropTextRoute,
 	}
 }
 
@@ -767,13 +772,39 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		for _, sp := range cfg.Drop.SavedPeers {
 			row := map[string]any{
 				"name": sp.Name,
-				"addr": sp.Addr,
+				"addr": sp.PrimaryAddr(),
+			}
+			if sp.NodeKey != "" {
+				row["node_key"] = sp.NodeKey
+			}
+			if sp.LANAddr != "" {
+				row["lan_addr"] = sp.LANAddr
+			}
+			if sp.TailcatAddr != "" {
+				row["tailcat_addr"] = sp.TailcatAddr
 			}
 			if in.Probe {
-				ok, lat := s.ProbePeerFn(ctx, cfg, sp.Addr)
-				row["online"] = ok
-				if ok {
-					row["latency_ms"] = lat.Milliseconds()
+				if s.ProbePeerFn != nil {
+					ok, lat := s.ProbePeerFn(ctx, cfg, sp.PrimaryAddr())
+					row["online"] = ok
+					if ok {
+						row["latency_ms"] = lat.Milliseconds()
+					}
+				} else {
+					out := s.VerifyPeerRouteFn(ctx, cfg, sp)
+					row["online"] = out.Status == droptransport.PeerStatusOnline
+					if out.Status == droptransport.PeerStatusUnpaired {
+						row["unpaired"] = true
+					}
+					if out.RouteKind != "" {
+						row["route_kind"] = out.RouteKind
+					}
+					if out.ConnSummary != "" {
+						row["conn_summary"] = out.ConnSummary
+					}
+					if out.Status == droptransport.PeerStatusOnline {
+						row["latency_ms"] = out.Latency.Milliseconds()
+					}
 				}
 			}
 			savedOut = append(savedOut, row)
@@ -799,14 +830,30 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		results := make([]map[string]any, 0, len(in.Targets))
 		allOK := true
 		for _, rawT := range in.Targets {
-			addr, label := resolveTarget(cfg, rawT)
-			err := s.SendDropFilesFn(ctx, cfg, addr, in.Paths)
+			route, addr, label, _ := remote.ResolveDropTarget(cfg, rawT)
+			var (
+				err          error
+				routeOutcome droptransport.PeerCheckOutcome
+			)
+			if s.SendDropFilesFn != nil {
+				err = s.SendDropFilesFn(ctx, cfg, addr, in.Paths)
+			} else {
+				err = s.SendDropFilesRouteFn(ctx, cfg, route, label, in.Paths, func(out droptransport.PeerCheckOutcome) {
+					routeOutcome = out
+				})
+			}
+			item := map[string]any{"target": label, "addr": addr, "ok": err == nil}
+			if routeOutcome.RouteKind != "" {
+				item["route_kind"] = routeOutcome.RouteKind
+			}
+			if routeOutcome.ConnSummary != "" {
+				item["conn_summary"] = routeOutcome.ConnSummary
+			}
 			if err != nil {
 				allOK = false
-				results = append(results, map[string]any{"target": label, "addr": addr, "ok": false, "error": err.Error()})
-			} else {
-				results = append(results, map[string]any{"target": label, "addr": addr, "ok": true})
+				item["error"] = err.Error()
 			}
+			results = append(results, item)
 		}
 		return jsonResult(map[string]any{"ok": allOK, "sent_paths": len(in.Paths), "results": results}, !allOK)
 
@@ -825,31 +872,36 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		results := make([]map[string]any, 0, len(in.Targets))
 		allOK := true
 		for _, rawT := range in.Targets {
-			addr, label := resolveTarget(cfg, rawT)
-			err := s.SendDropTextFn(ctx, cfg, addr, in.Text)
+			route, addr, label, _ := remote.ResolveDropTarget(cfg, rawT)
+			var (
+				err          error
+				routeOutcome droptransport.PeerCheckOutcome
+			)
+			if s.SendDropTextFn != nil {
+				err = s.SendDropTextFn(ctx, cfg, addr, in.Text)
+			} else {
+				err = s.SendDropTextRouteFn(ctx, cfg, route, in.Text, func(out droptransport.PeerCheckOutcome) {
+					routeOutcome = out
+				})
+			}
+			item := map[string]any{"target": label, "addr": addr, "ok": err == nil}
+			if routeOutcome.RouteKind != "" {
+				item["route_kind"] = routeOutcome.RouteKind
+			}
+			if routeOutcome.ConnSummary != "" {
+				item["conn_summary"] = routeOutcome.ConnSummary
+			}
 			if err != nil {
 				allOK = false
-				results = append(results, map[string]any{"target": label, "addr": addr, "ok": false, "error": err.Error()})
-			} else {
-				results = append(results, map[string]any{"target": label, "addr": addr, "ok": true})
+				item["error"] = err.Error()
 			}
+			results = append(results, item)
 		}
 		return jsonResult(map[string]any{"ok": allOK, "results": results}, !allOK)
 
 	default:
 		return errResult("unknown tool: " + name)
 	}
-}
-
-func resolveTarget(cfg *config.Config, raw string) (addr, label string) {
-	q := strings.TrimSpace(raw)
-	for _, sp := range cfg.Drop.SavedPeers {
-		if strings.EqualFold(sp.Name, q) {
-			return config.NormalizeDropAddr(sp.Addr), sp.Name
-		}
-	}
-	norm := config.NormalizeDropAddr(q)
-	return norm, q
 }
 
 func syncErrorResult(err error, connSummary string) toolCallResult {

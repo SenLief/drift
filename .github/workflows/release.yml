@@ -15,12 +15,9 @@ permissions:
   contents: write
   packages: write
 
-env:
-  APPLE_CODESIGN_VERSION: "0.29.0"
-
 jobs:
   build:
-    name: Build macOS (arm64), Linux (amd64) & Windows (amd64)
+    name: Build Linux (amd64) & Windows (amd64)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -31,38 +28,23 @@ jobs:
       - name: Load slim build tags
         run: echo "SLIM_TAGS=$(tr -d '\r\n ' < scripts/slim-tags.txt)" >> "$GITHUB_ENV"
 
-      - name: Validate & prepare desktop signing certificates (Fail-Closed)
+      - name: Validate & prepare Windows signing certificate (Fail-Closed)
         env:
-          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           set -euo pipefail
           MISSING=()
-          [ -n "${MACOS_CERT_P12_BASE64}" ] || MISSING+=("MACOS_CERT_P12_BASE64")
-          [ -n "${MACOS_CERT_PASSWORD}" ] || MISSING+=("MACOS_CERT_PASSWORD")
           [ -n "${WINDOWS_CERT_PFX_BASE64}" ] || MISSING+=("WINDOWS_CERT_PFX_BASE64")
           [ -n "${WINDOWS_CERT_PASSWORD}" ] || MISSING+=("WINDOWS_CERT_PASSWORD")
           if [ "${#MISSING[@]}" -gt 0 ]; then
-            echo "::error::Missing required desktop signing secrets: ${MISSING[*]}. Run ./scripts/init-signing-keys.sh locally and configure GitHub Repository Secrets."
+            echo "::error::Missing required Windows signing secrets: ${MISSING[*]}. Run ./scripts/init-signing-keys.sh locally and configure GitHub Repository Secrets."
             exit 1
           fi
 
           SIGN_DIR="${RUNNER_TEMP}/signing"
           mkdir -p "${SIGN_DIR}"
           chmod 700 "${SIGN_DIR}"
-
-          # Decode macOS .p12 and normalize to PEM (supports both OpenSSL 3 modern and legacy PKCS#12)
-          printf '%s' "${MACOS_CERT_P12_BASE64}" | tr -d '[:space:]' | base64 -d > "${SIGN_DIR}/macos.p12"
-          printf '%s' "${MACOS_CERT_PASSWORD}" > "${SIGN_DIR}/macos.pass"
-          chmod 600 "${SIGN_DIR}/macos.p12" "${SIGN_DIR}/macos.pass"
-          if ! openssl pkcs12 -in "${SIGN_DIR}/macos.p12" -nodes -passin "file:${SIGN_DIR}/macos.pass" -out "${SIGN_DIR}/macos-combined.pem" 2>/dev/null; then
-            openssl pkcs12 -legacy -in "${SIGN_DIR}/macos.p12" -nodes -passin "file:${SIGN_DIR}/macos.pass" -out "${SIGN_DIR}/macos-combined.pem"
-          fi
-          chmod 600 "${SIGN_DIR}/macos-combined.pem"
-          echo "macOS signing certificate:"
-          openssl x509 -in "${SIGN_DIR}/macos-combined.pem" -noout -subject -dates -fingerprint -sha256
 
           # Decode Windows .pfx and normalize to cert/key PEM
           printf '%s' "${WINDOWS_CERT_PFX_BASE64}" | tr -d '[:space:]' | base64 -d > "${SIGN_DIR}/windows.pfx"
@@ -79,29 +61,12 @@ jobs:
           openssl x509 -in "${SIGN_DIR}/windows-cert.pem" -noout -subject -dates -fingerprint -sha256
 
           echo "DRIFT_SIGN_DIR=${SIGN_DIR}" >> "$GITHUB_ENV"
-          echo "DRIFT_MACOS_PEM_PATH=${SIGN_DIR}/macos-combined.pem" >> "$GITHUB_ENV"
-          echo "DRIFT_REQUIRE_MACOS_SIGNING=1" >> "$GITHUB_ENV"
 
-      - name: Install desktop signing tools (rcodesign & osslsigncode)
+      - name: Install Windows signing tool (osslsigncode)
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends osslsigncode
-
-          RC_DIR="${RUNNER_TEMP}/rcodesign"
-          mkdir -p "${RC_DIR}"
-          RC_URL="https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F${APPLE_CODESIGN_VERSION}/apple-codesign-${APPLE_CODESIGN_VERSION}-x86_64-unknown-linux-musl.tar.gz"
-          curl -fsSL --retry 3 "${RC_URL}" -o "${RC_DIR}/rcodesign.tar.gz"
-          tar -xzf "${RC_DIR}/rcodesign.tar.gz" -C "${RC_DIR}"
-          RC_BIN="$(find "${RC_DIR}" -type f -name rcodesign | head -n 1)"
-          if [ -z "${RC_BIN}" ]; then
-            echo "::error::Failed to locate rcodesign binary in archive"
-            exit 1
-          fi
-          mkdir -p "${RUNNER_TEMP}/bin"
-          install -m 0755 "${RC_BIN}" "${RUNNER_TEMP}/bin/rcodesign"
-          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
-          "${RUNNER_TEMP}/bin/rcodesign" --version
           osslsigncode --version
 
       - name: Resolve release version
@@ -184,35 +149,184 @@ jobs:
           (cd staging/windows && zip -9 ../../release-assets/drift-windows-amd64.zip drift.exe)
           (cd staging/windows && zip -9 ../../release-assets/drift-gui-windows-amd64.zip drift-gui.exe)
 
-      - name: Build & Sign macOS Apple Silicon arm64 (CLI & Drift.app)
-        run: |
-          set -euo pipefail
-          mkdir -p staging/darwin
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build \
-            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w ${VERSION_LDFLAGS}" \
-            -o staging/darwin/drift ./cmd/drift
-          rcodesign sign \
-            --pem-file "${DRIFT_MACOS_PEM_PATH}" \
-            --timestamp-url none \
-            staging/darwin/drift
-          rcodesign print-signature-info staging/darwin/drift | head -n 30
-          tar -C staging/darwin -cJf release-assets/drift-darwin-arm64.tar.xz drift
-
-          chmod +x scripts/build-macos-app.sh
-          ./scripts/build-macos-app.sh arm64
-          test -f dist/Drift.app/Contents/_CodeSignature/CodeResources
-          rcodesign print-signature-info dist/Drift.app | head -n 40
-          (cd dist && zip -9 -r ../release-assets/Drift-darwin-arm64.app.zip Drift.app)
-          tar -C dist -cJf release-assets/Drift-darwin-arm64.app.tar.xz Drift.app
-
-      - name: Cleanup desktop signing materials
+      - name: Cleanup Windows signing materials
         if: always()
         run: rm -rf "${RUNNER_TEMP}/signing"
 
-      - name: Upload desktop/CLI artifacts
+      - name: Upload Linux & Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: drift-desktop-assets
+          path: release-assets/*
+
+  macos:
+    name: Build, Sign & Package macOS (arm64)
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Load slim build tags
+        run: echo "SLIM_TAGS=$(tr -d '\r\n ' < scripts/slim-tags.txt)" >> "$GITHUB_ENV"
+
+      - name: Resolve release version
+        run: |
+          chmod +x scripts/version.sh scripts/build-macos-app.sh
+          if [ -n "${{ inputs.tag }}" ]; then
+            VER="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME}"
+          else
+            VER="$(./scripts/version.sh tag)"
+          fi
+          COMMIT="${GITHUB_SHA:0:7}"
+          echo "DRIFT_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "DRIFT_COMMIT=${COMMIT}" >> "$GITHUB_ENV"
+          echo "VERSION_LDFLAGS=-X github.com/drift/drift/internal/version.Version=${VER} -X github.com/drift/drift/internal/version.Commit=${COMMIT}" >> "$GITHUB_ENV"
+          echo "Resolved macOS version: ${VER} (${COMMIT})"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Import macOS signing certificate into temporary Keychain (Fail-Closed)
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [ -n "${MACOS_CERT_P12_BASE64}" ] || MISSING+=("MACOS_CERT_P12_BASE64")
+          [ -n "${MACOS_CERT_PASSWORD}" ] || MISSING+=("MACOS_CERT_PASSWORD")
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::Missing required macOS signing secrets: ${MISSING[*]}. Run ./scripts/init-signing-keys.sh locally or configure an Apple Developer ID .p12 in GitHub Repository Secrets."
+            exit 1
+          fi
+
+          SIGN_DIR="${RUNNER_TEMP}/signing"
+          mkdir -p "${SIGN_DIR}"
+          chmod 700 "${SIGN_DIR}"
+          P12_PATH="${SIGN_DIR}/macos.p12"
+          PASS_FILE="${SIGN_DIR}/macos.pass"
+          CERT_PEM="${SIGN_DIR}/macos-cert.pem"
+          KEYCHAIN_PATH="${SIGN_DIR}/drift-build.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+
+          printf '%s' "${MACOS_CERT_P12_BASE64}" | tr -d '[:space:]' | base64 -d > "${P12_PATH}"
+          printf '%s' "${MACOS_CERT_PASSWORD}" > "${PASS_FILE}"
+          chmod 600 "${P12_PATH}" "${PASS_FILE}"
+
+          if ! openssl pkcs12 -in "${P12_PATH}" -clcerts -nokeys -passin "file:${PASS_FILE}" -out "${CERT_PEM}" 2>/dev/null; then
+            openssl pkcs12 -legacy -in "${P12_PATH}" -clcerts -nokeys -passin "file:${PASS_FILE}" -out "${CERT_PEM}"
+          fi
+          CERT_SUBJECT="$(openssl x509 -in "${CERT_PEM}" -noout -subject)"
+          CERT_SHA1="$(openssl x509 -in "${CERT_PEM}" -noout -fingerprint -sha1 | sed 's/^.*=//; s/://g')"
+          echo "macOS signing certificate: ${CERT_SUBJECT}"
+          openssl x509 -in "${CERT_PEM}" -noout -dates -fingerprint -sha256
+
+          IS_DEVID=0
+          if printf '%s' "${CERT_SUBJECT}" | grep -Fq "Developer ID Application"; then
+            IS_DEVID=1
+            echo "Detected Apple Developer ID Application certificate (enabling Hardened Runtime + Apple Timestamp)."
+          else
+            echo "::notice::Signing with non-Apple self-signed certificate (${CERT_SUBJECT}). Gatekeeper still quarantines browser downloads unless an Apple Developer ID Application cert + Apple Notarization secrets are configured."
+          fi
+
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${P12_PATH}" \
+            -k "${KEYCHAIN_PATH}" \
+            -P "${MACOS_CERT_PASSWORD}" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" $(security list-keychains -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}" >/dev/null
+
+          echo "DRIFT_MACOS_KEYCHAIN=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+          echo "DRIFT_MACOS_SIGN_IDENTITY=${CERT_SHA1}" >> "$GITHUB_ENV"
+          echo "DRIFT_MACOS_IS_DEVID=${IS_DEVID}" >> "$GITHUB_ENV"
+          echo "DRIFT_REQUIRE_MACOS_SIGNING=1" >> "$GITHUB_ENV"
+
+      - name: Build, Sign, Notarize (if configured) & Package macOS arm64
+        env:
+          APPLE_NOTARY_API_KEY_BASE64: ${{ secrets.APPLE_NOTARY_API_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets staging/darwin
+
+          # 1. Build & natively codesign CLI binary
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build \
+            -trimpath -tags="${SLIM_TAGS}" -ldflags="-s -w ${VERSION_LDFLAGS}" \
+            -o staging/darwin/drift ./cmd/drift
+          CLI_SIGN_ARGS=(--force --keychain "${DRIFT_MACOS_KEYCHAIN}")
+          if [ "${DRIFT_MACOS_IS_DEVID}" = "1" ]; then
+            CLI_SIGN_ARGS+=(--options runtime --timestamp)
+          else
+            CLI_SIGN_ARGS+=(--timestamp=none)
+          fi
+          codesign "${CLI_SIGN_ARGS[@]}" --sign "${DRIFT_MACOS_SIGN_IDENTITY}" staging/darwin/drift
+          codesign --verify --strict --verbose=2 staging/darwin/drift
+          tar -C staging/darwin -cJf release-assets/drift-darwin-arm64.tar.xz drift
+
+          # 2. Build, natively codesign & verify Drift.app + Drift-darwin-arm64.dmg
+          ./scripts/build-macos-app.sh arm64 --dmg
+          test -f dist/Drift.app/Contents/_CodeSignature/CodeResources
+          codesign --verify --deep --strict --verbose=2 dist/Drift.app
+
+          # 3. Optional Apple Notarization + Stapling (eliminates Gatekeeper xattr requirement completely)
+          if [ "${DRIFT_MACOS_IS_DEVID}" = "1" ] && [ -n "${APPLE_NOTARY_API_KEY_BASE64}" ] && [ -n "${APPLE_NOTARY_KEY_ID}" ] && [ -n "${APPLE_NOTARY_ISSUER_ID}" ]; then
+            NOTARY_KEY="${RUNNER_TEMP}/signing/AuthKey_${APPLE_NOTARY_KEY_ID}.p8"
+            printf '%s' "${APPLE_NOTARY_API_KEY_BASE64}" | tr -d '[:space:]' | base64 -d > "${NOTARY_KEY}"
+            chmod 600 "${NOTARY_KEY}"
+
+            echo "Submitting Drift-darwin-arm64.dmg for Apple Notarization..."
+            xcrun notarytool submit dist/Drift-darwin-arm64.dmg \
+              --key "${NOTARY_KEY}" \
+              --key-id "${APPLE_NOTARY_KEY_ID}" \
+              --issuer "${APPLE_NOTARY_ISSUER_ID}" \
+              --wait
+            xcrun stapler staple dist/Drift-darwin-arm64.dmg
+            xcrun stapler validate dist/Drift-darwin-arm64.dmg
+
+            ditto -c -k --sequesterRsrc --keepParent dist/Drift.app "${RUNNER_TEMP}/Drift-notary.zip"
+            echo "Submitting Drift.app for Apple Notarization..."
+            xcrun notarytool submit "${RUNNER_TEMP}/Drift-notary.zip" \
+              --key "${NOTARY_KEY}" \
+              --key-id "${APPLE_NOTARY_KEY_ID}" \
+              --issuer "${APPLE_NOTARY_ISSUER_ID}" \
+              --wait
+            xcrun stapler staple dist/Drift.app
+            xcrun stapler validate dist/Drift.app
+            spctl --assess --type execute --verbose=4 dist/Drift.app
+          elif [ "${DRIFT_MACOS_IS_DEVID}" = "1" ]; then
+            echo "::warning::Apple Developer ID cert detected, but APPLE_NOTARY_API_KEY_BASE64 / APPLE_NOTARY_KEY_ID / APPLE_NOTARY_ISSUER_ID secrets are not set — skipping notarization."
+          fi
+
+          # 4. Package with native macOS ditto (preserves code signatures, resource forks & symlinks)
+          ditto -c -k --sequesterRsrc --keepParent dist/Drift.app release-assets/Drift-darwin-arm64.app.zip
+          tar -C dist -cJf release-assets/Drift-darwin-arm64.app.tar.xz Drift.app
+          cp dist/Drift-darwin-arm64.dmg release-assets/Drift-darwin-arm64.dmg
+          ls -lh release-assets/
+
+      - name: Cleanup macOS temporary Keychain & signing materials
+        if: always()
+        run: |
+          if [ -n "${DRIFT_MACOS_KEYCHAIN:-}" ] && [ -f "${DRIFT_MACOS_KEYCHAIN}" ]; then
+            security delete-keychain "${DRIFT_MACOS_KEYCHAIN}" || true
+          fi
+          rm -rf "${RUNNER_TEMP}/signing" "${RUNNER_TEMP}/Drift-notary.zip"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: drift-macos-assets
           path: release-assets/*
 
   android:
@@ -330,13 +444,19 @@ jobs:
 
   publish:
     name: Generate SHA256SUMS & Publish GitHub Release
-    needs: [build, android]
+    needs: [build, macos, android]
     runs-on: ubuntu-latest
     steps:
-      - name: Download desktop/CLI artifacts
+      - name: Download Linux & Windows artifacts
         uses: actions/download-artifact@v4
         with:
           name: drift-desktop-assets
+          path: release-assets
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: drift-macos-assets
           path: release-assets
 
       - name: Download Android artifact

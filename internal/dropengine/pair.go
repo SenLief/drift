@@ -16,6 +16,7 @@ import (
 // TrustedPeer represents a mutually paired remote device tracked by PairRegistry.
 type TrustedPeer struct {
 	Name        string
+	NodeKey     string
 	Addr        string
 	LANAddr     string
 	TailcatAddr string
@@ -140,6 +141,7 @@ func (r *PairRegistry) HandlePairRequest(req drop.PairRequest, self droptranspor
 
 	peer := TrustedPeer{
 		Name:        peerName,
+		NodeKey:     strings.TrimSpace(req.PeerNodeKey),
 		Addr:        primary,
 		LANAddr:     lan,
 		TailcatAddr: tc,
@@ -157,6 +159,7 @@ func (r *PairRegistry) HandlePairRequest(req drop.PairRequest, self droptranspor
 	return drop.PairResponse{
 		Accepted:   true,
 		DeviceName: self.DeviceName,
+		NodeKey:    self.NodeKey,
 		LANURL:     self.LANURL,
 		TailcatURL: self.TailcatURL,
 		PairToken:  tok,
@@ -174,6 +177,10 @@ func (r *PairRegistry) HandlePairCheck(req drop.PairCheckRequest, self droptrans
 	if ok {
 		if n := strings.TrimSpace(req.PeerName); n != "" && n != peer.Name {
 			peer.Name = n
+			changed = true
+		}
+		if nk := strings.TrimSpace(req.PeerNodeKey); nk != "" && nk != peer.NodeKey {
+			peer.NodeKey = nk
 			changed = true
 		}
 		if lan := strings.TrimSpace(req.PeerLANURL); lan != "" && lan != peer.LANAddr {
@@ -204,6 +211,7 @@ func (r *PairRegistry) HandlePairCheck(req drop.PairCheckRequest, self droptrans
 	return drop.PairCheckResponse{
 		Valid:      true,
 		DeviceName: self.DeviceName,
+		NodeKey:    self.NodeKey,
 		LANURL:     self.LANURL,
 		TailcatURL: self.TailcatURL,
 		DERPNodes:  self.DERPNodes,

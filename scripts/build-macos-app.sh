@@ -63,12 +63,18 @@ cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
 PLIST
 
 SIGNED_FIXED=0
+IS_APPLE_DEVID=0
 if [ -n "${DRIFT_MACOS_PEM_PATH:-}" ]; then
   if ! command -v rcodesign >/dev/null 2>&1; then
     echo "error: DRIFT_MACOS_PEM_PATH is set but rcodesign is not installed" >&2
     exit 1
   fi
-  rcodesign sign --pem-file "${DRIFT_MACOS_PEM_PATH}" --timestamp-url none "${APP_DIR}"
+  if openssl x509 -in "${DRIFT_MACOS_PEM_PATH}" -noout -subject 2>/dev/null | grep -Fq "Developer ID Application"; then
+    IS_APPLE_DEVID=1
+    rcodesign sign --pem-file "${DRIFT_MACOS_PEM_PATH}" --code-signature-flags runtime --timestamp-url "http://timestamp.apple.com/ts01" "${APP_DIR}"
+  else
+    rcodesign sign --pem-file "${DRIFT_MACOS_PEM_PATH}" --timestamp-url none "${APP_DIR}"
+  fi
   SIGNED_FIXED=1
 elif [ -n "${DRIFT_MACOS_P12_PATH:-}" ] && command -v rcodesign >/dev/null 2>&1; then
   TMP_PEM="$(mktemp)"
@@ -79,20 +85,41 @@ elif [ -n "${DRIFT_MACOS_P12_PATH:-}" ] && command -v rcodesign >/dev/null 2>&1;
   if ! openssl pkcs12 -in "${DRIFT_MACOS_P12_PATH}" -nodes -passin "file:${TMP_PASS}" -out "${TMP_PEM}" 2>/dev/null; then
     openssl pkcs12 -legacy -in "${DRIFT_MACOS_P12_PATH}" -nodes -passin "file:${TMP_PASS}" -out "${TMP_PEM}"
   fi
-  rcodesign sign --pem-file "${TMP_PEM}" --timestamp-url none "${APP_DIR}"
+  if openssl x509 -in "${TMP_PEM}" -noout -subject 2>/dev/null | grep -Fq "Developer ID Application"; then
+    IS_APPLE_DEVID=1
+    rcodesign sign --pem-file "${TMP_PEM}" --code-signature-flags runtime --timestamp-url "http://timestamp.apple.com/ts01" "${APP_DIR}"
+  else
+    rcodesign sign --pem-file "${TMP_PEM}" --timestamp-url none "${APP_DIR}"
+  fi
   rm -f "${TMP_PEM}" "${TMP_PASS}"
   trap - EXIT
   SIGNED_FIXED=1
 elif command -v codesign >/dev/null 2>&1; then
   IDENTITY="${DRIFT_MACOS_SIGN_IDENTITY:-}"
+  KEYCHAIN_ARGS=()
+  if [ -n "${DRIFT_MACOS_KEYCHAIN:-}" ]; then
+    KEYCHAIN_ARGS=(--keychain "${DRIFT_MACOS_KEYCHAIN}")
+  fi
   if [ -z "${IDENTITY}" ] && command -v security >/dev/null 2>&1; then
-    # Auto-detect the local fixed Drift signing certificate if imported into macOS Keychain.
-    if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Drift Code Signing"'; then
+    # Prefer Apple Developer ID Application if available, then local fixed Drift certificate.
+    DEV_ID_LINE="$(security find-identity -v -p codesigning 2>/dev/null | grep -m 1 'Developer ID Application:' || true)"
+    if [ -n "${DEV_ID_LINE}" ]; then
+      IDENTITY="$(printf '%s\n' "${DEV_ID_LINE}" | sed -n 's/.*"\(.*\)".*/\1/p')"
+      IS_APPLE_DEVID=1
+    elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Drift Code Signing"'; then
       IDENTITY="Drift Code Signing"
     fi
+  elif [ "${DRIFT_MACOS_IS_DEVID:-0}" = "1" ] || [[ "${IDENTITY}" == *"Developer ID Application"* ]]; then
+    IS_APPLE_DEVID=1
   fi
   if [ -n "${IDENTITY}" ]; then
-    codesign --force --deep --sign "${IDENTITY}" "${APP_DIR}"
+    SIGN_ARGS=(--force --deep "${KEYCHAIN_ARGS[@]}")
+    if [ "${IS_APPLE_DEVID}" = "1" ]; then
+      SIGN_ARGS+=(--options runtime --timestamp)
+    else
+      SIGN_ARGS+=(--timestamp=none)
+    fi
+    codesign "${SIGN_ARGS[@]}" --sign "${IDENTITY}" "${APP_DIR}"
     SIGNED_FIXED=1
   elif [ "${DRIFT_REQUIRE_MACOS_SIGNING:-0}" = "1" ]; then
     echo "error: DRIFT_REQUIRE_MACOS_SIGNING=1 but no fixed macOS signing certificate is configured" >&2
@@ -106,8 +133,16 @@ elif [ "${DRIFT_REQUIRE_MACOS_SIGNING:-0}" = "1" ]; then
   exit 1
 fi
 
+if command -v codesign >/dev/null 2>&1; then
+  codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+fi
+
 if [ "${SIGNED_FIXED}" = "1" ]; then
-  echo "Signed ${APP_DIR} with fixed certificate"
+  if [ "${IS_APPLE_DEVID}" = "1" ]; then
+    echo "Signed ${APP_DIR} with Apple Developer ID Application (Hardened Runtime + Timestamp)"
+  else
+    echo "Signed ${APP_DIR} with fixed certificate"
+  fi
 fi
 
 # Touch bundle root so Finder immediately refreshes the AppIcon cache.
@@ -119,5 +154,14 @@ if [ "${MAKE_DMG}" = "--dmg" ] && command -v hdiutil >/dev/null 2>&1; then
   rm -f "${DMG_PATH}"
   # ULFO uses Apple's native LZFSE compression (~60%+ size reduction vs raw .app).
   hdiutil create -volname "Drift" -srcfolder "${APP_DIR}" -ov -format ULFO "${DMG_PATH}" >/dev/null
+  if [ "${SIGNED_FIXED}" = "1" ] && command -v codesign >/dev/null 2>&1 && [ -n "${IDENTITY:-}" ]; then
+    DMG_SIGN_ARGS=(--force "${KEYCHAIN_ARGS[@]}")
+    if [ "${IS_APPLE_DEVID}" = "1" ]; then
+      DMG_SIGN_ARGS+=(--timestamp)
+    else
+      DMG_SIGN_ARGS+=(--timestamp=none)
+    fi
+    codesign "${DMG_SIGN_ARGS[@]}" --sign "${IDENTITY}" "${DMG_PATH}"
+  fi
   echo "Packed ${DMG_PATH}"
 fi

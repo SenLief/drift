@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"slices"
 	"strings"
@@ -27,6 +28,15 @@ type PeerInfo struct {
 	LANIfIndex int       `json:"-"`
 	Port       int       `json:"port"`
 	LastSeen   time.Time `json:"last_seen"`
+}
+
+// HTTPURL returns the peer's reachable LAN HTTP base URL ("http://<ip>:<port>"),
+// or empty when LANAddr or Port is missing.
+func (p PeerInfo) HTTPURL() string {
+	if p.LANAddr == "" || p.Port <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("http://%s:%d", p.LANAddr, p.Port)
 }
 
 type beacon struct {

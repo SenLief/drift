@@ -18,16 +18,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	VirtualPort       = 7777
-	tokenTTL          = time.Hour
-	maxOfferBody      = 1 << 20 // 1 MiB
-	maxActiveSessions = 64
-	maxUploadRetries  = 3
-	PairTokenHeader   = "X-Drift-Pair-Token"
+	VirtualPort              = 7777
+	tokenTTL                 = time.Hour
+	maxOfferBody             = 1 << 20 // 1 MiB
+	maxActiveSessions        = 64
+	maxUploadRetries         = 3
+	PairTokenHeader          = "X-Drift-Pair-Token"
+	parallelChunkMinFileSize = 8 << 20 // 8 MiB: split large files across parallel HTTP streams
+	parallelChunkSizeMedium  = 2 << 20 // 2 MiB chunks for 8..64 MiB files
+	parallelChunkSizeLarge   = 4 << 20 // 4 MiB chunks for >64 MiB files
 )
 
 // ErrUnpaired indicates the remote device is reachable, but has removed this peer's
@@ -49,6 +53,7 @@ type DERPNode struct {
 type PairRequest struct {
 	PairCode       string     `json:"pair_code"`
 	PeerName       string     `json:"peer_name"`
+	PeerNodeKey    string     `json:"peer_node_key,omitempty"`
 	PeerLANURL     string     `json:"peer_lan_url,omitempty"`
 	PeerTailcatURL string     `json:"peer_tailcat_url,omitempty"`
 	PairToken      string     `json:"pair_token"`
@@ -59,6 +64,7 @@ type PairResponse struct {
 	Accepted   bool       `json:"accepted"`
 	Reason     string     `json:"reason,omitempty"`
 	DeviceName string     `json:"device_name,omitempty"`
+	NodeKey    string     `json:"node_key,omitempty"`
 	LANURL     string     `json:"lan_url,omitempty"`
 	TailcatURL string     `json:"tailcat_url,omitempty"`
 	PairToken  string     `json:"pair_token,omitempty"`
@@ -68,6 +74,7 @@ type PairResponse struct {
 type PairCheckRequest struct {
 	PairToken      string     `json:"pair_token"`
 	PeerName       string     `json:"peer_name,omitempty"`
+	PeerNodeKey    string     `json:"peer_node_key,omitempty"`
 	PeerLANURL     string     `json:"peer_lan_url,omitempty"`
 	PeerTailcatURL string     `json:"peer_tailcat_url,omitempty"`
 	DERPNodes      []DERPNode `json:"derp_nodes,omitempty"`
@@ -77,6 +84,7 @@ type PairCheckResponse struct {
 	Valid      bool       `json:"valid"`
 	Reason     string     `json:"reason,omitempty"`
 	DeviceName string     `json:"device_name,omitempty"`
+	NodeKey    string     `json:"node_key,omitempty"`
 	LANURL     string     `json:"lan_url,omitempty"`
 	TailcatURL string     `json:"tailcat_url,omitempty"`
 	DERPNodes  []DERPNode `json:"derp_nodes,omitempty"`
@@ -84,7 +92,7 @@ type PairCheckResponse struct {
 
 var uploadBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, 64*1024)
+		b := make([]byte, 256*1024)
 		return &b
 	},
 }
@@ -101,9 +109,10 @@ type OfferRequest struct {
 }
 
 type OfferResponse struct {
-	Accepted bool   `json:"accepted"`
-	Token    string `json:"token,omitempty"`
-	Reason   string `json:"reason,omitempty"`
+	Accepted       bool   `json:"accepted"`
+	Token          string `json:"token,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	ParallelChunks bool   `json:"parallel_chunks,omitempty"`
 }
 
 type TextRequest struct {
@@ -254,19 +263,87 @@ func (l *ChanListener) Addr() net.Addr {
 	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: VirtualPort}
 }
 
+type parallelFileState struct {
+	partPath       string
+	file           *os.File
+	total          int64
+	completed      map[int64]int64 // chunk offset -> length (pairwise disjoint)
+	bytesCommitted int64
+	activeWriters  int
+}
+
+func (st *parallelFileState) chunkOverlap(offset, length int64) (exactDup bool, overlaps bool) {
+	end := offset + length
+	for o, l := range st.completed {
+		if o == offset && l == length {
+			return true, false
+		}
+		if offset < o+l && o < end {
+			return false, true
+		}
+	}
+	return false, false
+}
+
 type dropSession struct {
-	senderName string
-	totalBytes int64
-	fileCount  int
-	filesDone  int
-	bytesDone  int64
-	expiresAt  time.Time
-	uploadMu   sync.Mutex
-	partials   map[string]string // sanitized rel -> .drift-part abs path
-	completed  map[string]bool   // sanitized rel -> already promoted to final file
+	senderName    string
+	absRecv       string
+	totalBytes    int64
+	fileCount     int
+	filesDone     int
+	bytesDone     int64
+	inFlightBytes atomic.Int64
+	startTimeNano atomic.Int64
+	lastEmitNano  atomic.Int64
+	expiresAt     time.Time
+
+	sessionMu   sync.RWMutex
+	fileLocksMu sync.Mutex
+	fileLocks   map[string]*sync.Mutex
+	dirsMu      sync.Mutex
+	createdDirs map[string]struct{}
+
+	partials  map[string]string             // sanitized rel -> .drift-part abs path
+	chunks    map[string]*parallelFileState // sanitized rel -> active parallel chunk state
+	completed map[string]bool               // sanitized rel -> already promoted to final file
+}
+
+func (s *dropSession) lockFile(rel string) *sync.Mutex {
+	s.fileLocksMu.Lock()
+	mu, ok := s.fileLocks[rel]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.fileLocks[rel] = mu
+	}
+	s.fileLocksMu.Unlock()
+	mu.Lock()
+	return mu
+}
+
+func (s *dropSession) ensureDir(dir string) error {
+	s.dirsMu.Lock()
+	_, ok := s.createdDirs[dir]
+	s.dirsMu.Unlock()
+	if ok {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	s.dirsMu.Lock()
+	s.createdDirs[dir] = struct{}{}
+	s.dirsMu.Unlock()
+	return nil
 }
 
 func (s *dropSession) cleanupPartials() {
+	for rel, st := range s.chunks {
+		if st != nil && st.file != nil {
+			_ = st.file.Close()
+			st.file = nil
+		}
+		delete(s.chunks, rel)
+	}
 	for rel, p := range s.partials {
 		_ = os.Remove(p)
 		delete(s.partials, rel)
@@ -519,6 +596,15 @@ func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "token generation failed", http.StatusInternalServerError)
 		return
 	}
+	absRecv, err := filepath.Abs(r.ReceiveDir)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := os.MkdirAll(absRecv, 0o755); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	var totalBytes int64
 	for _, fi := range offer.Files {
 		totalBytes += fi.Size
@@ -532,15 +618,19 @@ func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	r.sessions[tok] = &dropSession{
-		senderName: offer.SenderName,
-		totalBytes: totalBytes,
-		fileCount:  len(offer.Files),
-		expiresAt:  now.Add(tokenTTL),
-		partials:   make(map[string]string),
-		completed:  make(map[string]bool),
+		senderName:  offer.SenderName,
+		absRecv:     absRecv,
+		totalBytes:  totalBytes,
+		fileCount:   len(offer.Files),
+		expiresAt:   now.Add(tokenTTL),
+		fileLocks:   make(map[string]*sync.Mutex),
+		createdDirs: map[string]struct{}{absRecv: {}},
+		partials:    make(map[string]string),
+		chunks:      make(map[string]*parallelFileState),
+		completed:   make(map[string]bool),
 	}
 	r.mu.Unlock()
-	_ = json.NewEncoder(w).Encode(OfferResponse{Accepted: true, Token: tok})
+	_ = json.NewEncoder(w).Encode(OfferResponse{Accepted: true, Token: tok, ParallelChunks: true})
 }
 
 func (r *Receiver) handleStatus(w http.ResponseWriter, req *http.Request) {
@@ -563,9 +653,10 @@ func (r *Receiver) handleStatus(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "unauthorized token", http.StatusUnauthorized)
 		return
 	}
-	// Serialize with any in-flight upload on this session so an interrupted write finishes
+	// Serialize with any in-flight upload on the same file so an interrupted write finishes
 	// closing/promoting before we report the committed offset.
-	sess.uploadMu.Lock()
+	sess.sessionMu.RLock()
+	fileMu := sess.lockFile(rel)
 	r.mu.Lock()
 	partPath := sess.partials[rel]
 	done := sess.completed[rel]
@@ -576,7 +667,8 @@ func (r *Receiver) handleStatus(w http.ResponseWriter, req *http.Request) {
 			received = fi.Size()
 		}
 	}
-	sess.uploadMu.Unlock()
+	fileMu.Unlock()
+	sess.sessionMu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(uploadStatusResponse{Received: received, Completed: done})
 }
@@ -593,17 +685,15 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 	r.pruneExpiredLocked(now)
 	sess, ok := r.sessions[tok]
 	var senderName string
+	var absRecv string
 	var sessTotalBytes int64
 	var sessFileCount int
-	var sessBaseBytes int64
-	var sessFilesDone int
 	if ok {
 		sess.expiresAt = now.Add(tokenTTL)
 		senderName = sess.senderName
+		absRecv = sess.absRecv
 		sessTotalBytes = sess.totalBytes
 		sessFileCount = sess.fileCount
-		sessBaseBytes = sess.bytesDone
-		sessFilesDone = sess.filesDone
 	}
 	r.mu.Unlock()
 	if !ok {
@@ -634,15 +724,23 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 		expectedTotal = v
 	}
 	resumable := q.Has("total")
-
-	absRecv, err := filepath.Abs(r.ReceiveDir)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+	parallelChunk := q.Get("parallel") == "1" && resumable && q.Has("length")
+	var chunkLen int64
+	if parallelChunk {
+		v, err := strconv.ParseInt(q.Get("length"), 10, 64)
+		if err != nil || v <= 0 || offset+v > expectedTotal {
+			http.Error(w, "invalid chunk length", http.StatusBadRequest)
+			return
+		}
+		chunkLen = v
 	}
-	if err := os.MkdirAll(absRecv, 0o755); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+
+	if absRecv == "" {
+		absRecv, err = filepath.Abs(r.ReceiveDir)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 	}
 	target := filepath.Join(absRecv, rel)
 	checkRel, err := filepath.Rel(absRecv, target)
@@ -650,8 +748,65 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "invalid target path", http.StatusBadRequest)
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	if err := sess.ensureDir(filepath.Dir(target)); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	sess.startTimeNano.CompareAndSwap(0, time.Now().UnixNano())
+
+	emitProgress := func(force bool, extraBase int64) {
+		if r.OnProgress == nil {
+			return
+		}
+		nowNano := time.Now().UnixNano()
+		if !force {
+			prev := sess.lastEmitNano.Load()
+			if nowNano-prev < int64(150*time.Millisecond) {
+				return
+			}
+			if !sess.lastEmitNano.CompareAndSwap(prev, nowNano) {
+				return
+			}
+		} else {
+			sess.lastEmitNano.Store(nowNano)
+		}
+		r.mu.Lock()
+		baseBytes := sess.bytesDone
+		filesDone := sess.filesDone
+		r.mu.Unlock()
+		totalDone := baseBytes + extraBase + sess.inFlightBytes.Load()
+		total := sessTotalBytes
+		if total < totalDone {
+			total = totalDone
+		}
+		var speed float64
+		if startNano := sess.startTimeNano.Load(); startNano > 0 {
+			if elapsed := time.Since(time.Unix(0, startNano)).Seconds(); elapsed > 0.05 {
+				speed = float64(totalDone) / elapsed
+			}
+		}
+		var pct float64
+		if total > 0 {
+			pct = min(max(float64(totalDone)/float64(total), 0), 1)
+		}
+		r.OnProgress(TransferProgress{
+			Direction:  "receive",
+			PeerName:   senderName,
+			FileName:   filepath.Base(rel),
+			FileIndex:  min(filesDone+1, max(sessFileCount, 1)),
+			FileCount:  max(sessFileCount, 1),
+			BytesDone:  totalDone,
+			BytesTotal: total,
+			SpeedBPS:   speed,
+			Percent:    pct,
+		})
+	}
+
+	if parallelChunk {
+		r.handleParallelChunkUpload(w, req, sess, rel, target, offset, chunkLen, expectedTotal, func(force bool) {
+			emitProgress(force, 0)
+		})
 		return
 	}
 
@@ -659,8 +814,10 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 		f        *os.File
 		partPath string
 	)
-	sess.uploadMu.Lock()
-	defer sess.uploadMu.Unlock()
+	sess.sessionMu.RLock()
+	defer sess.sessionMu.RUnlock()
+	fileMu := sess.lockFile(rel)
+	defer fileMu.Unlock()
 
 	if resumable {
 		r.mu.Lock()
@@ -711,74 +868,13 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
-	bufPtr := uploadBufPool.Get().(*[]byte)
-	buf := *bufPtr
-	defer uploadBufPool.Put(bufPtr)
-	var written int64
-	startTime := time.Now()
-	lastEmit := time.Time{}
-
-	emitProgress := func(force bool) {
-		if r.OnProgress == nil {
-			return
-		}
-		now := time.Now()
-		if !force && now.Sub(lastEmit) < 150*time.Millisecond {
-			return
-		}
-		lastEmit = now
-		totalDone := sessBaseBytes + offset + written
-		total := sessTotalBytes
-		if total < totalDone {
-			total = totalDone
-		}
-		elapsed := now.Sub(startTime).Seconds()
-		var speed float64
-		if elapsed > 0.05 {
-			speed = float64(written) / elapsed
-		}
-		var pct float64
-		if total > 0 {
-			pct = min(max(float64(totalDone)/float64(total), 0), 1)
-		}
-		r.OnProgress(TransferProgress{
-			Direction:  "receive",
-			PeerName:   senderName,
-			FileName:   filepath.Base(rel),
-			FileIndex:  min(sessFilesDone+1, max(sessFileCount, 1)),
-			FileCount:  max(sessFileCount, 1),
-			BytesDone:  totalDone,
-			BytesTotal: total,
-			SpeedBPS:   speed,
-			Percent:    pct,
-		})
-	}
-
-	var copyErr error
-	for {
-		nr, er := req.Body.Read(buf)
-		if nr > 0 {
-			nw, ew := f.Write(buf[:nr])
-			if nw > 0 {
-				written += int64(nw)
-				emitProgress(false)
-			}
-			if ew != nil {
-				copyErr = ew
-				break
-			}
-			if nw != nr {
-				copyErr = io.ErrShortWrite
-				break
-			}
-		}
-		if er != nil {
-			if er != io.EOF {
-				copyErr = er
-			}
-			break
-		}
-	}
+	written, _, copyErr := r.streamUploadBody(
+		req.Body,
+		-1,
+		sess,
+		func(p []byte, _ int64) (int, error) { return f.Write(p) },
+		func() { emitProgress(false, offset) },
+	)
 	closeErr := f.Close()
 
 	if copyErr != nil || closeErr != nil {
@@ -792,7 +888,7 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 
 	if resumable && offset+written < expectedTotal {
 		// Partial chunk received (e.g., sender paused cleanly); keep staging file for resume.
-		emitProgress(true)
+		emitProgress(true, offset)
 		http.Error(w, "partial upload stored for resume", http.StatusPartialContent)
 		return
 	}
@@ -819,9 +915,235 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 		r.mu.Unlock()
 	}
 
-	emitProgress(true)
+	emitProgress(true, 0)
 	if r.OnReceived != nil {
 		r.OnReceived(finalPath)
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (r *Receiver) streamUploadBody(
+	body io.Reader,
+	maxBytes int64,
+	sess *dropSession,
+	writeFn func(p []byte, writtenSoFar int64) (int, error),
+	emitProgress func(),
+) (written int64, overflow bool, copyErr error) {
+	bufPtr := uploadBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer uploadBufPool.Put(bufPtr)
+
+	var (
+		trackedInFlight        int64
+		lastProgressCheckBytes int64
+	)
+	defer func() {
+		if trackedInFlight > 0 {
+			sess.inFlightBytes.Add(-trackedInFlight)
+		}
+	}()
+
+	for {
+		nr, er := body.Read(buf)
+		if nr > 0 {
+			if maxBytes >= 0 && written+int64(nr) > maxBytes {
+				return written, true, nil
+			}
+			nw, ew := writeFn(buf[:nr], written)
+			if nw > 0 {
+				written += int64(nw)
+				trackedInFlight += int64(nw)
+				sess.inFlightBytes.Add(int64(nw))
+				if r.OnProgress != nil && written-lastProgressCheckBytes >= 512*1024 {
+					lastProgressCheckBytes = written
+					emitProgress()
+				}
+			}
+			if ew != nil {
+				return written, false, ew
+			}
+			if nw != nr {
+				return written, false, io.ErrShortWrite
+			}
+		}
+		if er != nil {
+			if er != io.EOF {
+				return written, false, er
+			}
+			return written, false, nil
+		}
+	}
+}
+
+func (r *Receiver) handleParallelChunkUpload(
+	w http.ResponseWriter,
+	req *http.Request,
+	sess *dropSession,
+	rel, target string,
+	offset, chunkLen, expectedTotal int64,
+	emitProgress func(force bool),
+) {
+	sess.sessionMu.RLock()
+	defer sess.sessionMu.RUnlock()
+
+	fileMu := sess.lockFile(rel)
+	r.mu.Lock()
+	alreadyDone := sess.completed[rel]
+	st := sess.chunks[rel]
+	existingPart := sess.partials[rel]
+	r.mu.Unlock()
+
+	if alreadyDone {
+		fileMu.Unlock()
+		_, _ = io.Copy(io.Discard, req.Body)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	if st == nil {
+		if existingPart != "" {
+			_ = os.Remove(existingPart)
+		}
+		fInit, partPath, err := openCollisionSafeFile(target + ".drift-part")
+		if err != nil {
+			fileMu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := fInit.Truncate(expectedTotal); err != nil {
+			_ = fInit.Close()
+			_ = os.Remove(partPath)
+			fileMu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		st = &parallelFileState{
+			partPath:  partPath,
+			file:      fInit,
+			total:     expectedTotal,
+			completed: make(map[int64]int64),
+		}
+		r.mu.Lock()
+		sess.partials[rel] = partPath
+		sess.chunks[rel] = st
+		r.mu.Unlock()
+	}
+	if st.total != expectedTotal || st.file == nil {
+		fileMu.Unlock()
+		http.Error(w, "total size mismatch", http.StatusConflict)
+		return
+	}
+	if exactDup, overlaps := st.chunkOverlap(offset, chunkLen); overlaps {
+		fileMu.Unlock()
+		http.Error(w, "overlapping chunk range", http.StatusConflict)
+		return
+	} else if exactDup {
+		fileMu.Unlock()
+		_, _ = io.Copy(io.Discard, req.Body)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	sharedFile := st.file
+	partPath := st.partPath
+	st.activeWriters++
+	fileMu.Unlock()
+
+	written, overflow, copyErr := r.streamUploadBody(
+		req.Body,
+		chunkLen,
+		sess,
+		func(p []byte, off int64) (int, error) { return sharedFile.WriteAt(p, offset+off) },
+		func() { emitProgress(false) },
+	)
+
+	tryPromoteLocked := func() (string, bool, error) {
+		r.mu.Lock()
+		alreadyPromoted := sess.completed[rel]
+		r.mu.Unlock()
+		if alreadyPromoted || st.bytesCommitted != expectedTotal || st.activeWriters != 0 || st.file == nil {
+			return "", false, nil
+		}
+		closeErr := st.file.Close()
+		st.file = nil
+		if closeErr != nil {
+			return "", false, closeErr
+		}
+		fp, err := promotePartialToCollisionSafe(partPath, target)
+		if err != nil {
+			return "", false, err
+		}
+		r.mu.Lock()
+		delete(sess.partials, rel)
+		delete(sess.chunks, rel)
+		sess.completed[rel] = true
+		sess.filesDone++
+		r.mu.Unlock()
+		return fp, true, nil
+	}
+	notifyPromoted := func(fp string, ok bool) {
+		if ok {
+			emitProgress(true)
+			if r.OnReceived != nil {
+				r.OnReceived(fp)
+			}
+		}
+	}
+
+	fileMu.Lock()
+	st.activeWriters--
+	if overflow {
+		fp, promoted, _ := tryPromoteLocked()
+		fileMu.Unlock()
+		notifyPromoted(fp, promoted)
+		http.Error(w, "chunk exceeds declared length", http.StatusBadRequest)
+		return
+	}
+	if copyErr != nil {
+		fp, promoted, _ := tryPromoteLocked()
+		fileMu.Unlock()
+		notifyPromoted(fp, promoted)
+		http.Error(w, "upload interrupted", http.StatusInternalServerError)
+		return
+	}
+	if written < chunkLen {
+		fp, promoted, _ := tryPromoteLocked()
+		fileMu.Unlock()
+		if promoted {
+			notifyPromoted(fp, true)
+		} else {
+			emitProgress(true)
+		}
+		http.Error(w, "partial chunk stored for retry", http.StatusPartialContent)
+		return
+	}
+
+	dup, overlaps := st.chunkOverlap(offset, chunkLen)
+	if overlaps {
+		fp, promoted, _ := tryPromoteLocked()
+		fileMu.Unlock()
+		notifyPromoted(fp, promoted)
+		http.Error(w, "overlapping chunk range", http.StatusConflict)
+		return
+	}
+	if !dup {
+		st.completed[offset] = chunkLen
+		st.bytesCommitted += chunkLen
+		r.mu.Lock()
+		sess.bytesDone += chunkLen
+		r.mu.Unlock()
+	}
+
+	finalPath, promoted, promoteErr := tryPromoteLocked()
+	fileMu.Unlock()
+	if promoteErr != nil {
+		http.Error(w, promoteErr.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	if promoted {
+		notifyPromoted(finalPath, true)
+	} else {
+		emitProgress(false)
 	}
 	w.WriteHeader(http.StatusOK)
 }
@@ -840,9 +1162,9 @@ func (r *Receiver) handleComplete(w http.ResponseWriter, req *http.Request) {
 	r.mu.Unlock()
 	if ok {
 		// Clean up partial staging files outside r.mu so disk I/O never blocks other sessions.
-		sess.uploadMu.Lock()
+		sess.sessionMu.Lock()
 		sess.cleanupPartials()
-		sess.uploadMu.Unlock()
+		sess.sessionMu.Unlock()
 		if r.OnProgress != nil {
 			r.OnProgress(TransferProgress{
 				Direction:  "receive",
@@ -962,11 +1284,14 @@ func CheckPair(ctx context.Context, client *http.Client, baseURL string, pcr Pai
 	}
 	var out PairCheckResponse
 	_ = json.NewDecoder(io.LimitReader(resp.Body, maxOfferBody)).Decode(&out)
-	if resp.StatusCode == http.StatusForbidden || !out.Valid {
+	if resp.StatusCode == http.StatusForbidden {
 		return out, ErrUnpaired
 	}
 	if resp.StatusCode != http.StatusOK {
 		return out, fmt.Errorf("pair check failed: HTTP %d", resp.StatusCode)
+	}
+	if !out.Valid {
+		return out, ErrUnpaired
 	}
 	return out, nil
 }
@@ -1038,15 +1363,24 @@ type SendSource struct {
 
 // SendOptions configures a resumable Drop send with optional pause control and progress callbacks.
 type SendOptions struct {
-	Client     *http.Client
-	BaseURL    string
-	SenderName string
-	PeerName   string
-	PairToken  string
-	Paths      []string
-	Sources    []SendSource
-	Pause      *PauseController
-	OnProgress func(TransferProgress)
+	Client      *http.Client
+	BaseURL     string
+	SenderName  string
+	PeerName    string
+	PairToken   string
+	Paths       []string
+	Sources     []SendSource
+	Concurrency int // max parallel file uploads when sending multiple files (<=1 means sequential)
+	Pause       *PauseController
+	OnProgress  func(TransferProgress)
+
+	// RebindTransport, when non-nil, is called on transient upload failures (reason="retry")
+	// or between files when ShouldUpgradeBetweenFiles returns true (reason="upgrade") so
+	// callers can switch routes (e.g., LAN <-> Tailcat) while preserving the receiver session token.
+	RebindTransport func(ctx context.Context, reason string) (client *http.Client, baseURL string, cleanup func(), err error)
+	// ShouldUpgradeBetweenFiles, when non-nil, is queried before starting each subsequent file
+	// to check whether RebindTransport(ctx, "upgrade") should attempt switching to a faster route.
+	ShouldUpgradeBetweenFiles func() bool
 }
 
 func Send(ctx context.Context, client *http.Client, baseURL, senderName string, paths []string) error {
@@ -1268,68 +1602,250 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 		return fmt.Errorf("drop rejected: %s", or.Reason)
 	}
 
+	var (
+		connMu          sync.RWMutex
+		rebindMu        sync.Mutex
+		rebindGen       uint64
+		reboundCleanups []func()
+	)
+	getConn := func() (*http.Client, string, uint64) {
+		connMu.RLock()
+		c, b, g := client, baseURL, rebindGen
+		connMu.RUnlock()
+		return c, b, g
+	}
+	defer func() {
+		connMu.Lock()
+		cleanups := reboundCleanups
+		reboundCleanups = nil
+		connMu.Unlock()
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+	}()
+	tryRebind := func(reason string, seenGen uint64) bool {
+		if opts.RebindTransport == nil || ctx.Err() != nil {
+			return false
+		}
+		rebindMu.Lock()
+		defer rebindMu.Unlock()
+		connMu.RLock()
+		curGen := rebindGen
+		connMu.RUnlock()
+		if curGen != seenGen {
+			// Another concurrent worker already rebound the transport; adopt it without re-probing.
+			return true
+		}
+		newCli, newBase, newClean, rerr := opts.RebindTransport(ctx, reason)
+		if rerr != nil || newCli == nil || strings.TrimSpace(newBase) == "" {
+			if newClean != nil {
+				newClean()
+			}
+			return false
+		}
+		connMu.Lock()
+		client = newCli
+		baseURL = strings.TrimRight(strings.TrimSpace(newBase), "/")
+		if newClean != nil {
+			// Defer cleanup until all concurrent upload workers finish so an in-flight
+			// worker using the previous transport is never torn down mid-chunk.
+			reboundCleanups = append(reboundCleanups, newClean)
+		}
+		rebindGen++
+		connMu.Unlock()
+		return true
+	}
+
 	// Ensure the server-side drop token and any partial files are released when Send finishes.
 	defer func() {
 		compCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		compURL := fmt.Sprintf("%s/v1/complete?token=%s", baseURL, url.QueryEscape(or.Token))
+		curCli, curBase, _ := getConn()
+		compURL := fmt.Sprintf("%s/v1/complete?token=%s", curBase, url.QueryEscape(or.Token))
 		if compReq, err := http.NewRequestWithContext(compCtx, http.MethodPost, compURL, nil); err == nil {
-			if compResp, err := client.Do(compReq); err == nil {
+			if compResp, err := curCli.Do(compReq); err == nil {
 				_ = compResp.Body.Close()
 			}
 		}
 	}()
 
-	var completedBytes int64
-	emit := func(idx int, fileName string, curOffset int64, speed float64, paused, done bool) {
+	var (
+		completedBytes atomic.Int64
+		inFlightBytes  atomic.Int64
+		filesCompleted atomic.Int64
+		lastEmitNano   atomic.Int64
+		transferStart  = time.Now()
+	)
+	emit := func(fileName string, force bool, paused, done bool) {
 		if opts.OnProgress == nil {
 			return
 		}
-		bytesDone := completedBytes + curOffset
+		nowNano := time.Now().UnixNano()
+		if !force {
+			prev := lastEmitNano.Load()
+			if nowNano-prev < int64(150*time.Millisecond) {
+				return
+			}
+			if !lastEmitNano.CompareAndSwap(prev, nowNano) {
+				return
+			}
+		} else {
+			lastEmitNano.Store(nowNano)
+		}
+		bytesDone := completedBytes.Load() + inFlightBytes.Load()
+		if bytesDone > totalBytes && totalBytes > 0 {
+			bytesDone = totalBytes
+		}
 		var pct float64
 		if totalBytes > 0 {
 			pct = min(max(float64(bytesDone)/float64(totalBytes), 0), 1)
 		} else if done {
 			pct = 1
 		}
+		var spd float64
+		if !paused {
+			if elapsed := time.Since(transferStart).Seconds(); elapsed > 0.05 {
+				spd = float64(bytesDone) / elapsed
+			}
+		}
+		fIdx := int(filesCompleted.Load()) + 1
+		if fIdx > len(entries) {
+			fIdx = len(entries)
+		}
 		opts.OnProgress(TransferProgress{
 			Direction:  "send",
 			PeerName:   opts.PeerName,
 			FileName:   fileName,
-			FileIndex:  idx + 1,
+			FileIndex:  fIdx,
 			FileCount:  len(entries),
 			BytesDone:  bytesDone,
 			BytesTotal: totalBytes,
-			SpeedBPS:   speed,
+			SpeedBPS:   spd,
 			Percent:    pct,
 			Paused:     paused,
 			Done:       done,
 		})
 	}
 
-	for idx, e := range entries {
+	doTrackedUploadAttempt := func(
+		wctx context.Context,
+		e uploadEntry,
+		offset, contentLen int64,
+		parallel bool,
+	) (statusCode int, sent int64, connGen uint64, err error) {
+		rc, err := e.open(offset)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		defer rc.Close()
+
+		reqCtx, reqCancel := context.WithCancel(wctx)
+		defer reqCancel()
+		stopPauseWatch := make(chan struct{})
+		defer close(stopPauseWatch)
+		if opts.Pause != nil {
+			pCh := opts.Pause.pausedNotify()
+			go func() {
+				select {
+				case <-pCh:
+					reqCancel()
+				case <-stopPauseWatch:
+				}
+			}()
+		}
+
+		var bodyReader io.Reader = rc
+		if parallel {
+			bodyReader = io.LimitReader(rc, contentLen)
+		}
+		var lastCheckBytes int64
+		tr := &trackingReader{
+			r:     bodyReader,
+			pause: opts.Pause,
+			onRead: func(n int) {
+				sent += int64(n)
+				inFlightBytes.Add(int64(n))
+				if opts.OnProgress != nil && sent-lastCheckBytes >= 256*1024 {
+					lastCheckBytes = sent
+					emit(filepath.Base(e.rel), false, false, false)
+				}
+			},
+		}
+
+		curCli, curBase, g := getConn()
+		connGen = g
+		var u string
+		if parallel {
+			u = fmt.Sprintf("%s/v1/upload?token=%s&path=%s&offset=%d&length=%d&total=%d&parallel=1",
+				curBase, url.QueryEscape(or.Token), url.QueryEscape(e.rel), offset, contentLen, e.sz)
+		} else {
+			u = fmt.Sprintf("%s/v1/upload?token=%s&path=%s&offset=%d&total=%d",
+				curBase, url.QueryEscape(or.Token), url.QueryEscape(e.rel), offset, e.sz)
+		}
+		upReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u, tr)
+		if err != nil {
+			return 0, 0, connGen, err
+		}
+		upReq.ContentLength = contentLen
+
+		upResp, doErr := curCli.Do(upReq)
+		if sent > 0 {
+			inFlightBytes.Add(-sent)
+		}
+		if doErr != nil {
+			return 0, sent, connGen, doErr
+		}
+		// Drain short response bodies so HTTP/1.1 Keep-Alive sockets stay reusable across retries.
+		_, _ = io.Copy(io.Discard, io.LimitReader(upResp.Body, 4096))
+		_ = upResp.Body.Close()
+		return upResp.StatusCode, sent, connGen, nil
+	}
+
+	retryBackoff := func(wctx context.Context, attempt int, connGen uint64) error {
+		backoff := time.Duration(attempt*attempt) * 500 * time.Millisecond
+		select {
+		case <-time.After(backoff):
+		case <-wctx.Done():
+			return wctx.Err()
+		}
+		tryRebind("retry", connGen)
+		return nil
+	}
+
+	uploadOne := func(wctx context.Context, idx int, e uploadEntry) error {
+		if idx > 0 && opts.ShouldUpgradeBetweenFiles != nil && opts.ShouldUpgradeBetweenFiles() {
+			_, _, g := getConn()
+			tryRebind("upgrade", g)
+		}
 		var offset int64
 		needQuery := false
 		retries := 0
 
 		for {
 			if opts.Pause != nil && opts.Pause.IsPaused() {
-				emit(idx, filepath.Base(e.rel), offset, 0, true, false)
-				if err := opts.Pause.Wait(ctx); err != nil {
+				emit(filepath.Base(e.rel), true, true, false)
+				if err := opts.Pause.Wait(wctx); err != nil {
 					return err
 				}
 				needQuery = true
 				retries = 0
 			}
-			if err := ctx.Err(); err != nil {
+			if err := wctx.Err(); err != nil {
 				return err
 			}
 			if needQuery {
-				if st, err := queryRemoteStatus(ctx, client, baseURL, or.Token, e.rel); err == nil {
+				curCli, curBase, g := getConn()
+				st, serr := queryRemoteStatus(wctx, curCli, curBase, or.Token, e.rel)
+				if serr != nil && tryRebind("retry", g) {
+					curCli, curBase, _ = getConn()
+					st, serr = queryRemoteStatus(wctx, curCli, curBase, or.Token, e.rel)
+				}
+				if serr == nil {
 					if st.Completed {
-						completedBytes += e.sz
-						emit(idx, filepath.Base(e.rel), 0, 0, false, false)
-						break
+						completedBytes.Add(e.sz)
+						filesCompleted.Add(1)
+						emit(filepath.Base(e.rel), false, false, false)
+						return nil
 					}
 					if st.Received >= 0 && st.Received <= e.sz {
 						if st.Received > offset {
@@ -1341,105 +1857,197 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 				needQuery = false
 			}
 
-			rc, err := e.open(offset)
-			if err != nil {
-				return err
-			}
-
-			reqCtx, reqCancel := context.WithCancel(ctx)
-			stopPauseWatch := make(chan struct{})
-			if opts.Pause != nil {
-				pCh := opts.Pause.pausedNotify()
-				go func() {
-					select {
-					case <-pCh:
-						reqCancel()
-					case <-stopPauseWatch:
-					}
-				}()
-			}
-
-			var sentInAttempt int64
-			attemptStart := time.Now()
-			lastEmit := time.Time{}
-			tr := &trackingReader{
-				r:     rc,
-				pause: opts.Pause,
-				onRead: func(n int) {
-					sentInAttempt += int64(n)
-					now := time.Now()
-					if now.Sub(lastEmit) >= 150*time.Millisecond {
-						lastEmit = now
-						elapsed := now.Sub(attemptStart).Seconds()
-						var spd float64
-						if elapsed > 0.05 {
-							spd = float64(sentInAttempt) / elapsed
-						}
-						emit(idx, filepath.Base(e.rel), offset+sentInAttempt, spd, false, false)
-					}
-				},
-			}
-
-			u := fmt.Sprintf("%s/v1/upload?token=%s&path=%s&offset=%d&total=%d",
-				baseURL, url.QueryEscape(or.Token), url.QueryEscape(e.rel), offset, e.sz)
-			upReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u, tr)
-			if err != nil {
-				close(stopPauseWatch)
-				reqCancel()
-				_ = rc.Close()
-				return err
-			}
-			upReq.ContentLength = e.sz - offset
-
-			upResp, doErr := client.Do(upReq)
-			close(stopPauseWatch)
-			reqCancel()
-			_ = rc.Close()
-
+			statusCode, sentInAttempt, g, doErr := doTrackedUploadAttempt(wctx, e, offset, e.sz-offset, false)
 			if doErr != nil {
-				if opts.Pause != nil && opts.Pause.IsPaused() && ctx.Err() == nil {
+				if opts.Pause != nil && opts.Pause.IsPaused() && wctx.Err() == nil {
 					offset += sentInAttempt
 					needQuery = true
 					continue
 				}
 				// Auto-resume on transient transport disconnects (e.g., mobile Wi-Fi/5G flicker
-				// or Tailcat DERP->P2P handoff) using receiver-committed byte offset.
-				if ctx.Err() == nil && retries < maxUploadRetries {
+				// or LAN <-> Tailcat handoff) using receiver-committed byte offset.
+				if wctx.Err() == nil && retries < maxUploadRetries {
 					if sentInAttempt > 0 {
 						retries = 0
 					}
 					retries++
-					backoff := time.Duration(retries*retries) * 500 * time.Millisecond
-					select {
-					case <-time.After(backoff):
-					case <-ctx.Done():
-						return ctx.Err()
+					if err := retryBackoff(wctx, retries, g); err != nil {
+						return err
 					}
 					needQuery = true
 					continue
 				}
 				return doErr
 			}
-			_ = upResp.Body.Close()
-			if upResp.StatusCode == http.StatusOK {
-				completedBytes += e.sz
-				emit(idx, filepath.Base(e.rel), 0, 0, false, false)
-				break
+			if statusCode == http.StatusOK {
+				completedBytes.Add(e.sz)
+				filesCompleted.Add(1)
+				emit(filepath.Base(e.rel), false, false, false)
+				return nil
 			}
-			if opts.Pause != nil && opts.Pause.IsPaused() && ctx.Err() == nil {
+			if opts.Pause != nil && opts.Pause.IsPaused() && wctx.Err() == nil {
 				offset += sentInAttempt
 				needQuery = true
 				continue
 			}
-			if upResp.StatusCode == http.StatusConflict && ctx.Err() == nil && retries < maxUploadRetries {
+			if statusCode == http.StatusConflict && wctx.Err() == nil && retries < maxUploadRetries {
 				retries++
 				needQuery = true
 				continue
 			}
-			return fmt.Errorf("upload %s failed: HTTP %d", e.rel, upResp.StatusCode)
+			return fmt.Errorf("upload %s failed: HTTP %d", e.rel, statusCode)
 		}
 	}
 
-	emit(len(entries)-1, "", 0, 0, false, true)
+	uploadChunk := func(wctx context.Context, taskIdx int, e uploadEntry, chunkOff, chunkLen int64, fileRem *atomic.Int64) error {
+		if taskIdx > 0 && opts.ShouldUpgradeBetweenFiles != nil && opts.ShouldUpgradeBetweenFiles() {
+			_, _, g := getConn()
+			tryRebind("upgrade", g)
+		}
+		retries := 0
+		for {
+			if opts.Pause != nil && opts.Pause.IsPaused() {
+				emit(filepath.Base(e.rel), true, true, false)
+				if err := opts.Pause.Wait(wctx); err != nil {
+					return err
+				}
+				retries = 0
+			}
+			if err := wctx.Err(); err != nil {
+				return err
+			}
+
+			statusCode, _, g, doErr := doTrackedUploadAttempt(wctx, e, chunkOff, chunkLen, true)
+			if doErr != nil {
+				if opts.Pause != nil && opts.Pause.IsPaused() && wctx.Err() == nil {
+					continue
+				}
+				if wctx.Err() == nil && retries < maxUploadRetries {
+					retries++
+					if err := retryBackoff(wctx, retries, g); err != nil {
+						return err
+					}
+					continue
+				}
+				return doErr
+			}
+			if statusCode == http.StatusOK {
+				completedBytes.Add(chunkLen)
+				if fileRem.Add(-1) == 0 {
+					filesCompleted.Add(1)
+				}
+				emit(filepath.Base(e.rel), false, false, false)
+				return nil
+			}
+			if opts.Pause != nil && opts.Pause.IsPaused() && wctx.Err() == nil {
+				continue
+			}
+			if (statusCode == http.StatusPartialContent || statusCode == http.StatusInternalServerError || statusCode == http.StatusServiceUnavailable) &&
+				wctx.Err() == nil && retries < maxUploadRetries {
+				retries++
+				if err := retryBackoff(wctx, retries, g); err != nil {
+					return err
+				}
+				continue
+			}
+			return fmt.Errorf("upload chunk %s@%d failed: HTTP %d", e.rel, chunkOff, statusCode)
+		}
+	}
+
+	workers := opts.Concurrency
+	if workers > 8 {
+		workers = 8
+	}
+
+	type sendTask struct {
+		entry    uploadEntry
+		isChunk  bool
+		chunkOff int64
+		chunkLen int64
+		fileRem  *atomic.Int64
+	}
+	var tasks []sendTask
+	if workers > 1 && or.ParallelChunks {
+		for _, e := range entries {
+			if e.sz >= parallelChunkMinFileSize {
+				cSize := int64(parallelChunkSizeMedium)
+				if e.sz > 64<<20 {
+					cSize = parallelChunkSizeLarge
+				}
+				nChunks := (e.sz + cSize - 1) / cSize
+				rem := &atomic.Int64{}
+				rem.Store(nChunks)
+				for off := int64(0); off < e.sz; off += cSize {
+					ln := min(cSize, e.sz-off)
+					tasks = append(tasks, sendTask{
+						entry:    e,
+						isChunk:  true,
+						chunkOff: off,
+						chunkLen: ln,
+						fileRem:  rem,
+					})
+				}
+				continue
+			}
+			tasks = append(tasks, sendTask{entry: e})
+		}
+	} else {
+		tasks = make([]sendTask, len(entries))
+		for i, e := range entries {
+			tasks[i] = sendTask{entry: e}
+		}
+	}
+
+	if workers <= 1 || len(tasks) <= 1 {
+		for idx, t := range tasks {
+			if err := uploadOne(ctx, idx, t.entry); err != nil {
+				return err
+			}
+		}
+	} else {
+		if workers > len(tasks) {
+			workers = len(tasks)
+		}
+		batchCtx, cancelBatch := context.WithCancel(ctx)
+		defer cancelBatch()
+		var (
+			nextIdx  atomic.Int64
+			firstErr error
+			errOnce  sync.Once
+			wg       sync.WaitGroup
+		)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(tasks) || batchCtx.Err() != nil {
+						return
+					}
+					t := tasks[idx]
+					var err error
+					if t.isChunk {
+						err = uploadChunk(batchCtx, idx, t.entry, t.chunkOff, t.chunkLen, t.fileRem)
+					} else {
+						err = uploadOne(batchCtx, idx, t.entry)
+					}
+					if err != nil {
+						errOnce.Do(func() {
+							firstErr = err
+							cancelBatch()
+						})
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return firstErr
+		}
+	}
+
+	emit("", true, false, true)
 	return nil
 }

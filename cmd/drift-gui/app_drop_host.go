@@ -11,6 +11,7 @@ import (
 	"github.com/drift/drift/internal/drop"
 	"github.com/drift/drift/internal/dropengine"
 	"github.com/drift/drift/internal/droptransport"
+	"github.com/drift/drift/internal/remote"
 	"github.com/drift/drift/internal/tunnel"
 	"github.com/egoist/mygo/ui"
 	qrcode "github.com/skip2/go-qrcode"
@@ -90,6 +91,7 @@ func (a *driftApp) onDropTextReceived(senderName, text string) {
 func trustedPeerToSavedPeer(p dropengine.TrustedPeer) config.SavedPeer {
 	return config.SavedPeer{
 		Name:        p.Name,
+		NodeKey:     p.NodeKey,
 		Addr:        p.Addr,
 		LANAddr:     p.LANAddr,
 		TailcatAddr: p.TailcatAddr,
@@ -103,6 +105,7 @@ func (a *driftApp) syncTrustedPairsFromSlice(peers []config.SavedPeer) {
 	for _, p := range peers {
 		trusted = append(trusted, dropengine.TrustedPeer{
 			Name:        p.Name,
+			NodeKey:     p.NodeKey,
 			Addr:        p.Addr,
 			LANAddr:     p.LANAddr,
 			TailcatAddr: p.TailcatAddr,
@@ -144,10 +147,40 @@ func (a *driftApp) currentSelfLANURL(forceRefresh bool) string {
 func (a *driftApp) selfDropAnnounce() droptransport.SelfAnnounce {
 	return droptransport.SelfAnnounce{
 		DeviceName: a.cfg.DeviceName,
+		NodeKey:    a.nodeKey,
 		LANURL:     a.currentSelfLANURL(false),
 		TailcatURL: strings.TrimSpace(a.dropTailcatURL.Peek()),
 		DERPNodes:  a.activeCustomDERPNodes(),
 	}
+}
+
+func (a *driftApp) onDesktopNetworkChanged(_, nextIPs []string) {
+	remote.ResetLANSyncCache()
+	droptransport.ResetLANDropCache()
+	droptransport.EvictIdle()
+	a.notifyDriveWorkersNetworkChanged()
+
+	if a.isDropServerRunning() {
+		a.dropHost.RefreshLANAnnouncer(dropengine.LANConfig{
+			Port:           a.cfg.Drop.Port,
+			ReceiveDir:     a.cfg.Drop.ReceiveDir,
+			EnableAnnounce: a.cfg.Drop.EnableLAN,
+			DeviceName:     a.cfg.DeviceName,
+			NodeKey:        a.nodeKey,
+			MulticastAddr:  a.cfg.Drop.MulticastAddr,
+		})
+	}
+
+	ipDesc := "无局域网地址"
+	if len(nextIPs) > 0 {
+		ipDesc = strings.Join(nextIPs, ", ")
+	}
+	a.runOnMain(func() {
+		a.appendLog("info", "Net", "检测到网络切换 ("+ipDesc+")，已重置局域网缓存并重新探测")
+		if len(nextIPs) > 0 && len(a.savedPeers.Peek()) > 0 && !a.dropScanning.Peek() && !a.dropSending.Peek() {
+			a.refreshDropPeers()
+		}
+	})
 }
 
 func (a *driftApp) handleDropPairRequest(req drop.PairRequest) drop.PairResponse {
@@ -179,9 +212,27 @@ func (a *driftApp) upsertSavedPeerOnMain(sp config.SavedPeer, markOnline bool) {
 	sp.Addr = primary
 	cur := append([]config.SavedPeer(nil), a.savedPeers.Peek()...)
 	replaced := false
+	oldPrimary := ""
 	for i := range cur {
-		if (sp.PairToken != "" && cur[i].PairToken == sp.PairToken) || cur[i].PrimaryAddr() == primary ||
+		if (sp.NodeKey != "" && cur[i].NodeKey == sp.NodeKey) ||
+			(sp.PairToken != "" && cur[i].PairToken == sp.PairToken) ||
+			cur[i].PrimaryAddr() == primary ||
 			(sp.LANAddr != "" && cur[i].LANAddr == sp.LANAddr) {
+			oldPrimary = cur[i].PrimaryAddr()
+			if sp.NodeKey == "" {
+				sp.NodeKey = cur[i].NodeKey
+			}
+			if sp.LANAddr == "" {
+				sp.LANAddr = cur[i].LANAddr
+			}
+			if sp.TailcatAddr == "" {
+				sp.TailcatAddr = cur[i].TailcatAddr
+			}
+			if len(sp.DERPNodes) == 0 {
+				sp.DERPNodes = cur[i].DERPNodes
+			}
+			sp.Addr = sp.PrimaryAddr()
+			primary = sp.Addr
 			cur[i] = sp
 			replaced = true
 			break
@@ -195,13 +246,30 @@ func (a *driftApp) upsertSavedPeerOnMain(sp config.SavedPeer, markOnline bool) {
 	a.savedPeers.Set(cur)
 	a.syncTrustedPairsFromSlice(cur)
 
+	if oldPrimary != "" && oldPrimary != primary {
+		if stMap := a.peerStatus.Peek(); stMap != nil {
+			if prev, ok := stMap[oldPrimary]; ok {
+				next := maps.Clone(stMap)
+				delete(next, oldPrimary)
+				next[primary] = prev
+				a.peerStatus.Set(next)
+			}
+		}
+		if selMap := a.selectedTargets.Peek(); selMap[oldPrimary] {
+			nextSel := maps.Clone(selMap)
+			delete(nextSel, oldPrimary)
+			nextSel[primary] = true
+			a.selectedTargets.Set(nextSel)
+		}
+	}
+
 	if markOnline {
 		next := maps.Clone(a.peerStatus.Peek())
 		if next == nil {
 			next = make(map[string]peerPresence, 1)
 		}
 		routeKind := "tailcat"
-		if sp.LANAddr != "" {
+		if sp.LANAddr != "" && sp.TailcatAddr == "" {
 			routeKind = "lan"
 		}
 		next[primary] = peerPresence{Checked: true, Online: true, RouteKind: routeKind}

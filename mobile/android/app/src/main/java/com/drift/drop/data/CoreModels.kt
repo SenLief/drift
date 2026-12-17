@@ -133,10 +133,13 @@ data class PeerDto(
 @Serializable
 data class SendTargetDto(
     val name: String,
+    @SerialName("node_key") val nodeKey: String = "",
     val addr: String,
     @SerialName("lan_addr") val lanAddr: String = "",
     @SerialName("tailcat_addr") val tailcatAddr: String = "",
     @SerialName("pair_token") val pairToken: String = "",
+    @SerialName("route_kind") val routeKind: String = "",
+    @SerialName("derp_nodes") val derpNodes: List<CustomDerpNodeDto> = emptyList(),
 )
 
 @Serializable
@@ -156,6 +159,7 @@ data class SendFilesRequestDto(
 @Serializable
 data class TargetResultDto(
     val name: String = "",
+    @SerialName("node_key") val nodeKey: String = "",
     val addr: String = "",
     val ok: Boolean = false,
     val unpaired: Boolean = false,
@@ -171,10 +175,12 @@ data class TargetResultDto(
 data class PairedPeerDto(
     val key: String = "",
     val name: String = "",
+    @SerialName("node_key") val nodeKey: String = "",
     val addr: String = "",
     @SerialName("lan_addr") val lanAddr: String = "",
     @SerialName("tailcat_addr") val tailcatAddr: String = "",
     @SerialName("pair_token") val pairToken: String = "",
+    @SerialName("route_kind") val routeKind: String = "",
     @SerialName("derp_nodes") val derpNodes: List<CustomDerpNodeDto> = emptyList(),
 )
 
@@ -186,6 +192,7 @@ data class VerifyPeerResultDto(
     @SerialName("conn_summary") val connSummary: String = "",
     @SerialName("latency_ms") val latencyMs: Long = 0L,
     val name: String = "",
+    @SerialName("node_key") val nodeKey: String = "",
     @SerialName("lan_addr") val lanAddr: String = "",
     @SerialName("tailcat_addr") val tailcatAddr: String = "",
     @SerialName("derp_nodes") val derpNodes: List<CustomDerpNodeDto> = emptyList(),
@@ -255,6 +262,7 @@ data class AppSettings(
 data class SavedPeer(
     val name: String,
     val addr: String,
+    val nodeKey: String = "",
     val lanAddr: String = "",
     val tailcatAddr: String = "",
     val pairToken: String = "",
@@ -286,10 +294,12 @@ data class PeerPresence(
 data class UnifiedPeer(
     val key: String,
     val name: String,
+    val nodeKey: String = "",
     val addr: String,
     val lanAddr: String = "",
     val tailcatAddr: String = "",
     val pairToken: String = "",
+    val derpNodes: List<CustomDerpNodeDto> = emptyList(),
     val isSaved: Boolean,
     val isLan: Boolean,
     val isTailcat: Boolean,

@@ -360,12 +360,14 @@ func makeRelease(key poolKey, ent *pooledClient) func() {
 // EvictIdle evicts all currently unreferenced pooled tunnels (useful on mobile network changes
 // such as Wi-Fi <-> Cellular transitions without interrupting active in-flight transfers).
 func EvictIdle() {
+	sharedLANTransport.CloseIdleConnections()
 	drainPool(true)
 }
 
 // ClosePool closes all pooled Tailcat clients immediately (e.g., on graceful app exit)
 // and asks the Go runtime to return freed pages to the OS.
 func ClosePool() {
+	sharedLANTransport.CloseIdleConnections()
 	drainPool(false)
 }
 

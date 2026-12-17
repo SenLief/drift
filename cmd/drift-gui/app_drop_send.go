@@ -104,7 +104,7 @@ func (a *driftApp) deleteSavedPeer(addr string) {
 	next := make([]config.SavedPeer, 0, len(cur))
 	removedName := addr
 	for _, sp := range cur {
-		if sp.Addr == addr {
+		if sp.Addr == addr || sp.PrimaryAddr() == addr || (sp.NodeKey != "" && sp.NodeKey == addr) {
 			removedName = sp.Name
 			continue
 		}
@@ -199,10 +199,14 @@ func (a *driftApp) pruneOfflineSelections() {
 }
 
 func buildUnifiedDropPeers(saved []config.SavedPeer, lanPeers []drop.PeerInfo, statusMap map[string]peerPresence) []unifiedDropPeer {
+	lanByNodeKey := make(map[string]drop.PeerInfo, len(lanPeers))
 	lanByAddr := make(map[string]drop.PeerInfo, len(lanPeers))
 	for _, lp := range lanPeers {
-		if lp.LANAddr != "" && lp.Port > 0 {
-			lanByAddr[fmt.Sprintf("http://%s:%d", lp.LANAddr, lp.Port)] = lp
+		if u := lp.HTTPURL(); u != "" {
+			if lp.NodeKey != "" {
+				lanByNodeKey[lp.NodeKey] = lp
+			}
+			lanByAddr[u] = lp
 		}
 	}
 
@@ -211,14 +215,8 @@ func buildUnifiedDropPeers(saved []config.SavedPeer, lanPeers []drop.PeerInfo, s
 
 	for _, sp := range saved {
 		primary := sp.PrimaryAddr()
-		lan := strings.TrimSpace(sp.LANAddr)
-		tc := config.NormalizeDropAddr(sp.TailcatAddr)
-		if lan == "" && (strings.HasPrefix(primary, "http://") || strings.HasPrefix(primary, "https://")) {
-			lan = primary
-		}
-		if tc == "" && strings.HasPrefix(primary, "tailcat://") {
-			tc = primary
-		}
+		lan := sp.EffectiveLANAddr()
+		tc := sp.EffectiveTailcatAddr()
 		item := unifiedDropPeer{
 			Key:         primary,
 			Name:        sp.Name,
@@ -226,6 +224,8 @@ func buildUnifiedDropPeers(saved []config.SavedPeer, lanPeers []drop.PeerInfo, s
 			LANAddr:     lan,
 			TailcatAddr: tc,
 			PairToken:   strings.TrimSpace(sp.PairToken),
+			NodeKey:     strings.TrimSpace(sp.NodeKey),
+			DERPNodes:   sp.DERPNodes,
 			IsSaved:     true,
 			IsLAN:       lan != "",
 			IsTailcat:   tc != "",
@@ -238,19 +238,35 @@ func buildUnifiedDropPeers(saved []config.SavedPeer, lanPeers []drop.PeerInfo, s
 			item.ConnSummary = st.ConnSummary
 			item.LatencyMs = st.Latency.Milliseconds()
 		}
-		if lan != "" {
-			if lp, ok := lanByAddr[lan]; ok {
-				usedLAN[lp.NodeKey] = true
-				item.NodeKey = lp.NodeKey
-				if !item.Unpaired && !item.Checked {
-					item.Online = true
-					item.Checked = true
-					item.RouteKind = "lan"
-				}
+		var matchedLP drop.PeerInfo
+		matched := false
+		if item.NodeKey != "" {
+			if lp, ok := lanByNodeKey[item.NodeKey]; ok {
+				matchedLP = lp
+				matched = true
 			}
-		} else if lp, ok := lanByAddr[primary]; ok {
-			usedLAN[lp.NodeKey] = true
-			item.NodeKey = lp.NodeKey
+		}
+		if !matched && lan != "" {
+			if lp, ok := lanByAddr[lan]; ok {
+				matchedLP = lp
+				matched = true
+			}
+		}
+		if !matched {
+			if lp, ok := lanByAddr[primary]; ok {
+				matchedLP = lp
+				matched = true
+			}
+		}
+		if matched {
+			usedLAN[matchedLP.NodeKey] = true
+			if item.NodeKey == "" {
+				item.NodeKey = matchedLP.NodeKey
+			}
+			if liveLAN := matchedLP.HTTPURL(); liveLAN != "" {
+				item.LANAddr = liveLAN
+				item.IsLAN = true
+			}
 			if !item.Unpaired && !item.Checked {
 				item.Online = true
 				item.Checked = true
@@ -261,10 +277,10 @@ func buildUnifiedDropPeers(saved []config.SavedPeer, lanPeers []drop.PeerInfo, s
 	}
 
 	for _, lp := range lanPeers {
-		if usedLAN[lp.NodeKey] || lp.LANAddr == "" || lp.Port <= 0 {
+		addr := lp.HTTPURL()
+		if usedLAN[lp.NodeKey] || addr == "" {
 			continue
 		}
-		addr := fmt.Sprintf("http://%s:%d", lp.LANAddr, lp.Port)
 		out = append(out, unifiedDropPeer{
 			Key:     lp.NodeKey,
 			Name:    lp.DeviceName,
@@ -356,6 +372,7 @@ func (a *driftApp) refreshDropPeers() {
 	a.bgWG.Add(1)
 	go func() {
 		defer a.bgWG.Done()
+		droptransport.ResetLANDropCache()
 		var (
 			wg       sync.WaitGroup
 			mu       sync.Mutex
@@ -383,16 +400,11 @@ func (a *driftApp) refreshDropPeers() {
 		var updatedPeers []config.SavedPeer
 		checkSaved := func(sp config.SavedPeer) {
 			primary := sp.PrimaryAddr()
-			lan := strings.TrimSpace(sp.LANAddr)
-			tc := config.NormalizeDropAddr(sp.TailcatAddr)
-			if lan == "" && (strings.HasPrefix(primary, "http://") || strings.HasPrefix(primary, "https://")) {
-				lan = primary
-			}
-			if tc == "" && strings.HasPrefix(primary, "tailcat://") {
-				tc = primary
-			}
+			lan := sp.EffectiveLANAddr()
+			tc := sp.EffectiveTailcatAddr()
 			if sp.PairToken != "" || (lan != "" && tc != "") {
 				out := a.verifyPeerFn(a.bgCtx, cfgCopy.Server.KeyFile, droptransport.PeerRoute{
+					NodeKey:     sp.NodeKey,
 					LANAddr:     lan,
 					TailcatAddr: tc,
 					PairToken:   sp.PairToken,
@@ -434,9 +446,7 @@ func (a *driftApp) refreshDropPeers() {
 		// 2-3. Probe saved peers via shared transport-aware fan-out (LAN concurrent, Tailcat sequential).
 		peersToCheck := make([]config.SavedPeer, 0, len(savedSnap))
 		for _, sp := range savedSnap {
-			primary := sp.PrimaryAddr()
-			hasTC := strings.TrimSpace(sp.TailcatAddr) != "" || strings.HasPrefix(primary, "tailcat://")
-			if hasTC && sendingNow {
+			if sendingNow && dropengine.NeedsTailcatSerialization("", sp.TailcatAddr, sp.PrimaryAddr()) {
 				continue
 			}
 			peersToCheck = append(peersToCheck, sp)
@@ -448,8 +458,7 @@ func (a *driftApp) refreshDropPeers() {
 				dropengine.FanOutByTransport(
 					peersToCheck,
 					func(sp config.SavedPeer) bool {
-						primary := sp.PrimaryAddr()
-						return strings.TrimSpace(sp.TailcatAddr) != "" || strings.HasPrefix(primary, "tailcat://")
+						return dropengine.NeedsTailcatSerialization("", sp.TailcatAddr, sp.PrimaryAddr())
 					},
 					func(sp config.SavedPeer) struct{} {
 						if a.bgCtx.Err() == nil {
@@ -462,6 +471,43 @@ func (a *driftApp) refreshDropPeers() {
 		}
 
 		wg.Wait()
+
+		// 4. If LAN multicast discovered a saved peer by NodeKey at a fresh IP while the
+		// concurrent verify fell back to Tailcat or offline, immediately upgrade it to LAN.
+		if len(lanFound) > 0 && a.bgCtx.Err() == nil {
+			lanByNK := make(map[string]string, len(lanFound))
+			for _, lp := range lanFound {
+				if u := lp.HTTPURL(); lp.NodeKey != "" && u != "" {
+					lanByNK[lp.NodeKey] = u
+					droptransport.ClearLANDropNegativeCache(u)
+				}
+			}
+			for _, sp := range savedSnap {
+				if sp.NodeKey == "" {
+					continue
+				}
+				freshLAN, ok := lanByNK[sp.NodeKey]
+				if !ok || freshLAN == sp.LANAddr {
+					continue
+				}
+				primary := sp.PrimaryAddr()
+				st := probed[primary]
+				if st.Unpaired || (st.Online && st.RouteKind == "lan") {
+					continue
+				}
+				spUpd := sp
+				spUpd.LANAddr = freshLAN
+				mu.Lock()
+				beforeUpdated := len(updatedPeers)
+				mu.Unlock()
+				checkSaved(spUpd)
+				mu.Lock()
+				if curSt := probed[primary]; curSt.Online && curSt.RouteKind == "lan" && len(updatedPeers) == beforeUpdated {
+					updatedPeers = append(updatedPeers, spUpd)
+				}
+				mu.Unlock()
+			}
+		}
 
 		a.runOnMain(func() {
 			a.dropScanning.Set(false)
@@ -646,13 +692,14 @@ type dropTargetResult struct {
 	err  error
 }
 
-// fanOutDropTargets executes fn across targets: LAN HTTP endpoints run in parallel,
-// while Tailcat endpoints run sequentially so they never fight over the primary key on DERP.
+// fanOutDropTargets executes fn across targets: confirmed LAN targets run in parallel,
+// while Tailcat (or unconfirmed dual-stack) targets run sequentially so they never fight
+// over the primary key on DERP.
 func fanOutDropTargets(ctx context.Context, targets []unifiedDropPeer, fn func(t unifiedDropPeer) error) []dropTargetResult {
 	return dropengine.FanOutByTransport(
 		targets,
 		func(t unifiedDropPeer) bool {
-			return strings.HasPrefix(config.NormalizeDropAddr(t.Addr), "tailcat://")
+			return dropengine.NeedsTailcatSerialization(t.RouteKind, t.TailcatAddr, t.Addr)
 		},
 		func(tgt unifiedDropPeer) dropTargetResult {
 			if ctx.Err() != nil {
@@ -755,19 +802,17 @@ func (a *driftApp) sendPathsToTargets(paths []string, targets []unifiedDropPeer)
 					KeyFile:     cfgCopy.Server.KeyFile,
 					DeviceName:  cfgCopy.DeviceName,
 					TargetURL:   t.Addr,
+					NodeKey:     t.NodeKey,
 					LANAddr:     t.LANAddr,
 					TailcatAddr: t.TailcatAddr,
 					PairToken:   t.PairToken,
+					DERPNodes:   t.DERPNodes,
 					Self:        selfAnn,
 					PeerName:    peerLabel,
 					Paths:       pathsCopy,
-					Pause:       pauseCtrl,
-					OnProgress:  progressFn,
-					OnRouteResolved: func(out droptransport.PeerCheckOutcome) {
-						a.runOnMain(func() {
-							a.applyPeerCheckOutcome(targetKey, out)
-						})
-					},
+					Pause:           pauseCtrl,
+					OnProgress:      progressFn,
+					OnRouteResolved: a.onDropRouteResolved(targetKey, "发送通道", peerLabel),
 				})
 			} else {
 				err = a.sendDropFn(sendCtx, &cfgCopy, t.Addr, peerLabel, pathsCopy, pauseCtrl, progressFn)
@@ -861,6 +906,10 @@ func mergePeerCheckIntoSavedPeer(sp config.SavedPeer, out droptransport.PeerChec
 		nextSP.Name = out.PeerName
 		changed = true
 	}
+	if out.PeerNodeKey != "" && out.PeerNodeKey != sp.NodeKey {
+		nextSP.NodeKey = out.PeerNodeKey
+		changed = true
+	}
 	if out.PeerLANURL != "" && out.PeerLANURL != sp.LANAddr {
 		nextSP.LANAddr = out.PeerLANURL
 		changed = true
@@ -875,6 +924,18 @@ func mergePeerCheckIntoSavedPeer(sp config.SavedPeer, out droptransport.PeerChec
 		changed = true
 	}
 	return nextSP, changed
+}
+
+func (a *driftApp) onDropRouteResolved(targetKey, kindLabel, peerLabel string) func(droptransport.PeerCheckOutcome) {
+	return func(out droptransport.PeerCheckOutcome) {
+		routeDesc := out.FormatLogSummary()
+		a.runOnMain(func() {
+			a.applyPeerCheckOutcome(targetKey, out)
+			if out.Status == droptransport.PeerStatusOnline && routeDesc != "" {
+				a.appendLog("info", "Drop", fmt.Sprintf("%s -> %s：%s", kindLabel, peerLabel, routeDesc))
+			}
+		})
+	}
 }
 
 func (a *driftApp) applyPeerCheckOutcome(primary string, out droptransport.PeerCheckOutcome) {
@@ -898,10 +959,10 @@ func (a *driftApp) applyPeerCheckOutcome(primary string, out droptransport.PeerC
 	if out.Status != droptransport.PeerStatusOnline {
 		return
 	}
-	// Persist any refreshed LAN/Tailcat endpoints returned by /v1/pair/check so
+	// Persist any refreshed NodeKey/LAN/Tailcat/DERP endpoints returned by /v1/pair/check so
 	// subsequent transfers immediately hit the peer's latest LAN address.
 	for _, sp := range a.savedPeers.Peek() {
-		if sp.PrimaryAddr() != primary {
+		if sp.PrimaryAddr() != primary && (out.PeerNodeKey == "" || sp.NodeKey != out.PeerNodeKey) {
 			continue
 		}
 		if nextSP, changed := mergePeerCheckIntoSavedPeer(sp, out); changed {
@@ -992,16 +1053,14 @@ func (a *driftApp) sendDropTextToTargets(text string, targets []unifiedDropPeer)
 					KeyFile:     cfgCopy.Server.KeyFile,
 					DeviceName:  cfgCopy.DeviceName,
 					TargetURL:   tgt.Addr,
+					NodeKey:     tgt.NodeKey,
 					LANAddr:     tgt.LANAddr,
 					TailcatAddr: tgt.TailcatAddr,
 					PairToken:   tgt.PairToken,
-					Self:        selfAnn,
-					Text:        textCopy,
-					OnRouteResolved: func(out droptransport.PeerCheckOutcome) {
-						a.runOnMain(func() {
-							a.applyPeerCheckOutcome(targetKey, out)
-						})
-					},
+					DERPNodes:   tgt.DERPNodes,
+					Self:            selfAnn,
+					Text:            textCopy,
+					OnRouteResolved: a.onDropRouteResolved(targetKey, "文本通道", tgt.Name),
 				})
 			}
 			return a.sendDropTextFn(a.bgCtx, &cfgCopy, tgt.Addr, textCopy)

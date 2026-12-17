@@ -19,6 +19,7 @@ import (
 
 	"github.com/drift/drift/internal/config"
 	"github.com/drift/drift/internal/drop"
+	"github.com/drift/drift/internal/droptransport"
 	"github.com/drift/drift/internal/fsutil"
 	"github.com/drift/drift/internal/mcpserver"
 	"github.com/drift/drift/internal/remote"
@@ -285,14 +286,33 @@ func main() {
 				return nil
 			}
 
+			notifyChs := make([]chan struct{}, len(driveProjects))
 			var wg sync.WaitGroup
-			for _, proj := range driveProjects {
+			for i, proj := range driveProjects {
+				ch := make(chan struct{}, 1)
+				notifyChs[i] = ch
 				wg.Add(1)
-				go func(p config.ProjectConfig) {
+				go func(p config.ProjectConfig, lanNotify <-chan struct{}) {
 					defer wg.Done()
-					runDriveWorker(ctx, cfg, p)
-				}(proj)
+					runDriveWorker(ctx, cfg, p, lanNotify)
+				}(proj, ch)
 			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tunnel.WatchLANIPChanges(ctx, 5*time.Second, func(_, next []string) {
+					remote.ResetLANSyncCache()
+					droptransport.ResetLANDropCache()
+					droptransport.EvictIdle()
+					for _, ch := range notifyChs {
+						select {
+						case ch <- struct{}{}:
+						default:
+						}
+					}
+					fmt.Printf("[Net] LAN interface changed (%s), triggered LAN route re-check\n", strings.Join(next, ","))
+				})
+			}()
 			fmt.Printf("Drift Drive daemon running for %d project(s). Press Ctrl+C to stop.\n", len(driveProjects))
 			<-ctx.Done()
 			wg.Wait()
@@ -443,7 +463,7 @@ func main() {
 	var targetURL string
 	sendCmd := &cobra.Command{
 		Use:   "send <path...>",
-		Short: "Send files or folders to a peer (http://host:port or tailcat://<addr>)",
+		Short: "Send files or folders to a peer (saved peer name, http://host:port, or tailcat://<addr>)",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := config.Load(cfgPath)
@@ -452,16 +472,20 @@ func main() {
 			}
 			ctx, stop := signalContext()
 			defer stop()
+			route, _, label, matched := remote.ResolveDropTarget(cfg, targetURL)
+			if matched || route.PairToken != "" || (route.LANAddr != "" && route.TailcatAddr != "") {
+				return remote.SendDropFilesRoute(ctx, cfg, route, label, args, nil)
+			}
 			return remote.SendDrop(ctx, cfg, targetURL, args)
 		},
 	}
-	sendCmd.Flags().StringVar(&targetURL, "to", "http://127.0.0.1:7777", "recipient base URL or tailcat://<addr>")
+	sendCmd.Flags().StringVar(&targetURL, "to", "http://127.0.0.1:7777", "recipient peer name, base URL, or tailcat://<addr>")
 	dropCmd.AddCommand(sendCmd)
 
 	var textTargetURL string
 	textCmd := &cobra.Command{
 		Use:   "text <message...>",
-		Short: "Send a text snippet to a peer (http://host:port or tailcat://<addr>)",
+		Short: "Send a text snippet to a peer (saved peer name, http://host:port, or tailcat://<addr>)",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := config.Load(cfgPath)
@@ -470,10 +494,14 @@ func main() {
 			}
 			ctx, stop := signalContext()
 			defer stop()
+			route, _, _, matched := remote.ResolveDropTarget(cfg, textTargetURL)
+			if matched || route.PairToken != "" || (route.LANAddr != "" && route.TailcatAddr != "") {
+				return remote.SendDropTextRoute(ctx, cfg, route, strings.Join(args, " "), nil)
+			}
 			return remote.SendDropText(ctx, cfg, textTargetURL, strings.Join(args, " "))
 		},
 	}
-	textCmd.Flags().StringVar(&textTargetURL, "to", "http://127.0.0.1:7777", "recipient base URL or tailcat://<addr>")
+	textCmd.Flags().StringVar(&textTargetURL, "to", "http://127.0.0.1:7777", "recipient peer name, base URL, or tailcat://<addr>")
 	dropCmd.AddCommand(textCmd)
 	root.AddCommand(dropCmd)
 
@@ -585,7 +613,7 @@ func startProfiling(dir, cmdName string) (func(), error) {
 	}, nil
 }
 
-func runDriveWorker(ctx context.Context, cfg *config.Config, proj config.ProjectConfig) {
+func runDriveWorker(ctx context.Context, cfg *config.Config, proj config.ProjectConfig, lanNotify <-chan struct{}) {
 	backoff := 2 * time.Second
 	for {
 		sess, err := remote.OpenProjectDrive(ctx, cfg, proj)
@@ -606,20 +634,34 @@ func runDriveWorker(ctx context.Context, cfg *config.Config, proj config.Project
 		}
 
 		backoff = 2 * time.Second
+		if sess.ConnSummary != "" {
+			fmt.Printf("[%s] connected via %s\n", proj.Name, sess.ConnSummary)
+		}
 		syncOpts := remote.BuildSyncOptions(cfg, proj, sess, false)
 		syncOpts.OnMetrics = func(m syncer.SyncMetrics) {
 			fmt.Printf("[%s] %s\n", proj.Name, m.String())
 		}
-		w := watcher.New(watcher.Options{
+		wOpts := watcher.Options{
 			SyncOpts:     syncOpts,
 			Debounce:     time.Duration(cfg.Drive.DebounceMs) * time.Millisecond,
 			PollInterval: time.Duration(cfg.Drive.PollIntervalSec) * time.Second,
 			OnEvent:      func(msg string) { fmt.Printf("[%s] %s\n", proj.Name, msg) },
-		})
+		}
+		if sess.ConnMode != syncer.ConnModeLAN && strings.TrimSpace(cfg.Server.RemotePeer) != "" {
+			wOpts.LANUpgradeCheck = func(pctx context.Context) bool {
+				return remote.ProbeLANSyncAvailable(pctx, cfg)
+			}
+			wOpts.LANUpgradeNotify = lanNotify
+		}
+		w := watcher.New(wOpts)
 		runErr := w.Run(ctx)
 		sess.Cleanup()
 		if ctx.Err() != nil {
 			return
+		}
+		if errors.Is(runErr, watcher.ErrUpgradeToLAN) {
+			backoff = 2 * time.Second
+			continue
 		}
 		if runErr != nil {
 			fmt.Fprintf(os.Stderr, "[%s] watcher stopped: %v (restarting in %s)\n", proj.Name, runErr, backoff)

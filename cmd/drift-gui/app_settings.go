@@ -274,6 +274,10 @@ func (a *driftApp) saveSettingsForm() {
 	a.appendLog("ok", "Settings", fmt.Sprintf("配置已保存（并发 %d 文件 / %d 线程）", transfers, mtStreams))
 	a.toast("偏好设置已保存")
 
+	if a.daemonRunning.Peek() {
+		a.reconcileDriveDaemon()
+	}
+
 	derpChanged := oldUseCustomDERP != a.cfg.Server.EffectiveUseCustomDERP() ||
 		oldDERPFallback != a.cfg.Server.DERPFallbackPublic ||
 		!slices.Equal(oldDERPNodes, a.cfg.Server.CustomDERPNodes)

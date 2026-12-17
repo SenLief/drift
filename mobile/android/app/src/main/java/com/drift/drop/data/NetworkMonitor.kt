@@ -117,14 +117,28 @@ class NetworkMonitor(
                 if (!ipv4.isNullOrBlank()) return ipv4
             }
         }
-        // Fallback: inspect Java NetworkInterface list for wlan/wifi IPv4.
+        // Fallback: inspect Java NetworkInterface list for physical wlan/eth IPv4,
+        // excluding VPN/TUN/Tailscale/Fake-IP addresses.
         return runCatching {
             val all = Collections.list(NetworkInterface.getNetworkInterfaces())
-            val preferred = all.filter { it.isUp && !it.isLoopback }
-                .sortedByDescending { it.name.startsWith("wlan") || it.name.startsWith("eth") }
+            val preferred = all.filter { ni ->
+                if (!ni.isUp || ni.isLoopback || ni.isPointToPoint) return@filter false
+                val n = ni.name.lowercase()
+                !n.startsWith("tun") && !n.startsWith("tap") && !n.startsWith("wg") &&
+                    !n.startsWith("utun") && !n.startsWith("tailscale") && !n.startsWith("ppp") &&
+                    !n.startsWith("rmnet") && !n.startsWith("ccmni")
+            }.sortedByDescending { it.name.startsWith("wlan") || it.name.startsWith("eth") }
             for (ni in preferred) {
                 val addr = Collections.list(ni.inetAddresses)
-                    .firstOrNull { it is Inet4Address && !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                    .firstOrNull { a ->
+                        if (a !is Inet4Address || a.isLoopbackAddress || a.isLinkLocalAddress) return@firstOrNull false
+                        val b = a.address
+                        val b0 = b[0].toInt() and 0xff
+                        val b1 = b[1].toInt() and 0xff
+                        val isCgnat = b0 == 100 && b1 in 64..127
+                        val isFakeIp = b0 == 198 && (b1 == 18 || b1 == 19)
+                        !isCgnat && !isFakeIp
+                    }
                     ?.hostAddress
                 if (!addr.isNullOrBlank()) return addr
             }

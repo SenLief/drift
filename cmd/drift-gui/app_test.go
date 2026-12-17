@@ -1069,3 +1069,60 @@ func TestSendToPeerPairedUsesLANFastPath(t *testing.T) {
 		t.Fatalf("expected savedPeer LANAddr refreshed, got %q", app.savedPeers.Peek()[0].LANAddr)
 	}
 }
+
+func TestBuildUnifiedDropPeersNodeKeyDeduplicationAndLANFanOut(t *testing.T) {
+	saved := []config.SavedPeer{
+		{
+			Name:        "Pixel-9",
+			NodeKey:     "nodekey:pixel9-stable",
+			Addr:        "tailcat://tcPixel9",
+			LANAddr:     "http://192.168.1.10:7777", // old Wi-Fi IP
+			TailcatAddr: "tailcat://tcPixel9",
+			PairToken:   "pair-tok-1",
+			DERPNodes:   []drop.DERPNode{{Name: "HK", Host: "derp.example.com", DERPPort: 443}},
+		},
+	}
+	// Peer moved to a new Wi-Fi IP (10.0.0.88) and is discovered via LAN multicast with the same NodeKey.
+	lanPeers := []drop.PeerInfo{
+		{
+			DeviceName: "Pixel-9",
+			NodeKey:    "nodekey:pixel9-stable",
+			LANAddr:    "10.0.0.88",
+			Port:       7777,
+		},
+	}
+	status := map[string]peerPresence{
+		"tailcat://tcPixel9": {Checked: true, Online: true, RouteKind: "tailcat"},
+	}
+
+	unified := buildUnifiedDropPeers(saved, lanPeers, status)
+	if len(unified) != 1 {
+		t.Fatalf("expected NodeKey deduplication to produce 1 unified peer (no duplicate LAN card), got %d: %+v", len(unified), unified)
+	}
+	if unified[0].LANAddr != "http://10.0.0.88:7777" || len(unified[0].DERPNodes) != 1 {
+		t.Fatalf("expected fresh LANAddr and DERPNodes propagated, got %+v", unified[0])
+	}
+
+	// Verify fanOutDropTargets runs confirmed RouteKind=="lan" dual-stack peers in parallel.
+	lanTargets := []unifiedDropPeer{
+		{Name: "A", Addr: "tailcat://tcA", TailcatAddr: "tailcat://tcA", RouteKind: "lan"},
+		{Name: "B", Addr: "tailcat://tcB", TailcatAddr: "tailcat://tcB", RouteKind: "lan"},
+	}
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	fanOutDropTargets(context.Background(), lanTargets, func(unifiedDropPeer) error {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+		inFlight.Add(-1)
+		return nil
+	})
+	if maxInFlight.Load() < 2 {
+		t.Fatalf("expected confirmed LAN dual-stack targets to fan out concurrently, maxInFlight=%d", maxInFlight.Load())
+	}
+}

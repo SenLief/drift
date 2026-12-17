@@ -217,6 +217,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
         return PairedPeerDto(
             key = primary,
             name = name,
+            nodeKey = nodeKey,
             addr = primary,
             lanAddr = lanAddr,
             tailcatAddr = tailcatAddr,
@@ -228,6 +229,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
     private fun PairedPeerDto.toSavedPeer(): SavedPeer = SavedPeer(
         name = name.ifBlank { addr },
         addr = tailcatAddr.ifBlank { lanAddr.ifBlank { addr } },
+        nodeKey = nodeKey,
         lanAddr = lanAddr,
         tailcatAddr = tailcatAddr,
         pairToken = pairToken,
@@ -322,7 +324,10 @@ class DriftRepository(private val appContext: Context) : EventListener {
     override fun onPeerPaired(peerJSON: String) {
         val dto = runCatching { json.decodeFromString<PairedPeerDto>(peerJSON) }.getOrNull() ?: return
         val sp = dto.toSavedPeer()
-        upsertUnifiedPeer(sp, markOnline = true, routeKind = if (sp.lanAddr.isNotBlank()) "lan" else "tailcat")
+        val routeKind = dto.routeKind.ifBlank {
+            if (sp.lanAddr.isNotBlank() && sp.tailcatAddr.isBlank()) "lan" else "tailcat"
+        }
+        upsertUnifiedPeer(sp, markOnline = true, routeKind = routeKind)
         emitToast("已与 ${sp.name} 完成双向配对")
     }
 
@@ -333,27 +338,58 @@ class DriftRepository(private val appContext: Context) : EventListener {
 
     override fun onLANPeersChanged(peersJSON: String) {
         val found = runCatching { json.decodeFromString<List<PeerDto>>(peersJSON) }.getOrNull() ?: return
-        val prevAddrs = _lanPeers.value.map { it.addr }.toSet()
-        val nextAddrs = found.map { it.addr }.toSet()
+        val prevList = _lanPeers.value
+        val prevByAddr = prevList.associateBy { it.addr }
+        val prevByNodeKey = prevList.filter { it.nodeKey.isNotBlank() }.associateBy { it.nodeKey }
+        val nextByAddr = found.associateBy { it.addr }
+        val nextByNodeKey = found.filter { it.nodeKey.isNotBlank() }.associateBy { it.nodeKey }
         _lanPeers.value = found
 
         val savedSnap = _savedPeers.value
         val statusSnap = _peerStatus.value
-        for (sp in savedSnap) {
+        var savedMutated = false
+        val toVerify = mutableListOf<SavedPeer>()
+
+        val updatedSaved = savedSnap.map { sp ->
             val lanUrl = sp.effectiveLanAddr()
-            if (lanUrl.isBlank()) continue
+            val prevMatch = (sp.nodeKey.takeIf { it.isNotBlank() }?.let { prevByNodeKey[it] })
+                ?: lanUrl.takeIf { it.isNotBlank() }?.let { prevByAddr[it] }
+            val nextMatch = (sp.nodeKey.takeIf { it.isNotBlank() }?.let { nextByNodeKey[it] })
+                ?: lanUrl.takeIf { it.isNotBlank() }?.let { nextByAddr[it] }
             val st = statusSnap[sp.primaryAddr()]
-            if (lanUrl in nextAddrs && lanUrl !in prevAddrs) {
-                // Saved peer just appeared on LAN: fast-verify (or flip online) immediately.
-                if (st?.unpaired != true && st?.online != true) {
-                    verifySinglePeer(sp, notifyUser = false)
+
+            if (nextMatch != null) {
+                var updatedSp = sp
+                if (nextMatch.addr.isNotBlank() && nextMatch.addr != sp.lanAddr) {
+                    updatedSp = updatedSp.copy(lanAddr = nextMatch.addr)
+                    savedMutated = true
                 }
-            } else if (lanUrl in prevAddrs && lanUrl !in nextAddrs) {
-                // Saved peer disappeared from LAN beacons: re-verify so it falls back to Tailcat or shows offline.
-                if (st?.online == true && st.routeKind == "lan") {
-                    verifySinglePeer(sp, notifyUser = false)
+                if (nextMatch.nodeKey.isNotBlank() && sp.nodeKey.isBlank()) {
+                    updatedSp = updatedSp.copy(nodeKey = nextMatch.nodeKey)
+                    savedMutated = true
                 }
+                val ipChanged = prevMatch == null || prevMatch.addr != nextMatch.addr
+                val needsUpgrade = st?.unpaired != true && (st?.online != true || st.routeKind != "lan")
+                if (needsUpgrade && (ipChanged || updatedSp.lanAddr != sp.lanAddr)) {
+                    toVerify += updatedSp
+                }
+                updatedSp
+            } else {
+                if (prevMatch != null && st?.online == true && st.routeKind == "lan") {
+                    // Saved peer disappeared from LAN beacons: re-verify so it falls back to Tailcat or shows offline.
+                    toVerify += sp
+                }
+                sp
             }
+        }
+
+        if (savedMutated) {
+            _savedPeers.value = updatedSaved
+            prefs.saveSavedPeers(updatedSaved)
+            syncTrustedPeersToCore(engine, updatedSaved)
+        }
+        for (sp in toVerify) {
+            verifySinglePeer(sp, notifyUser = false)
         }
         reconcileSelectedTargets()
     }
@@ -598,14 +634,18 @@ class DriftRepository(private val appContext: Context) : EventListener {
     }
 
     fun probePeer(peer: UnifiedPeer) {
-        val sp = _savedPeers.value.firstOrNull { it.primaryAddr() == peer.key || it.addr == peer.addr }
-            ?: SavedPeer(
-                name = peer.name,
-                addr = peer.addr,
-                lanAddr = peer.lanAddr,
-                tailcatAddr = peer.tailcatAddr,
-                pairToken = peer.pairToken,
-            )
+        val sp = _savedPeers.value.firstOrNull {
+            it.primaryAddr() == peer.key || it.addr == peer.addr ||
+                (peer.nodeKey.isNotBlank() && it.nodeKey == peer.nodeKey)
+        } ?: SavedPeer(
+            name = peer.name,
+            addr = peer.addr,
+            nodeKey = peer.nodeKey,
+            lanAddr = peer.lanAddr,
+            tailcatAddr = peer.tailcatAddr,
+            pairToken = peer.pairToken,
+            derpNodes = peer.derpNodes,
+        )
         verifySinglePeer(sp, notifyUser = true)
     }
 
@@ -629,7 +669,9 @@ class DriftRepository(private val appContext: Context) : EventListener {
     }
 
     fun removeSavedPeer(addr: String) {
-        val updated = _savedPeers.value.filterNot { it.primaryAddr() == addr || it.addr == addr }
+        val updated = _savedPeers.value.filterNot {
+            it.primaryAddr() == addr || it.addr == addr || (it.nodeKey.isNotBlank() && it.nodeKey == addr)
+        }
         _savedPeers.value = updated
         prefs.saveSavedPeers(updated)
         syncTrustedPeersToCore(engine, updated)
@@ -650,8 +692,11 @@ class DriftRepository(private val appContext: Context) : EventListener {
                 DropTransferService.ensureRunning(appContext)
                 pushNetworkSnapshot(eng)
                 val pairedJson = eng.pairByQR(rawQr)
-                val sp = json.decodeFromString<PairedPeerDto>(pairedJson).toSavedPeer()
-                val routeKind = if (sp.lanAddr.isNotBlank()) "lan" else "tailcat"
+                val pairedDto = json.decodeFromString<PairedPeerDto>(pairedJson)
+                val sp = pairedDto.toSavedPeer()
+                val routeKind = pairedDto.routeKind.ifBlank {
+                    if (sp.lanAddr.isNotBlank() && sp.tailcatAddr.isBlank()) "lan" else "tailcat"
+                }
                 upsertUnifiedPeer(sp, markOnline = true, routeKind = routeKind)
                 if (sp.pairToken.isNotBlank()) {
                     emitToast("双向配对成功：${sp.name}（两端均已加入常用设备）")
@@ -680,10 +725,26 @@ class DriftRepository(private val appContext: Context) : EventListener {
     private fun upsertUnifiedPeer(sp: SavedPeer, markOnline: Boolean, routeKind: String) {
         val primary = sp.primaryAddr()
         if (primary.isBlank()) return
-        val normalized = sp.copy(addr = primary)
-        val existing = _savedPeers.value.filterNot { cur ->
-            (normalized.pairToken.isNotBlank() && cur.pairToken == normalized.pairToken) ||
+        val curList = _savedPeers.value
+        val prevMatch = curList.firstOrNull { cur ->
+            (sp.nodeKey.isNotBlank() && cur.nodeKey == sp.nodeKey) ||
+                (sp.pairToken.isNotBlank() && cur.pairToken == sp.pairToken) ||
                 cur.primaryAddr() == primary ||
+                (sp.lanAddr.isNotBlank() && cur.lanAddr == sp.lanAddr)
+        }
+        val merged = sp.copy(
+            nodeKey = sp.nodeKey.ifBlank { prevMatch?.nodeKey.orEmpty() },
+            lanAddr = sp.lanAddr.ifBlank { prevMatch?.lanAddr.orEmpty() },
+            tailcatAddr = sp.tailcatAddr.ifBlank { prevMatch?.tailcatAddr.orEmpty() },
+            derpNodes = sp.derpNodes.ifEmpty { prevMatch?.derpNodes.orEmpty() },
+        )
+        val mergedPrimary = merged.primaryAddr()
+        val normalized = merged.copy(addr = mergedPrimary)
+        val existing = curList.filterNot { cur ->
+            (normalized.nodeKey.isNotBlank() && cur.nodeKey == normalized.nodeKey) ||
+                (normalized.pairToken.isNotBlank() && cur.pairToken == normalized.pairToken) ||
+                cur.primaryAddr() == mergedPrimary ||
+                (prevMatch != null && cur.primaryAddr() == prevMatch.primaryAddr()) ||
                 (normalized.lanAddr.isNotBlank() && cur.lanAddr == normalized.lanAddr)
         }
         val updated = listOf(normalized) + existing
@@ -691,16 +752,30 @@ class DriftRepository(private val appContext: Context) : EventListener {
         prefs.saveSavedPeers(updated)
         syncTrustedPeersToCore(engine, updated)
 
+        val oldPrimary = prevMatch?.primaryAddr().orEmpty()
+        if (oldPrimary.isNotBlank() && oldPrimary != mergedPrimary) {
+            _peerStatus.update { stMap ->
+                val prevSt = stMap[oldPrimary] ?: return@update stMap
+                stMap.toMutableMap().apply {
+                    remove(oldPrimary)
+                    this[mergedPrimary] = prevSt
+                }
+            }
+            _selectedTargets.update { sel ->
+                if (oldPrimary in sel) (sel - oldPrimary) + mergedPrimary else sel
+            }
+        }
+
         if (markOnline) {
             val nextStatus = _peerStatus.value.toMutableMap()
-            nextStatus[primary] = PeerPresence(
+            nextStatus[mergedPrimary] = PeerPresence(
                 checked = true,
                 online = true,
                 unpaired = false,
-                routeKind = routeKind.ifBlank { if (normalized.lanAddr.isNotBlank()) "lan" else "tailcat" },
+                routeKind = routeKind.ifBlank { if (normalized.lanAddr.isNotBlank() && normalized.tailcatAddr.isBlank()) "lan" else "tailcat" },
             )
             _peerStatus.value = nextStatus
-            _selectedTargets.value = _selectedTargets.value + primary
+            _selectedTargets.value = _selectedTargets.value + mergedPrimary
         }
     }
 
@@ -738,13 +813,16 @@ class DriftRepository(private val appContext: Context) : EventListener {
         }
         var savedMutated = false
         val updatedSaved = _savedPeers.value.map { sp ->
-            val match = valid.firstOrNull { it.addr == sp.primaryAddr() } ?: return@map sp
+            val match = valid.firstOrNull {
+                it.addr == sp.primaryAddr() || (it.nodeKey.isNotBlank() && it.nodeKey == sp.nodeKey)
+            } ?: return@map sp
+            val nextNodeKey = match.nodeKey.ifBlank { sp.nodeKey }
             val nextLan = match.lanAddr.ifBlank { sp.lanAddr }
             val nextTc = match.tailcatAddr.ifBlank { sp.tailcatAddr }
             val nextPrimary = nextTc.ifBlank { nextLan.ifBlank { sp.addr } }
-            if (nextLan != sp.lanAddr || nextTc != sp.tailcatAddr) {
+            if (nextNodeKey != sp.nodeKey || nextLan != sp.lanAddr || nextTc != sp.tailcatAddr) {
                 savedMutated = true
-                sp.copy(addr = nextPrimary, lanAddr = nextLan, tailcatAddr = nextTc)
+                sp.copy(addr = nextPrimary, nodeKey = nextNodeKey, lanAddr = nextLan, tailcatAddr = nextTc)
             } else {
                 sp
             }
@@ -800,17 +878,18 @@ class DriftRepository(private val appContext: Context) : EventListener {
                 savedList = savedList.map { sp ->
                     if (sp.primaryAddr() == v.key) {
                         val newName = v.name.ifBlank { sp.name }
+                        val newNodeKey = v.nodeKey.ifBlank { sp.nodeKey }
                         val newLan = v.lanAddr.ifBlank { sp.lanAddr }
                         val newTc = v.tailcatAddr.ifBlank { sp.tailcatAddr }
                         val newDerp = v.derpNodes.ifEmpty { sp.derpNodes }
                         val newPrimary = newTc.ifBlank { newLan.ifBlank { sp.addr } }
-                        if (newName != sp.name || newLan != sp.lanAddr || newTc != sp.tailcatAddr || newDerp != sp.derpNodes) {
+                        if (newName != sp.name || newNodeKey != sp.nodeKey || newLan != sp.lanAddr || newTc != sp.tailcatAddr || newDerp != sp.derpNodes) {
                             savedMutated = true
                             if (newPrimary != v.key) {
                                 removedKeys += v.key
                                 statusUpdates[newPrimary] = presence
                             }
-                            sp.copy(name = newName, addr = newPrimary, lanAddr = newLan, tailcatAddr = newTc, derpNodes = newDerp)
+                            sp.copy(name = newName, nodeKey = newNodeKey, addr = newPrimary, lanAddr = newLan, tailcatAddr = newTc, derpNodes = newDerp)
                         } else {
                             sp
                         }
@@ -981,10 +1060,13 @@ class DriftRepository(private val appContext: Context) : EventListener {
                     targets = targets.map {
                         SendTargetDto(
                             name = it.name,
+                            nodeKey = it.nodeKey,
                             addr = it.addr,
                             lanAddr = it.lanAddr,
                             tailcatAddr = it.tailcatAddr,
                             pairToken = it.pairToken,
+                            routeKind = it.routeKind,
+                            derpNodes = it.derpNodes,
                         )
                     },
                     items = batch.items,
@@ -1030,10 +1112,13 @@ class DriftRepository(private val appContext: Context) : EventListener {
                     targets.map {
                         SendTargetDto(
                             name = it.name,
+                            nodeKey = it.nodeKey,
                             addr = it.addr,
                             lanAddr = it.lanAddr,
                             tailcatAddr = it.tailcatAddr,
                             pairToken = it.pairToken,
+                            routeKind = it.routeKind,
+                            derpNodes = it.derpNodes,
                         )
                     },
                 )
@@ -1185,6 +1270,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
         lan: List<PeerDto>,
         statusMap: Map<String, PeerPresence>,
     ): List<UnifiedPeer> {
+        val lanByNodeKey = lan.filter { it.nodeKey.isNotBlank() }.associateBy { it.nodeKey }
         val lanByAddr = lan.associateBy { it.addr }
         val usedLanKeys = mutableSetOf<String>()
         val out = mutableListOf<UnifiedPeer>()
@@ -1194,10 +1280,13 @@ class DriftRepository(private val appContext: Context) : EventListener {
             val lanUrl = sp.effectiveLanAddr()
             val tcUrl = sp.effectiveTailcatAddr()
             val st = statusMap[primary]
-            val matchedLan = if (lanUrl.isNotBlank()) lanByAddr[lanUrl] else lanByAddr[primary]
+            val matchedLan = sp.nodeKey.takeIf { it.isNotBlank() }?.let { lanByNodeKey[it] }
+                ?: if (lanUrl.isNotBlank()) lanByAddr[lanUrl] else lanByAddr[primary]
             if (matchedLan != null) {
                 usedLanKeys += matchedLan.nodeKey
             }
+            val effectiveLan = matchedLan?.addr?.ifBlank { lanUrl } ?: lanUrl
+            val effectiveNodeKey = sp.nodeKey.ifBlank { matchedLan?.nodeKey.orEmpty() }
 
             val unpaired = st?.unpaired == true
             val online = when {
@@ -1219,12 +1308,14 @@ class DriftRepository(private val appContext: Context) : EventListener {
             out += UnifiedPeer(
                 key = primary,
                 name = sp.name,
+                nodeKey = effectiveNodeKey,
                 addr = primary,
-                lanAddr = lanUrl,
+                lanAddr = effectiveLan,
                 tailcatAddr = tcUrl,
                 pairToken = sp.pairToken,
+                derpNodes = sp.derpNodes,
                 isSaved = true,
-                isLan = lanUrl.isNotBlank(),
+                isLan = effectiveLan.isNotBlank(),
                 isTailcat = tcUrl.isNotBlank(),
                 online = online,
                 unpaired = unpaired,
@@ -1240,6 +1331,7 @@ class DriftRepository(private val appContext: Context) : EventListener {
             out += UnifiedPeer(
                 key = lp.nodeKey,
                 name = lp.deviceName.ifBlank { lp.lanAddr },
+                nodeKey = lp.nodeKey,
                 addr = lp.addr,
                 lanAddr = lp.addr,
                 isSaved = false,

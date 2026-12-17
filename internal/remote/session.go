@@ -64,8 +64,9 @@ var (
 
 const (
 	lanCachePositiveTTL = 5 * time.Minute
-	lanCacheNegativeTTL = 2 * time.Minute // > DefaultPollIntervalSec (45s) so off-LAN polls pay 0ms overhead
-	lanProbeTimeout     = 700 * time.Millisecond
+	lanCacheNegativeTTL = 60 * time.Second // > DefaultPollIntervalSec (45s) so off-LAN polls pay 0ms overhead while recovering quickly
+	lanProbeTimeout     = 1200 * time.Millisecond
+	lanDiscoverWindow   = 600 * time.Millisecond
 )
 
 // ResetLANSyncCache clears the cached LAN sync discovery map (useful on network switch or tests).
@@ -73,6 +74,47 @@ func ResetLANSyncCache() {
 	lanSyncCacheMu.Lock()
 	clear(lanSyncCache)
 	lanSyncCacheMu.Unlock()
+}
+
+// ProbeLANSyncAvailable actively checks (bypassing any negative cache) whether
+// the configured NAS is currently reachable via authenticated LAN direct TCP.
+// When reachable, it refreshes the positive LAN cache so an immediate reopen
+// hits the cached LAN endpoint with zero extra discovery overhead.
+func ProbeLANSyncAvailable(ctx context.Context, cfg *config.Config) bool {
+	if cfg == nil || strings.TrimSpace(cfg.Server.RemotePeer) == "" {
+		return false
+	}
+	var (
+		addr     string
+		cacheKey string
+	)
+	if explicit := tunnel.NormalizeLANSyncAddr(cfg.Server.RemoteLANAddr); explicit != "" {
+		addr = explicit
+		cacheKey = "explicit:" + explicit
+	} else {
+		serverPub, _, err := tunnel.ParseTailcatServerIdentity(cfg.Server.RemotePeer)
+		if err != nil {
+			return false
+		}
+		cacheKey = "disc:" + serverPub.String()
+		found, derr := tunnel.DiscoverLANSyncServer(ctx, serverPub, cfg.Drop.MulticastAddr, lanDiscoverWindow)
+		if derr != nil || found == "" {
+			invalidateLANSyncCache(cacheKey)
+			return false
+		}
+		addr = found
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, lanProbeTimeout)
+	defer cancel()
+	if _, err := tunnel.ProbeLANSync(probeCtx, cfg.Server.KeyFile, cfg.Server.RemotePeer, addr); err != nil {
+		invalidateLANSyncCache(cacheKey)
+		return false
+	}
+	lanSyncCacheMu.Lock()
+	lanSyncCache[cacheKey] = lanCacheEntry{addr: addr, expiresAt: time.Now().Add(lanCachePositiveTTL)}
+	lanSyncCacheMu.Unlock()
+	return true
 }
 
 func resolveLANSyncCandidate(ctx context.Context, cfg *config.Config) (addr string, cacheKey string) {
@@ -100,7 +142,7 @@ func resolveLANSyncCandidate(ctx context.Context, cfg *config.Config) (addr stri
 	}
 	lanSyncCacheMu.Unlock()
 
-	found, derr := tunnel.DiscoverLANSyncServer(ctx, serverPub, cfg.Drop.MulticastAddr, 350*time.Millisecond)
+	found, derr := tunnel.DiscoverLANSyncServer(ctx, serverPub, cfg.Drop.MulticastAddr, lanDiscoverWindow)
 	lanSyncCacheMu.Lock()
 	if derr == nil && found != "" {
 		lanSyncCache[cacheKey] = lanCacheEntry{addr: found, expiresAt: time.Now().Add(lanCachePositiveTTL)}
@@ -141,6 +183,10 @@ func openSessionViaDialer(
 	}
 
 	idleTimeout := time.Duration(cfg.Drive.SFTPIdleTimeoutSec) * time.Second
+	// Over OS-kernel LAN direct TCP (no Tailcat user-space netstack), allow rclone
+	// multithread SFTP uploads so large files saturate jittery Wi-Fi across 4 streams;
+	// over Tailcat P2P/DERP keep multithread_upload disabled per GR-SFTP-CHUNK-32K.
+	useLANMultithreadUpload := connMode == syncer.ConnModeLAN
 	target := syncer.SFTPTarget{
 		RemoteName:               "remote",
 		HostPort:                 fwd.Addr(),
@@ -148,7 +194,8 @@ func openSessionViaDialer(
 		SSHPrivateKey:            cfg.Server.SSHKeyFile,
 		RemotePath:               proj.RemoteSubpath,
 		IdleTimeout:              idleTimeout,
-		DisableMultithreadUpload: true,
+		DisableMultithreadUpload: !useLANMultithreadUpload,
+		EnableMultithreadUpload:  useLANMultithreadUpload,
 	}
 	rpcClient := syncrpc.NewClient(syncrpc.ClientOptions{
 		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
@@ -345,7 +392,7 @@ func openProjectInternal(ctx context.Context, cfg *config.Config, proj config.Pr
 // BuildSyncOptions constructs canonical syncer.SyncOptions from config, project, and an open Session
 // so CLI, GUI, and MCP callers stay consistent (SyncRPC, lazy SFTP opener, delete guards, concurrency).
 func BuildSyncOptions(cfg *config.Config, proj config.ProjectConfig, sess *Session, force bool) syncer.SyncOptions {
-	return syncer.SyncOptions{
+	opts := syncer.SyncOptions{
 		ProjectName:        proj.Name,
 		DeviceName:         cfg.DeviceName,
 		LocalDir:           proj.LocalPath,
@@ -365,6 +412,13 @@ func BuildSyncOptions(cfg *config.Config, proj config.ProjectConfig, sess *Sessi
 		ConnSummary:        sess.ConnSummary,
 		ConnectRetries:     sess.ConnectRetries,
 	}
+	// On LAN direct TCP, lower the multi-thread threshold to 8 MiB (4 MiB chunks)
+	// so medium-large files also benefit from 4 parallel streams on jittery Wi-Fi.
+	if sess.ConnMode == syncer.ConnModeLAN {
+		opts.MultiThreadCutoff = 8 * fs.Mebi
+		opts.MultiThreadChunkSize = 4 * fs.Mebi
+	}
+	return opts
 }
 
 // RemoteProjectInfo describes a top-level synced project discovered on the central server.
@@ -447,6 +501,112 @@ func DiscoverRemoteProjects(ctx context.Context, cfg *config.Config) ([]RemotePr
 		return cmp.Compare(strings.ToLower(a.Subpath), strings.ToLower(b.Subpath))
 	})
 	return out, nil
+}
+
+// BuildSelfDropAnnounce constructs a lightweight SelfAnnounce from cfg for CLI / MCP
+// callers so remote peers can still recognize our NodeKey and custom DERP nodes.
+func BuildSelfDropAnnounce(cfg *config.Config) droptransport.SelfAnnounce {
+	var nodeKey string
+	if cfg.Server.KeyFile != "" {
+		if pk, err := tunnel.LoadOrCreateKey(cfg.Server.KeyFile); err == nil {
+			nodeKey = pk.NodeKey.Public().String()
+		}
+	}
+	var derpNodes []drop.DERPNode
+	if cfg.Server.EffectiveUseCustomDERP() {
+		derpNodes = tunnel.EnabledDERPNodes(cfg.Server.CustomDERPNodes)
+	}
+	return droptransport.SelfAnnounce{
+		DeviceName: cfg.DeviceName,
+		NodeKey:    nodeKey,
+		DERPNodes:  derpNodes,
+	}
+}
+
+// ResolveDropTarget resolves a peer name, NodeKey, or direct URL against cfg.Drop.SavedPeers
+// into a full dual-path PeerRoute (LAN + Tailcat + PairToken + DERPNodes) so CLI and MCP
+// callers automatically benefit from Strategy B (LAN-first -> Tailcat fallback).
+func ResolveDropTarget(cfg *config.Config, raw string) (route droptransport.PeerRoute, primaryAddr string, label string, matched bool) {
+	q := strings.TrimSpace(raw)
+	norm := config.NormalizeDropAddr(q)
+	if cfg != nil {
+		for _, sp := range cfg.Drop.SavedPeers {
+			spPrimary := sp.PrimaryAddr()
+			spLAN := sp.EffectiveLANAddr()
+			spTC := sp.EffectiveTailcatAddr()
+			if strings.EqualFold(sp.Name, q) ||
+				(sp.NodeKey != "" && sp.NodeKey == q) ||
+				spPrimary == norm ||
+				(spLAN != "" && (spLAN == q || spLAN == norm)) ||
+				(spTC != "" && spTC == norm) {
+				return droptransport.PeerRoute{
+					NodeKey:     sp.NodeKey,
+					LANAddr:     spLAN,
+					TailcatAddr: spTC,
+					PairToken:   sp.PairToken,
+					DERPNodes:   sp.DERPNodes,
+				}, spPrimary, sp.Name, true
+			}
+		}
+	}
+	lan, tc := droptransport.SplitRouteAddrs(norm, "", "")
+	return droptransport.PeerRoute{LANAddr: lan, TailcatAddr: tc}, norm, q, false
+}
+
+// VerifyDropPeerRoute verifies reachability and mutual pairing for a SavedPeer using Strategy B.
+func VerifyDropPeerRoute(ctx context.Context, cfg *config.Config, sp config.SavedPeer) droptransport.PeerCheckOutcome {
+	return droptransport.ResolveAndVerifyPeer(ctx, cfg.Server.KeyFile, droptransport.PeerRoute{
+		NodeKey:     sp.NodeKey,
+		LANAddr:     sp.EffectiveLANAddr(),
+		TailcatAddr: sp.EffectiveTailcatAddr(),
+		PairToken:   sp.PairToken,
+		DERPNodes:   sp.DERPNodes,
+	}, BuildSelfDropAnnounce(cfg))
+}
+
+// SendDropFilesRoute sends files or folders via Strategy B (LAN-first -> Tailcat fallback)
+// with full PairToken, DERPNodes, and cross-route mid-transfer resume support.
+func SendDropFilesRoute(ctx context.Context, cfg *config.Config, route droptransport.PeerRoute, peerName string, paths []string, onRoute func(droptransport.PeerCheckOutcome)) error {
+	targetURL := route.TailcatAddr
+	if targetURL == "" {
+		targetURL = route.LANAddr
+	}
+	return droptransport.SendFiles(ctx, droptransport.SendFilesOptions{
+		KeyFile:         cfg.Server.KeyFile,
+		DeviceName:      cfg.DeviceName,
+		TargetURL:       targetURL,
+		NodeKey:         route.NodeKey,
+		LANAddr:         route.LANAddr,
+		TailcatAddr:     route.TailcatAddr,
+		PairToken:       route.PairToken,
+		DERPNodes:       route.DERPNodes,
+		Self:            BuildSelfDropAnnounce(cfg),
+		PeerName:        peerName,
+		Paths:           paths,
+		OnRouteResolved: onRoute,
+	})
+}
+
+// SendDropTextRoute sends a UTF-8 text snippet via Strategy B (LAN-first -> Tailcat fallback)
+// with full PairToken and DERPNodes support.
+func SendDropTextRoute(ctx context.Context, cfg *config.Config, route droptransport.PeerRoute, text string, onRoute func(droptransport.PeerCheckOutcome)) error {
+	targetURL := route.TailcatAddr
+	if targetURL == "" {
+		targetURL = route.LANAddr
+	}
+	return droptransport.SendTextWithRoute(ctx, droptransport.SendTextOptions{
+		KeyFile:         cfg.Server.KeyFile,
+		DeviceName:      cfg.DeviceName,
+		TargetURL:       targetURL,
+		NodeKey:         route.NodeKey,
+		LANAddr:         route.LANAddr,
+		TailcatAddr:     route.TailcatAddr,
+		PairToken:       route.PairToken,
+		DERPNodes:       route.DERPNodes,
+		Self:            BuildSelfDropAnnounce(cfg),
+		Text:            text,
+		OnRouteResolved: onRoute,
+	})
 }
 
 // SendDropText sends a UTF-8 text snippet to either a direct HTTP base URL

@@ -21,6 +21,7 @@ func TestPairRegistryIssuePairCheckAndRevocation(t *testing.T) {
 
 	self := droptransport.SelfAnnounce{
 		DeviceName: "Mac-Host",
+		NodeKey:    "nodekey:mac-host-001",
 		LANURL:     "http://192.168.1.10:7777",
 		TailcatURL: "tailcat://tcHost123",
 		DERPNodes:  []drop.DERPNode{{Name: "HK", Host: "derp.example.com", DERPPort: 443}},
@@ -31,14 +32,15 @@ func TestPairRegistryIssuePairCheckAndRevocation(t *testing.T) {
 		PairCode:       code,
 		PairToken:      "tok-1",
 		PeerName:       "Android",
+		PeerNodeKey:    "nodekey:android-001",
 		PeerLANURL:     "http://192.168.1.20:7777",
 		PeerTailcatURL: "tcAndroid111",
 		DERPNodes:      []drop.DERPNode{{Name: "SG", Host: "sg.example.com", DERPPort: 443}},
 	}, self, func(p TrustedPeer) { paired = p })
-	if !resp.Accepted || resp.DeviceName != "Mac-Host" || len(resp.DERPNodes) != 1 {
+	if !resp.Accepted || resp.DeviceName != "Mac-Host" || resp.NodeKey != "nodekey:mac-host-001" || len(resp.DERPNodes) != 1 {
 		t.Fatalf("unexpected PairResponse: %+v", resp)
 	}
-	if paired.Addr != "tailcat://tcAndroid111" || paired.LANAddr != "http://192.168.1.20:7777" || reg.ActiveQRCode() != "" {
+	if paired.Addr != "tailcat://tcAndroid111" || paired.NodeKey != "nodekey:android-001" || paired.LANAddr != "http://192.168.1.20:7777" || reg.ActiveQRCode() != "" {
 		t.Fatalf("unexpected paired peer=%+v activeQR=%q", paired, reg.ActiveQRCode())
 	}
 

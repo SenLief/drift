@@ -34,8 +34,9 @@ const (
 )
 
 type driveWorker struct {
-	sig    string
-	cancel context.CancelFunc
+	sig       string
+	cancel    context.CancelFunc
+	lanNotify chan struct{}
 }
 
 type logEntry struct {
@@ -147,6 +148,7 @@ type unifiedDropPeer struct {
 	TailcatAddr string
 	PairToken   string
 	NodeKey     string
+	DERPNodes   []drop.DERPNode
 	IsSaved     bool
 	IsLAN       bool
 	IsTailcat   bool
@@ -742,6 +744,13 @@ func (a *driftApp) copyAllLogs() {
 func (a *driftApp) startBackgroundServices() {
 	// Automatically start the Sync Drive daemon whenever active (unpaused) Drive projects exist.
 	a.reconcileDriveDaemon()
+	// Lightweight OS LAN IP change watcher: clears stale negative caches, refreshes
+	// LAN announcer IP, and wakes non-LAN Drive workers / saved peers on Wi-Fi switch.
+	a.bgWG.Add(1)
+	go func() {
+		defer a.bgWG.Done()
+		tunnel.WatchLANIPChanges(a.bgCtx, 5*time.Second, a.onDesktopNetworkChanged)
+	}()
 	// On-demand LocalSend-style discovery: no permanent background UDP polling loop.
 	// Auto-start Tailcat P2P receiver only if explicitly enabled in Settings.
 	if a.cfg.Drop.EnableTailcat {

@@ -458,6 +458,7 @@ func trustedPeerToDTO(p dropengine.TrustedPeer) PairedPeerDTO {
 	return PairedPeerDTO{
 		Key:         p.Addr,
 		Name:        p.Name,
+		NodeKey:     p.NodeKey,
 		Addr:        p.Addr,
 		LANAddr:     p.LANAddr,
 		TailcatAddr: p.TailcatAddr,
@@ -469,6 +470,7 @@ func trustedPeerToDTO(p dropengine.TrustedPeer) PairedPeerDTO {
 func dtoToTrustedPeer(p PairedPeerDTO) dropengine.TrustedPeer {
 	return dropengine.TrustedPeer{
 		Name:        p.Name,
+		NodeKey:     p.NodeKey,
 		Addr:        p.Addr,
 		LANAddr:     p.LANAddr,
 		TailcatAddr: p.TailcatAddr,
@@ -529,6 +531,7 @@ func (e *Engine) selfAnnounce() droptransport.SelfAnnounce {
 	st := e.snapshotReceiverState()
 	return droptransport.SelfAnnounce{
 		DeviceName: st.DeviceName,
+		NodeKey:    e.nodeKey,
 		LANURL:     st.LANURL,
 		TailcatURL: st.TailcatURL,
 		DERPNodes:  e.activeCustomDERPNodes(),
@@ -644,6 +647,7 @@ func (e *Engine) PairByQR(rawQR string) (string, error) {
 	resp, routeKind, err := e.pairPeerFn(e.bgCtx, e.keyFile, parsed.LANURL, parsed.TailcatURL, drop.PairRequest{
 		PairCode:       parsed.PairCode,
 		PeerName:       self.DeviceName,
+		PeerNodeKey:    self.NodeKey,
 		PeerLANURL:     self.LANURL,
 		PeerTailcatURL: self.TailcatURL,
 		PairToken:      pairToken,
@@ -680,10 +684,12 @@ func (e *Engine) PairByQR(rawQR string) (string, error) {
 	peer := PairedPeerDTO{
 		Key:         primary,
 		Name:        name,
+		NodeKey:     strings.TrimSpace(resp.NodeKey),
 		Addr:        primary,
 		LANAddr:     lan,
 		TailcatAddr: tc,
 		PairToken:   finalTok,
+		RouteKind:   routeKind,
 		DERPNodes:   tunnel.EnabledDERPNodes(resp.DERPNodes),
 	}
 	e.pairs.AddTrusted(dtoToTrustedPeer(peer))
@@ -707,7 +713,7 @@ func (e *Engine) VerifyPeers(peersJSON string) (string, error) {
 	results := dropengine.FanOutByTransport(
 		peers,
 		func(p PairedPeerDTO) bool {
-			return strings.TrimSpace(p.TailcatAddr) != "" || strings.HasPrefix(NormalizeAddr(p.Addr), "tailcat://")
+			return dropengine.NeedsTailcatSerialization("", p.TailcatAddr, p.Addr)
 		},
 		func(p PairedPeerDTO) VerifyPeerResult {
 			if e.bgCtx.Err() != nil {
@@ -717,17 +723,12 @@ func (e *Engine) VerifyPeers(peersJSON string) (string, error) {
 				}
 				return VerifyPeerResult{Key: key, Status: "offline"}
 			}
-			lan := strings.TrimSpace(p.LANAddr)
-			tc := NormalizeAddr(p.TailcatAddr)
-			if lan == "" && tc == "" {
-				a := NormalizeAddr(p.Addr)
-				if strings.HasPrefix(a, "tailcat://") {
-					tc = a
-				} else {
-					lan = a
-				}
+			lan, tc := droptransport.SplitRouteAddrs(p.Addr, p.LANAddr, p.TailcatAddr)
+			if lan != "" {
+				droptransport.ClearLANDropNegativeCache(lan)
 			}
 			out := e.verifyPeerFn(e.bgCtx, e.keyFile, droptransport.PeerRoute{
+				NodeKey:     strings.TrimSpace(p.NodeKey),
 				LANAddr:     lan,
 				TailcatAddr: tc,
 				PairToken:   strings.TrimSpace(p.PairToken),
@@ -744,6 +745,7 @@ func (e *Engine) VerifyPeers(peersJSON string) (string, error) {
 				ConnSummary: out.ConnSummary,
 				LatencyMs:   out.Latency.Milliseconds(),
 				Name:        out.PeerName,
+				NodeKey:     out.PeerNodeKey,
 				LANAddr:     out.PeerLANURL,
 				TailcatAddr: out.PeerTailcatURL,
 				DERPNodes:   out.PeerDERPNodes,
@@ -807,7 +809,8 @@ func (e *Engine) StopTailcatReceiver() {
 func peerInfosToDTOs(peers []drop.PeerInfo) []PeerDTO {
 	dtos := make([]PeerDTO, 0, len(peers))
 	for _, p := range peers {
-		if p.LANAddr == "" || p.Port <= 0 {
+		addr := p.HTTPURL()
+		if addr == "" {
 			continue
 		}
 		dtos = append(dtos, PeerDTO{
@@ -815,7 +818,7 @@ func peerInfosToDTOs(peers []drop.PeerInfo) []PeerDTO {
 			NodeKey:    p.NodeKey,
 			LANAddr:    p.LANAddr,
 			Port:       p.Port,
-			Addr:       fmt.Sprintf("http://%s:%d", p.LANAddr, p.Port),
+			Addr:       addr,
 		})
 	}
 	return dtos
@@ -855,6 +858,11 @@ func (e *Engine) startLANDiscoveryLocked() {
 	}, cfg.MulticastAddr)
 	disc.ProbeOnly = true
 	disc.OnChange = func(peers []drop.PeerInfo) {
+		for _, p := range peers {
+			if u := p.HTTPURL(); u != "" {
+				droptransport.ClearLANDropNegativeCache(u)
+			}
+		}
 		e.fgDiscMu.Lock()
 		stale := e.fgDiscGen != gen
 		e.fgDiscMu.Unlock()
@@ -982,8 +990,12 @@ func (e *Engine) ScanLANPeers(timeoutMs int) (string, error) {
 	return string(b), nil
 }
 
+func sendTargetNeedsTailcatSerialize(t SendTarget) bool {
+	return dropengine.NeedsTailcatSerialization(t.RouteKind, t.TailcatAddr, t.Addr)
+}
+
 // SendText sends a UTF-8 text snippet to one or more targets (JSON array of SendTarget)
-// concurrently and returns JSON array of TargetResult.
+// via transport-aware fan-out (LAN parallel, Tailcat serialized) and returns JSON []TargetResult.
 func (e *Engine) SendText(targetsJSON string, text string) (string, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -999,22 +1011,12 @@ func (e *Engine) SendText(targetsJSON string, text string) (string, error) {
 
 	cfg := e.getConfig()
 	self := e.selfAnnounce()
-	results := make([]TargetResult, len(targets))
-	var wg sync.WaitGroup
-	for i, tgt := range targets {
-		wg.Add(1)
-		go func(idx int, t SendTarget) {
-			defer wg.Done()
+	results := dropengine.FanOutByTransport(
+		targets,
+		sendTargetNeedsTailcatSerialize,
+		func(t SendTarget) TargetResult {
 			addr := NormalizeAddr(t.Addr)
-			lan := strings.TrimSpace(t.LANAddr)
-			tc := NormalizeAddr(t.TailcatAddr)
-			if lan == "" && tc == "" {
-				if strings.HasPrefix(addr, "tailcat://") {
-					tc = addr
-				} else {
-					lan = addr
-				}
-			}
+			lan, tc := droptransport.SplitRouteAddrs(addr, t.LANAddr, t.TailcatAddr)
 			name := strings.TrimSpace(t.Name)
 			if name == "" {
 				name = addr
@@ -1026,9 +1028,11 @@ func (e *Engine) SendText(targetsJSON string, text string) (string, error) {
 				KeyFile:     e.keyFile,
 				DeviceName:  cfg.DeviceName,
 				TargetURL:   addr,
+				NodeKey:     strings.TrimSpace(t.NodeKey),
 				LANAddr:     lan,
 				TailcatAddr: tc,
 				PairToken:   strings.TrimSpace(t.PairToken),
+				DERPNodes:   t.DERPNodes,
 				Self:        self,
 				Text:        text,
 				OnRouteResolved: func(out droptransport.PeerCheckOutcome) {
@@ -1037,6 +1041,7 @@ func (e *Engine) SendText(targetsJSON string, text string) (string, error) {
 			})
 			res := TargetResult{
 				Name:        name,
+				NodeKey:     resolvedRoute.PeerNodeKey,
 				Addr:        addr,
 				OK:          err == nil,
 				Unpaired:    errors.Is(err, drop.ErrUnpaired),
@@ -1053,10 +1058,9 @@ func (e *Engine) SendText(targetsJSON string, text string) (string, error) {
 					res.Error = err.Error()
 				}
 			}
-			results[idx] = res
-		}(i, tgt)
-	}
-	wg.Wait()
+			return res
+		},
+	)
 
 	b, err := json.Marshal(results)
 	if err != nil {
@@ -1134,25 +1138,20 @@ func (e *Engine) StartSendFiles(reqJSON string) (string, error) {
 	targets := make([]SendTarget, len(req.Targets))
 	for i, t := range req.Targets {
 		addr := NormalizeAddr(t.Addr)
-		lan := strings.TrimSpace(t.LANAddr)
-		tc := NormalizeAddr(t.TailcatAddr)
-		if lan == "" && tc == "" {
-			if strings.HasPrefix(addr, "tailcat://") {
-				tc = addr
-			} else {
-				lan = addr
-			}
-		}
+		lan, tc := droptransport.SplitRouteAddrs(addr, t.LANAddr, t.TailcatAddr)
 		name := strings.TrimSpace(t.Name)
 		if name == "" {
 			name = addr
 		}
 		targets[i] = SendTarget{
 			Name:        name,
+			NodeKey:     strings.TrimSpace(t.NodeKey),
 			Addr:        addr,
 			LANAddr:     lan,
 			TailcatAddr: tc,
 			PairToken:   strings.TrimSpace(t.PairToken),
+			RouteKind:   strings.TrimSpace(t.RouteKind),
+			DERPNodes:   t.DERPNodes,
 		}
 	}
 	self := e.selfAnnounce()
@@ -1168,20 +1167,20 @@ func (e *Engine) StartSendFiles(reqJSON string) (string, error) {
 			e.taskMu.Unlock()
 		}()
 
-		results := make([]TargetResult, len(targets))
-		var wg sync.WaitGroup
-		for i, tgt := range targets {
-			wg.Add(1)
-			go func(idx int, t SendTarget) {
-				defer wg.Done()
+		results := dropengine.FanOutByTransport(
+			targets,
+			sendTargetNeedsTailcatSerialize,
+			func(t SendTarget) TargetResult {
 				var resolvedRoute droptransport.PeerCheckOutcome
 				err := e.sendFilesFn(taskCtx, droptransport.SendFilesOptions{
 					KeyFile:     e.keyFile,
 					DeviceName:  cfg.DeviceName,
 					TargetURL:   t.Addr,
+					NodeKey:     t.NodeKey,
 					LANAddr:     t.LANAddr,
 					TailcatAddr: t.TailcatAddr,
 					PairToken:   t.PairToken,
+					DERPNodes:   t.DERPNodes,
 					Self:        self,
 					PeerName:    t.Name,
 					Paths:       paths,
@@ -1189,6 +1188,11 @@ func (e *Engine) StartSendFiles(reqJSON string) (string, error) {
 					Pause:       pauseCtrl,
 					OnRouteResolved: func(out droptransport.PeerCheckOutcome) {
 						resolvedRoute = out
+						if out.Status == droptransport.PeerStatusOnline {
+							if desc := out.FormatLogSummary(); desc != "" {
+								e.emitLog("info", "Drop", fmt.Sprintf("发送通道 -> %s：%s", t.Name, desc))
+							}
+						}
 					},
 					OnProgress: func(p drop.TransferProgress) {
 						e.emitProgress(ProgressEvent{
@@ -1209,6 +1213,7 @@ func (e *Engine) StartSendFiles(reqJSON string) (string, error) {
 				})
 				res := TargetResult{
 					Name:        t.Name,
+					NodeKey:     resolvedRoute.PeerNodeKey,
 					Addr:        t.Addr,
 					RouteKind:   resolvedRoute.RouteKind,
 					ConnSummary: resolvedRoute.ConnSummary,
@@ -1225,10 +1230,9 @@ func (e *Engine) StartSendFiles(reqJSON string) (string, error) {
 						res.Error = err.Error()
 					}
 				}
-				results[idx] = res
-			}(i, tgt)
-		}
-		wg.Wait()
+				return res
+			},
+		)
 
 		ev := SendFinishedEvent{
 			TaskID:   taskID,
@@ -1327,6 +1331,7 @@ func (e *Engine) UpdateNetworkState(snapshotJSON string) error {
 	e.netMu.Unlock()
 
 	if snap.NetworkChanged {
+		droptransport.ResetLANDropCache()
 		droptransport.EvictIdle()
 		e.emitLog("info", "Net", fmt.Sprintf("网络状态变更 (if=%s wifi=%s)", snap.DefaultIfName, wifiIP))
 	}
@@ -1335,6 +1340,7 @@ func (e *Engine) UpdateNetworkState(snapshotJSON string) error {
 
 	// If LAN receiver is active and Wi-Fi IP/interface changed, refresh displayed LAN URL and restart multicast announcer.
 	if netBindingChanged {
+		droptransport.ResetLANDropCache()
 		e.host.RefreshLANAnnouncer(e.buildLANConfig(e.getConfig()))
 
 		// Also rebind foreground LAN auto-discovery to the new Wi-Fi interface if active.

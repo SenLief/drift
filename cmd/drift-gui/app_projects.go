@@ -541,15 +541,29 @@ func (a *driftApp) activeDriveProjectsPeek() []config.ProjectConfig {
 }
 
 func driveWorkerSig(cfg *config.Config, p config.ProjectConfig) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%d|%d|%d|%d|%d|%t|%s",
-		cfg.Server.RemotePeer, cfg.Server.DataDir, p.LocalPath, p.RemoteSubpath,
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%t|%s",
+		cfg.Server.RemotePeer, cfg.Server.RemoteLANAddr, cfg.Server.DataDir, p.LocalPath, p.RemoteSubpath,
 		cfg.Drive.DebounceMs, cfg.Drive.PollIntervalSec, cfg.Drive.Transfers,
 		cfg.Drive.Checkers, cfg.Drive.MultiThreadStreams, p.IgnoreGit, strings.Join(p.ExtraIgnores, ","))
 }
 
+func (a *driftApp) notifyDriveWorkersNetworkChanged() {
+	a.daemonMu.Lock()
+	for _, w := range a.driveWorkers {
+		if w.lanNotify != nil {
+			select {
+			case w.lanNotify <- struct{}{}:
+			default:
+			}
+		}
+	}
+	a.daemonMu.Unlock()
+}
+
 func (a *driftApp) spawnDriveWorkerLocked(cfgCopy config.Config, proj config.ProjectConfig, sig string) {
 	wctx, cancel := context.WithCancel(a.bgCtx)
-	a.driveWorkers[proj.Name] = &driveWorker{sig: sig, cancel: cancel}
+	lanNotify := make(chan struct{}, 1)
+	a.driveWorkers[proj.Name] = &driveWorker{sig: sig, cancel: cancel, lanNotify: lanNotify}
 	a.daemonWG.Add(1)
 	go func() {
 		defer a.daemonWG.Done()
@@ -580,7 +594,7 @@ func (a *driftApp) spawnDriveWorkerLocked(cfgCopy config.Config, proj config.Pro
 			a.runOnMain(func() {
 				a.setProjectState(proj.Name, projectStatus{ConnSummary: connSummary, Message: "自动监听中", UpdatedAt: time.Now().Format("15:04:05")})
 			})
-			w := watcher.New(watcher.Options{
+			wOpts := watcher.Options{
 				SyncOpts:     remote.BuildSyncOptions(&cfgCopy, proj, sess, false),
 				Debounce:     time.Duration(cfgCopy.Drive.DebounceMs) * time.Millisecond,
 				PollInterval: time.Duration(cfgCopy.Drive.PollIntervalSec) * time.Second,
@@ -600,11 +614,22 @@ func (a *driftApp) spawnDriveWorkerLocked(cfgCopy config.Config, proj config.Pro
 						a.appendLog(lvl, proj.Name, msg)
 					})
 				},
-			})
+			}
+			if sess.ConnMode != syncer.ConnModeLAN && strings.TrimSpace(cfgCopy.Server.RemotePeer) != "" {
+				wOpts.LANUpgradeCheck = func(pctx context.Context) bool {
+					return remote.ProbeLANSyncAvailable(pctx, &cfgCopy)
+				}
+				wOpts.LANUpgradeNotify = lanNotify
+			}
+			w := watcher.New(wOpts)
 			runErr := w.Run(wctx)
 			sess.Cleanup()
 			if wctx.Err() != nil {
 				return
+			}
+			if errors.Is(runErr, watcher.ErrUpgradeToLAN) {
+				backoff = 2 * time.Second
+				continue
 			}
 			var mde *syncer.MassDeleteError
 			if errors.As(runErr, &mde) || errors.Is(runErr, syncer.ErrRemoteRootMissing) {

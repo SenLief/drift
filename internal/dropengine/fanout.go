@@ -1,6 +1,24 @@
 package dropengine
 
-import "sync"
+import (
+	"strings"
+	"sync"
+
+	"github.com/drift/drift/internal/drop"
+)
+
+// NeedsTailcatSerialization reports whether a Drop target may use the primary
+// client WireGuard key over Tailcat/DERP and therefore must be serialized in
+// FanOutByTransport (confirmed LAN routes run concurrently).
+func NeedsTailcatSerialization(routeKind, tailcatAddr, fallbackAddr string) bool {
+	if strings.EqualFold(strings.TrimSpace(routeKind), "lan") {
+		return false
+	}
+	if strings.TrimSpace(tailcatAddr) != "" {
+		return true
+	}
+	return strings.HasPrefix(drop.NormalizeAddr(fallbackAddr), "tailcat://")
+}
 
 // FanOutByTransport executes fn across items while preserving original slice order:
 // non-Tailcat (LAN HTTP) items run concurrently, whereas Tailcat items run sequentially

@@ -106,6 +106,7 @@ type DriveConfig struct {
 
 type SavedPeer struct {
 	Name        string          `yaml:"name" json:"name"`
+	NodeKey     string          `yaml:"node_key,omitempty" json:"node_key,omitempty"`
 	Addr        string          `yaml:"addr,omitempty" json:"addr,omitempty"`
 	LANAddr     string          `yaml:"lan_addr,omitempty" json:"lan_addr,omitempty"`
 	TailcatAddr string          `yaml:"tailcat_addr,omitempty" json:"tailcat_addr,omitempty"`
@@ -113,7 +114,7 @@ type SavedPeer struct {
 	DERPNodes   []drop.DERPNode `yaml:"derp_nodes,omitempty" json:"derp_nodes,omitempty"`
 }
 
-// PrimaryAddr returns the stable primary identifier/address for a SavedPeer
+// PrimaryAddr returns the primary address for a SavedPeer
 // (preferring TailcatAddr over LANAddr/Addr).
 func (p SavedPeer) PrimaryAddr() string {
 	if tc := NormalizeDropAddr(p.TailcatAddr); tc != "" {
@@ -123,6 +124,32 @@ func (p SavedPeer) PrimaryAddr() string {
 		return lan
 	}
 	return NormalizeDropAddr(p.Addr)
+}
+
+// EffectiveLANAddr returns the peer's LAN HTTP(S) base URL, falling back to Addr/PrimaryAddr
+// when LANAddr was not populated separately.
+func (p SavedPeer) EffectiveLANAddr() string {
+	if lan := strings.TrimSpace(p.LANAddr); lan != "" {
+		return lan
+	}
+	primary := p.PrimaryAddr()
+	if strings.HasPrefix(primary, "http://") || strings.HasPrefix(primary, "https://") {
+		return primary
+	}
+	return ""
+}
+
+// EffectiveTailcatAddr returns the peer's normalized tailcat:// address, falling back to
+// Addr/PrimaryAddr when TailcatAddr was not populated separately.
+func (p SavedPeer) EffectiveTailcatAddr() string {
+	if tc := NormalizeDropAddr(p.TailcatAddr); tc != "" {
+		return tc
+	}
+	primary := p.PrimaryAddr()
+	if strings.HasPrefix(primary, "tailcat://") {
+		return primary
+	}
+	return ""
 }
 
 type DropConfig struct {
@@ -243,10 +270,12 @@ func (c *Config) normalize() error {
 	if len(c.Drop.SavedPeers) > 0 {
 		cleaned := make([]SavedPeer, 0, len(c.Drop.SavedPeers))
 		seenPeer := make(map[string]struct{}, len(c.Drop.SavedPeers))
+		seenNode := make(map[string]struct{}, len(c.Drop.SavedPeers))
 		for _, sp := range c.Drop.SavedPeers {
 			addr := NormalizeDropAddr(sp.Addr)
 			lan := strings.TrimSpace(sp.LANAddr)
 			tc := NormalizeDropAddr(sp.TailcatAddr)
+			nodeKey := strings.TrimSpace(sp.NodeKey)
 			if tc == "" && strings.HasPrefix(addr, "tailcat://") {
 				tc = addr
 			}
@@ -267,6 +296,12 @@ func (c *Config) normalize() error {
 			if name == "" {
 				name = primary
 			}
+			if nodeKey != "" {
+				if _, dup := seenNode[nodeKey]; dup {
+					continue
+				}
+				seenNode[nodeKey] = struct{}{}
+			}
 			if _, dup := seenPeer[primary]; dup {
 				continue
 			}
@@ -285,6 +320,7 @@ func (c *Config) normalize() error {
 			}
 			cleaned = append(cleaned, SavedPeer{
 				Name:        name,
+				NodeKey:     nodeKey,
 				Addr:        primary,
 				LANAddr:     lan,
 				TailcatAddr: tc,

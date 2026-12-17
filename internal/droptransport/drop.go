@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,7 +21,83 @@ const (
 	PeerStatusOnline   = "online"
 	PeerStatusUnpaired = "unpaired"
 	PeerStatusOffline  = "offline"
+
+	lanDropNegativeTTL        = 25 * time.Second
+	lanHappyEyeballsHeadStart = 350 * time.Millisecond
+	lanTailcatGraceWait       = 450 * time.Millisecond
 )
+
+var (
+	lanDropNegCacheMu sync.Mutex
+	lanDropNegCache   = map[string]time.Time{}
+
+	// sharedLANTransport reuses warm keep-alive TCP connections across pre-send
+	// /v1/pair/check and subsequent /v1/offer, /v1/upload, and /v1/text calls,
+	// with 256 KiB socket buffers for multi-gigabit LAN throughput.
+	sharedLANTransport = &http.Transport{
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       30 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		WriteBufferSize:       256 * 1024,
+		ReadBufferSize:        256 * 1024,
+		ForceAttemptHTTP2:     false,
+	}
+
+	// allowLoopbackFreshLANForTest permits unit tests to exercise Tailcat -> freshLAN
+	// upgrade against 127.0.0.1 loopback listeners. Always false in production.
+	allowLoopbackFreshLANForTest bool
+)
+
+// ResetLANDropCache clears all cached negative LAN reachability entries for Drop
+// and closes idle LAN HTTP sockets (e.g. on OS network change or manual peer refresh).
+func ResetLANDropCache() {
+	lanDropNegCacheMu.Lock()
+	clear(lanDropNegCache)
+	lanDropNegCacheMu.Unlock()
+	sharedLANTransport.CloseIdleConnections()
+}
+
+// ClearLANDropNegativeCache removes a single LAN endpoint from the negative cache
+// (e.g. when LAN multicast discovery hears a beacon from that peer).
+func ClearLANDropNegativeCache(lanAddr string) {
+	key := strings.TrimRight(strings.TrimSpace(lanAddr), "/")
+	if key == "" {
+		return
+	}
+	lanDropNegCacheMu.Lock()
+	delete(lanDropNegCache, key)
+	lanDropNegCacheMu.Unlock()
+}
+
+func isLANDropNegCached(lanAddr string) bool {
+	key := strings.TrimRight(strings.TrimSpace(lanAddr), "/")
+	if key == "" {
+		return false
+	}
+	now := time.Now()
+	lanDropNegCacheMu.Lock()
+	exp, ok := lanDropNegCache[key]
+	if ok && !now.Before(exp) {
+		delete(lanDropNegCache, key)
+		ok = false
+	}
+	lanDropNegCacheMu.Unlock()
+	return ok
+}
+
+func markLANDropNegCached(lanAddr string) {
+	key := strings.TrimRight(strings.TrimSpace(lanAddr), "/")
+	if key == "" {
+		return
+	}
+	lanDropNegCacheMu.Lock()
+	if len(lanDropNegCache) > 128 {
+		clear(lanDropNegCache)
+	}
+	lanDropNegCache[key] = time.Now().Add(lanDropNegativeTTL)
+	lanDropNegCacheMu.Unlock()
+}
 
 // NormalizeAddr trims whitespace and prepends "tailcat://" when given a bare
 // Tailcat address ("tc...") without a scheme.
@@ -28,8 +105,25 @@ func NormalizeAddr(raw string) string {
 	return drop.NormalizeAddr(raw)
 }
 
+// SplitRouteAddrs normalizes optional LAN and Tailcat endpoints, falling back to
+// classifying addr when neither explicit endpoint is provided.
+func SplitRouteAddrs(addr, lanAddr, tailcatAddr string) (lan, tc string) {
+	lan = strings.TrimSpace(lanAddr)
+	tc = NormalizeAddr(tailcatAddr)
+	if lan == "" && tc == "" {
+		norm := NormalizeAddr(addr)
+		if strings.HasPrefix(norm, "tailcat://") {
+			tc = norm
+		} else {
+			lan = norm
+		}
+	}
+	return lan, tc
+}
+
 // PeerRoute holds all known endpoints and optional mutual pairing credentials for one device.
 type PeerRoute struct {
+	NodeKey     string
 	LANAddr     string
 	TailcatAddr string
 	PairToken   string
@@ -37,9 +131,10 @@ type PeerRoute struct {
 }
 
 // SelfAnnounce carries our own current endpoints when checking pairing status so the peer
-// can refresh our latest LAN IP, Tailcat address, and backup DERP list seamlessly.
+// can refresh our latest NodeKey, LAN IP, Tailcat address, and backup DERP list seamlessly.
 type SelfAnnounce struct {
 	DeviceName string
+	NodeKey    string
 	LANURL     string
 	TailcatURL string
 	DERPNodes  []drop.DERPNode
@@ -54,9 +149,28 @@ type PeerCheckOutcome struct {
 	ConnSummary    string // live path summary, e.g. "局域网直连 (2ms)", "P2P 直连 ...", "DERP-hkg 中继 (45ms)"
 	Latency        time.Duration
 	PeerName       string
+	PeerNodeKey    string
 	PeerLANURL     string
 	PeerTailcatURL string
 	PeerDERPNodes  []drop.DERPNode
+}
+
+// FormatLogSummary returns a concise human-readable route label (including the active
+// LAN URL when sending over LAN) shared by desktop GUI and mobile send logs.
+func (o PeerCheckOutcome) FormatLogSummary() string {
+	desc := strings.TrimSpace(o.ConnSummary)
+	if desc == "" {
+		switch o.RouteKind {
+		case "lan":
+			desc = "局域网直连"
+		case "tailcat":
+			desc = "Tailcat 跨网"
+		}
+	}
+	if o.RouteKind == "lan" && o.ActiveURL != "" && !strings.Contains(desc, o.ActiveURL) {
+		desc += " (" + o.ActiveURL + ")"
+	}
+	return desc
 }
 
 type dialedDrop struct {
@@ -76,9 +190,12 @@ func dialDrop(ctx context.Context, keyFile, targetURL string, timeout time.Durat
 			return nil, fmt.Errorf("tailcat peer unreachable: %w", err)
 		}
 		tr := &http.Transport{
-			MaxIdleConns:          2,
+			MaxIdleConns:          4,
+			MaxIdleConnsPerHost:   4,
 			IdleConnTimeout:       30 * time.Second,
 			ResponseHeaderTimeout: 30 * time.Second,
+			WriteBufferSize:       128 * 1024,
+			ReadBufferSize:        128 * 1024,
 			ForceAttemptHTTP2:     false,
 			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
 				conn, derr := lease.Client.DialTCPPort(dctx, drop.VirtualPort)
@@ -100,18 +217,12 @@ func dialDrop(ctx context.Context, keyFile, targetURL string, timeout time.Durat
 			},
 		}, nil
 	}
-	tr := &http.Transport{
-		MaxIdleConns:          2,
-		IdleConnTimeout:       30 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-		ForceAttemptHTTP2:     false,
-	}
 	return &dialedDrop{
-		client:      &http.Client{Timeout: timeout, Transport: tr},
+		client:      &http.Client{Timeout: timeout, Transport: sharedLANTransport},
 		baseURL:     destURL,
 		connSummary: "局域网直连",
-		invalidate:  func() {},
-		cleanup:     tr.CloseIdleConnections,
+		invalidate:  func() { sharedLANTransport.CloseIdleConnections() },
+		cleanup:     func() {},
 	}, nil
 }
 
@@ -249,6 +360,7 @@ func tryLANPairCheck(ctx context.Context, keyFile, lanAddr, token string, self S
 	res, cerr := drop.CheckPair(lanCtx, d.client, d.baseURL, drop.PairCheckRequest{
 		PairToken:      token,
 		PeerName:       self.DeviceName,
+		PeerNodeKey:    self.NodeKey,
 		PeerLANURL:     self.LANURL,
 		PeerTailcatURL: self.TailcatURL,
 		DERPNodes:      self.DERPNodes,
@@ -267,148 +379,282 @@ func tryLANPairCheck(ctx context.Context, keyFile, lanAddr, token string, self S
 		ConnSummary:    fmt.Sprintf("局域网直连 (%dms)", lat.Milliseconds()),
 		Latency:        lat,
 		PeerName:       res.DeviceName,
+		PeerNodeKey:    res.NodeKey,
 		PeerLANURL:     res.LANURL,
 		PeerTailcatURL: res.TailcatURL,
 		PeerDERPNodes:  res.DERPNodes,
 	}, true
 }
 
-// ResolveAndVerifyPeer implements Strategy B smart routing + pre-send verification:
-//  1. Tries LAN HTTP fast-path first (fast 1.2s timeout, full LAN speed & offline-capable).
-//  2. Silently falls back to Tailcat P2P if LAN is unavailable.
-//  3. When Tailcat returns a refreshed PeerLANURL different from the previously tried LANAddr,
-//     immediately probes that fresh LAN endpoint so transfers upgrade to LAN without waiting.
-//  4. When PairToken is present, calls POST /v1/pair/check to verify mutual trust and detect
-//     remote removal (Status="unpaired") while refreshing any updated LAN/Tailcat addresses.
-func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, self SelfAnnounce) PeerCheckOutcome {
-	lanAddr := strings.TrimSpace(route.LANAddr)
-	tcAddr := NormalizeAddr(route.TailcatAddr)
-	token := strings.TrimSpace(route.PairToken)
-
-	// 1. LAN HTTP fast-path
-	if lanAddr != "" {
-		if token != "" {
-			if out, ok := tryLANPairCheck(ctx, keyFile, lanAddr, token, self, 1200*time.Millisecond); ok {
-				return out
-			}
-		} else {
-			if ok, lat := probeTCP(ctx, lanAddr, 900*time.Millisecond); ok {
-				return PeerCheckOutcome{
-					Status:      PeerStatusOnline,
-					ActiveURL:   lanAddr,
-					RouteKind:   "lan",
-					ConnSummary: fmt.Sprintf("局域网直连 (%dms)", lat.Milliseconds()),
-					Latency:     lat,
-				}
-			}
-		}
+func tryLANRoute(ctx context.Context, keyFile, lanAddr, token string, self SelfAnnounce, timeout time.Duration) (PeerCheckOutcome, bool) {
+	if token != "" {
+		return tryLANPairCheck(ctx, keyFile, lanAddr, token, self, timeout)
 	}
+	tcpTimeout := min(timeout, 900*time.Millisecond)
+	if ok, lat := probeTCP(ctx, lanAddr, tcpTimeout); ok {
+		return PeerCheckOutcome{
+			Status:      PeerStatusOnline,
+			ActiveURL:   lanAddr,
+			RouteKind:   "lan",
+			ConnSummary: fmt.Sprintf("局域网直连 (%dms)", lat.Milliseconds()),
+			Latency:     lat,
+		}, true
+	}
+	return PeerCheckOutcome{}, false
+}
 
-	// 2. Tailcat P2P fallback (auto LAN P2P direct via Disco, or cross-network P2P / DERP).
-	// Merge self.DERPNodes and route.DERPNodes so peers that both switched to the same
-	// custom DERP (replacing official DERP) discover each other immediately without re-pairing.
-	if tcAddr != "" {
-		candidates := buildTailcatCandidates(tcAddr, self.DERPNodes, route.DERPNodes)
+func isUsableFreshLAN(freshLAN, triedLAN string) bool {
+	if freshLAN == "" || freshLAN == triedLAN {
+		return false
+	}
+	if !allowLoopbackFreshLANForTest && isLoopbackHTTPURL(freshLAN) {
+		return false
+	}
+	return true
+}
 
-		for idx, candTC := range candidates {
-			if ctx.Err() != nil {
-				break
-			}
-			dialTimeout := 6 * time.Second
-			if idx > 0 {
-				dialTimeout = 5 * time.Second
-			}
-			if token != "" {
-				checkTC := func() (PeerCheckOutcome, bool) {
-					tcCtx, cancel := context.WithTimeout(ctx, dialTimeout)
-					defer cancel()
-					start := time.Now()
-					d, err := dialDrop(tcCtx, keyFile, candTC, dialTimeout)
-					if err != nil {
-						return PeerCheckOutcome{Status: PeerStatusOffline}, false
-					}
-					defer d.cleanup()
-					res, cerr := drop.CheckPair(tcCtx, d.client, d.baseURL, drop.PairCheckRequest{
-						PairToken:      token,
-						PeerName:       self.DeviceName,
-						PeerLANURL:     self.LANURL,
-						PeerTailcatURL: self.TailcatURL,
-						DERPNodes:      self.DERPNodes,
-					})
-					if errors.Is(cerr, drop.ErrUnpaired) {
-						return PeerCheckOutcome{Status: PeerStatusUnpaired, ActiveURL: candTC, RouteKind: "tailcat"}, false
-					}
-					if cerr != nil {
-						if d.reused && ctx.Err() == nil {
-							d.invalidate()
-							return PeerCheckOutcome{Status: PeerStatusOffline}, true
-						}
-						return PeerCheckOutcome{Status: PeerStatusOffline}, false
-					}
-					cs := ProbeTailcatConnSummary(tcCtx, keyFile, candTC)
-					if cs == "" {
-						cs = d.connSummary
-					}
-					peerTC := strings.TrimSpace(res.TailcatURL)
-					if peerTC == "" && idx > 0 {
-						peerTC = candTC
-					}
-					freshLAN := strings.TrimSpace(res.LANURL)
-					if freshLAN != "" && freshLAN != lanAddr && !isLoopbackHTTPURL(freshLAN) {
-						if lanOut, ok := tryLANPairCheck(ctx, keyFile, freshLAN, token, self, 500*time.Millisecond); ok && lanOut.Status == PeerStatusOnline {
-							if lanOut.PeerLANURL == "" {
-								lanOut.PeerLANURL = freshLAN
-							}
-							if lanOut.PeerTailcatURL == "" {
-								lanOut.PeerTailcatURL = peerTC
-							}
-							if len(lanOut.PeerDERPNodes) == 0 {
-								lanOut.PeerDERPNodes = res.DERPNodes
-							}
-							return lanOut, false
-						}
-					}
-					return PeerCheckOutcome{
-						Status:         PeerStatusOnline,
-						ActiveURL:      candTC,
-						RouteKind:      "tailcat",
-						ConnSummary:    cs,
-						Latency:        time.Since(start),
-						PeerName:       res.DeviceName,
-						PeerLANURL:     freshLAN,
-						PeerTailcatURL: peerTC,
-						PeerDERPNodes:  res.DERPNodes,
-					}, false
-				}
-				out, retry := checkTC()
-				if out.Status == PeerStatusOffline && retry {
-					out, _ = checkTC()
-				}
-				if out.Status != PeerStatusOffline {
-					return out
-				}
-				continue
-			}
+func tryTailcatRoute(ctx context.Context, keyFile, tcAddr, triedLAN, token string, self SelfAnnounce, routeDERPs []drop.DERPNode) PeerCheckOutcome {
+	candidates := buildTailcatCandidates(tcAddr, self.DERPNodes, routeDERPs)
 
-			if ok, lat := ProbePeer(ctx, keyFile, candTC); ok {
-				cs := ProbeTailcatConnSummary(ctx, keyFile, candTC)
-				peerTC := ""
-				if idx > 0 {
+	for idx, candTC := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		dialTimeout := 6 * time.Second
+		if idx > 0 {
+			dialTimeout = 5 * time.Second
+		}
+		if token != "" {
+			checkTC := func() (PeerCheckOutcome, bool) {
+				tcCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+				defer cancel()
+				start := time.Now()
+				d, err := dialDrop(tcCtx, keyFile, candTC, dialTimeout)
+				if err != nil {
+					return PeerCheckOutcome{Status: PeerStatusOffline}, false
+				}
+				defer d.cleanup()
+				res, cerr := drop.CheckPair(tcCtx, d.client, d.baseURL, drop.PairCheckRequest{
+					PairToken:      token,
+					PeerName:       self.DeviceName,
+					PeerNodeKey:    self.NodeKey,
+					PeerLANURL:     self.LANURL,
+					PeerTailcatURL: self.TailcatURL,
+					DERPNodes:      self.DERPNodes,
+				})
+				if errors.Is(cerr, drop.ErrUnpaired) {
+					return PeerCheckOutcome{Status: PeerStatusUnpaired, ActiveURL: candTC, RouteKind: "tailcat"}, false
+				}
+				if cerr != nil {
+					if d.reused && ctx.Err() == nil {
+						d.invalidate()
+						return PeerCheckOutcome{Status: PeerStatusOffline}, true
+					}
+					return PeerCheckOutcome{Status: PeerStatusOffline}, false
+				}
+				cs := ProbeTailcatConnSummary(tcCtx, keyFile, candTC)
+				if cs == "" {
+					cs = d.connSummary
+				}
+				peerTC := strings.TrimSpace(res.TailcatURL)
+				if peerTC == "" && idx > 0 {
 					peerTC = candTC
+				}
+				freshLAN := strings.TrimSpace(res.LANURL)
+				if isUsableFreshLAN(freshLAN, triedLAN) {
+					if lanOut, ok := tryLANPairCheck(ctx, keyFile, freshLAN, token, self, 900*time.Millisecond); ok && lanOut.Status == PeerStatusOnline {
+						ClearLANDropNegativeCache(freshLAN)
+						if lanOut.PeerLANURL == "" {
+							lanOut.PeerLANURL = freshLAN
+						}
+						if lanOut.PeerTailcatURL == "" {
+							lanOut.PeerTailcatURL = peerTC
+						}
+						if lanOut.PeerNodeKey == "" {
+							lanOut.PeerNodeKey = res.NodeKey
+						}
+						if len(lanOut.PeerDERPNodes) == 0 {
+							lanOut.PeerDERPNodes = res.DERPNodes
+						}
+						return lanOut, false
+					}
+					markLANDropNegCached(freshLAN)
 				}
 				return PeerCheckOutcome{
 					Status:         PeerStatusOnline,
 					ActiveURL:      candTC,
 					RouteKind:      "tailcat",
 					ConnSummary:    cs,
-					Latency:        lat,
+					Latency:        time.Since(start),
+					PeerName:       res.DeviceName,
+					PeerNodeKey:    res.NodeKey,
+					PeerLANURL:     freshLAN,
 					PeerTailcatURL: peerTC,
-				}
+					PeerDERPNodes:  res.DERPNodes,
+				}, false
+			}
+			out, retry := checkTC()
+			if out.Status == PeerStatusOffline && retry {
+				out, _ = checkTC()
+			}
+			if out.Status != PeerStatusOffline {
+				return out
+			}
+			continue
+		}
+
+		if ok, lat := ProbePeer(ctx, keyFile, candTC); ok {
+			cs := ProbeTailcatConnSummary(ctx, keyFile, candTC)
+			peerTC := ""
+			if idx > 0 {
+				peerTC = candTC
+			}
+			return PeerCheckOutcome{
+				Status:         PeerStatusOnline,
+				ActiveURL:      candTC,
+				RouteKind:      "tailcat",
+				ConnSummary:    cs,
+				Latency:        lat,
+				PeerTailcatURL: peerTC,
 			}
 		}
 	}
-
 	return PeerCheckOutcome{Status: PeerStatusOffline}
+}
+
+// ResolveAndVerifyPeer implements Strategy B smart routing + Happy Eyeballs + pre-send verification:
+//  1. Tries LAN HTTP fast-path first (350ms head start when dual-path, zero Tailcat work on same LAN).
+//  2. Uses a short 25s negative cache for unreachable LAN endpoints so off-LAN sends pay 0ms overhead.
+//  3. Launches Tailcat in parallel after the head start and grants LAN a 450ms grace window if Tailcat wins first.
+//  4. When Tailcat returns a refreshed PeerLANURL different from the previously tried LANAddr,
+//     immediately probes that fresh LAN endpoint so transfers upgrade to LAN without waiting.
+//  5. When PairToken is present, calls POST /v1/pair/check to verify mutual trust and detect
+//     remote removal (Status="unpaired") while refreshing NodeKey/LAN/Tailcat/DERP metadata.
+func ResolveAndVerifyPeer(ctx context.Context, keyFile string, route PeerRoute, self SelfAnnounce) PeerCheckOutcome {
+	lanAddr := strings.TrimSpace(route.LANAddr)
+	tcAddr := NormalizeAddr(route.TailcatAddr)
+	token := strings.TrimSpace(route.PairToken)
+
+	// Single-path fast cases.
+	if lanAddr != "" && tcAddr == "" {
+		if out, ok := tryLANRoute(ctx, keyFile, lanAddr, token, self, 1200*time.Millisecond); ok {
+			ClearLANDropNegativeCache(lanAddr)
+			return out
+		}
+		markLANDropNegCached(lanAddr)
+		return PeerCheckOutcome{Status: PeerStatusOffline}
+	}
+	if lanAddr == "" && tcAddr != "" {
+		return tryTailcatRoute(ctx, keyFile, tcAddr, "", token, self, route.DERPNodes)
+	}
+	if lanAddr == "" && tcAddr == "" {
+		return PeerCheckOutcome{Status: PeerStatusOffline}
+	}
+
+	// Dual-path: skip straight to Tailcat when this LAN endpoint recently failed (short negative cache).
+	if isLANDropNegCached(lanAddr) {
+		return tryTailcatRoute(ctx, keyFile, tcAddr, lanAddr, token, self, route.DERPNodes)
+	}
+
+	// Dual-path Happy Eyeballs: give LAN a head start, then race Tailcat in parallel.
+	raceCtx, cancelRace := context.WithCancel(ctx)
+	defer cancelRace()
+
+	lanCh := make(chan PeerCheckOutcome, 1)
+	go func() {
+		if out, ok := tryLANRoute(raceCtx, keyFile, lanAddr, token, self, 1200*time.Millisecond); ok {
+			lanCh <- out
+			return
+		}
+		lanCh <- PeerCheckOutcome{Status: PeerStatusOffline}
+	}()
+
+	headStart := time.NewTimer(lanHappyEyeballsHeadStart)
+	defer headStart.Stop()
+
+	lanDone := false
+	select {
+	case lanOut := <-lanCh:
+		lanDone = true
+		if lanOut.Status != PeerStatusOffline {
+			ClearLANDropNegativeCache(lanAddr)
+			return lanOut
+		}
+		markLANDropNegCached(lanAddr)
+		return tryTailcatRoute(ctx, keyFile, tcAddr, lanAddr, token, self, route.DERPNodes)
+	case <-headStart.C:
+	case <-ctx.Done():
+		return PeerCheckOutcome{Status: PeerStatusOffline}
+	}
+
+	tcCh := make(chan PeerCheckOutcome, 1)
+	go func() {
+		tcCh <- tryTailcatRoute(raceCtx, keyFile, tcAddr, lanAddr, token, self, route.DERPNodes)
+	}()
+
+	for {
+		if !lanDone {
+			select {
+			case lanOut := <-lanCh:
+				lanDone = true
+				if lanOut.Status != PeerStatusOffline {
+					ClearLANDropNegativeCache(lanAddr)
+					cancelRace()
+					return lanOut
+				}
+				markLANDropNegCached(lanAddr)
+			case tcOut := <-tcCh:
+				if tcOut.Status == PeerStatusOffline {
+					// Tailcat failed; wait for the in-flight LAN probe to finish.
+					select {
+					case lanOut := <-lanCh:
+						if lanOut.Status != PeerStatusOffline {
+							ClearLANDropNegativeCache(lanAddr)
+							return lanOut
+						}
+						markLANDropNegCached(lanAddr)
+					case <-ctx.Done():
+					}
+					return PeerCheckOutcome{Status: PeerStatusOffline}
+				}
+				if tcOut.RouteKind == "lan" || tcOut.Status == PeerStatusUnpaired {
+					cancelRace()
+					return tcOut
+				}
+				// Tailcat returned online while LAN is still in-flight: give LAN a tiny grace window
+				// so slightly congested Wi-Fi still prefers direct LAN.
+				grace := time.NewTimer(lanTailcatGraceWait)
+				select {
+				case lanOut := <-lanCh:
+					grace.Stop()
+					if lanOut.Status != PeerStatusOffline {
+						ClearLANDropNegativeCache(lanAddr)
+						cancelRace()
+						return lanOut
+					}
+					markLANDropNegCached(lanAddr)
+					cancelRace()
+					return tcOut
+				case <-grace.C:
+					markLANDropNegCached(lanAddr)
+					cancelRace()
+					return tcOut
+				case <-ctx.Done():
+					grace.Stop()
+					return PeerCheckOutcome{Status: PeerStatusOffline}
+				}
+			case <-ctx.Done():
+				return PeerCheckOutcome{Status: PeerStatusOffline}
+			}
+		} else {
+			select {
+			case tcOut := <-tcCh:
+				return tcOut
+			case <-ctx.Done():
+				return PeerCheckOutcome{Status: PeerStatusOffline}
+			}
+		}
+	}
 }
 
 // buildTailcatCandidates constructs the ordered list of tailcat://tc... addresses
@@ -492,36 +738,68 @@ type SendTextOptions struct {
 	KeyFile         string
 	DeviceName      string
 	TargetURL       string
+	NodeKey         string
 	LANAddr         string
 	TailcatAddr     string
 	PairToken       string
+	DERPNodes       []drop.DERPNode
 	Self            SelfAnnounce
 	Text            string
 	OnRouteResolved func(PeerCheckOutcome)
 }
 
+func resolveSendTarget(
+	ctx context.Context,
+	keyFile, fallbackURL string,
+	route PeerRoute,
+	self SelfAnnounce,
+	onRoute func(PeerCheckOutcome),
+) (targetURL string, outcome PeerCheckOutcome, resolved bool, err error) {
+	if route.LANAddr == "" && route.TailcatAddr == "" {
+		return fallbackURL, PeerCheckOutcome{}, false, nil
+	}
+	outcome = ResolveAndVerifyPeer(ctx, keyFile, route, self)
+	if onRoute != nil {
+		onRoute(outcome)
+	}
+	switch outcome.Status {
+	case PeerStatusUnpaired:
+		return "", outcome, true, drop.ErrUnpaired
+	case PeerStatusOffline:
+		return "", outcome, true, errors.New("设备离线或未开启接收服务")
+	default:
+		return outcome.ActiveURL, outcome, true, nil
+	}
+}
+
+func emitUnresolvedRoute(targetURL, connSummary string, onRoute func(PeerCheckOutcome)) {
+	if onRoute == nil {
+		return
+	}
+	rk := "lan"
+	if strings.HasPrefix(NormalizeAddr(targetURL), "tailcat://") {
+		rk = "tailcat"
+	}
+	onRoute(PeerCheckOutcome{
+		Status:      PeerStatusOnline,
+		ActiveURL:   targetURL,
+		RouteKind:   rk,
+		ConnSummary: connSummary,
+	})
+}
+
 // SendTextWithRoute verifies reachability/pairing and picks LAN fast-path or Tailcat P2P before sending text.
 func SendTextWithRoute(ctx context.Context, opts SendTextOptions) error {
-	targetURL := opts.TargetURL
-	resolved := false
-	if opts.LANAddr != "" || opts.TailcatAddr != "" {
-		outcome := ResolveAndVerifyPeer(ctx, opts.KeyFile, PeerRoute{
-			LANAddr:     opts.LANAddr,
-			TailcatAddr: opts.TailcatAddr,
-			PairToken:   opts.PairToken,
-		}, opts.Self)
-		if opts.OnRouteResolved != nil {
-			opts.OnRouteResolved(outcome)
-		}
-		resolved = true
-		switch outcome.Status {
-		case PeerStatusUnpaired:
-			return drop.ErrUnpaired
-		case PeerStatusOffline:
-			return errors.New("设备离线或未开启接收服务")
-		default:
-			targetURL = outcome.ActiveURL
-		}
+	route := PeerRoute{
+		NodeKey:     opts.NodeKey,
+		LANAddr:     strings.TrimSpace(opts.LANAddr),
+		TailcatAddr: NormalizeAddr(opts.TailcatAddr),
+		PairToken:   strings.TrimSpace(opts.PairToken),
+		DERPNodes:   opts.DERPNodes,
+	}
+	targetURL, _, resolved, err := resolveSendTarget(ctx, opts.KeyFile, opts.TargetURL, route, opts.Self, opts.OnRouteResolved)
+	if err != nil {
+		return err
 	}
 
 	attempt := func() (bool, error) {
@@ -530,17 +808,8 @@ func SendTextWithRoute(ctx context.Context, opts SendTextOptions) error {
 			return false, err
 		}
 		defer d.cleanup()
-		if !resolved && opts.OnRouteResolved != nil {
-			rk := "lan"
-			if strings.HasPrefix(NormalizeAddr(targetURL), "tailcat://") {
-				rk = "tailcat"
-			}
-			opts.OnRouteResolved(PeerCheckOutcome{
-				Status:      PeerStatusOnline,
-				ActiveURL:   targetURL,
-				RouteKind:   rk,
-				ConnSummary: d.connSummary,
-			})
+		if !resolved {
+			emitUnresolvedRoute(targetURL, d.connSummary, opts.OnRouteResolved)
 		}
 		err = drop.SendTextWithToken(ctx, d.client, d.baseURL, opts.DeviceName, opts.Text, opts.PairToken)
 		if err != nil && d.reused && ctx.Err() == nil && !errors.Is(err, drop.ErrUnpaired) && !strings.Contains(err.Error(), "drop rejected:") {
@@ -586,9 +855,11 @@ type SendFilesOptions struct {
 	KeyFile         string
 	DeviceName      string
 	TargetURL       string
+	NodeKey         string
 	LANAddr         string
 	TailcatAddr     string
 	PairToken       string
+	DERPNodes       []drop.DERPNode
 	Self            SelfAnnounce
 	PeerName        string
 	Paths           []string
@@ -599,29 +870,56 @@ type SendFilesOptions struct {
 }
 
 // SendFiles sends files, folders, or custom sources with live progress and pause/resume support.
-// When LANAddr/TailcatAddr are supplied, verifies online + mutual pairing status first and picks
-// the optimal route (LAN fast-path -> Tailcat fallback).
+// When LANAddr/TailcatAddr are supplied, verifies online + mutual pairing status first, picks
+// the optimal route (LAN fast-path -> Tailcat fallback), and supports mid-transfer cross-route
+// resume (LAN <-> Tailcat) while preserving the receiver session token.
 func SendFiles(ctx context.Context, opts SendFilesOptions) error {
 	targetURL := opts.TargetURL
 	resolved := false
-	if opts.LANAddr != "" || opts.TailcatAddr != "" {
-		outcome := ResolveAndVerifyPeer(ctx, opts.KeyFile, PeerRoute{
-			LANAddr:     opts.LANAddr,
-			TailcatAddr: opts.TailcatAddr,
-			PairToken:   opts.PairToken,
-		}, opts.Self)
-		if opts.OnRouteResolved != nil {
-			opts.OnRouteResolved(outcome)
+	curRoute := PeerRoute{
+		NodeKey:     opts.NodeKey,
+		LANAddr:     strings.TrimSpace(opts.LANAddr),
+		TailcatAddr: NormalizeAddr(opts.TailcatAddr),
+		PairToken:   strings.TrimSpace(opts.PairToken),
+		DERPNodes:   opts.DERPNodes,
+	}
+	curRouteKind := "lan"
+	if strings.HasPrefix(NormalizeAddr(targetURL), "tailcat://") {
+		curRouteKind = "tailcat"
+	}
+	var routeMu sync.Mutex
+
+	updateRouteState := func(outcome PeerCheckOutcome) {
+		routeMu.Lock()
+		if outcome.RouteKind != "" {
+			curRouteKind = outcome.RouteKind
 		}
-		resolved = true
-		switch outcome.Status {
-		case PeerStatusUnpaired:
-			return drop.ErrUnpaired
-		case PeerStatusOffline:
-			return errors.New("设备离线或未开启接收服务")
-		default:
-			targetURL = outcome.ActiveURL
+		if outcome.PeerLANURL != "" && (allowLoopbackFreshLANForTest || !isLoopbackHTTPURL(outcome.PeerLANURL)) {
+			curRoute.LANAddr = strings.TrimSpace(outcome.PeerLANURL)
 		}
+		if outcome.PeerTailcatURL != "" {
+			curRoute.TailcatAddr = NormalizeAddr(outcome.PeerTailcatURL)
+		}
+		if outcome.PeerNodeKey != "" {
+			curRoute.NodeKey = strings.TrimSpace(outcome.PeerNodeKey)
+		}
+		if len(outcome.PeerDERPNodes) > 0 {
+			curRoute.DERPNodes = outcome.PeerDERPNodes
+		}
+		routeMu.Unlock()
+	}
+
+	hasDualRoute := curRoute.LANAddr != "" || curRoute.TailcatAddr != ""
+	var (
+		outcome PeerCheckOutcome
+		err     error
+	)
+	targetURL, outcome, resolved, err = resolveSendTarget(ctx, opts.KeyFile, targetURL, curRoute, opts.Self, opts.OnRouteResolved)
+	if resolved {
+		updateRouteState(outcome)
+	}
+	if err != nil {
+		return err
 	}
 
 	attempt := func() (bool, error) {
@@ -630,28 +928,92 @@ func SendFiles(ctx context.Context, opts SendFilesOptions) error {
 			return false, err
 		}
 		defer d.cleanup()
-		if !resolved && opts.OnRouteResolved != nil {
-			rk := "lan"
-			if strings.HasPrefix(NormalizeAddr(targetURL), "tailcat://") {
-				rk = "tailcat"
-			}
-			opts.OnRouteResolved(PeerCheckOutcome{
-				Status:      PeerStatusOnline,
-				ActiveURL:   targetURL,
-				RouteKind:   rk,
-				ConnSummary: d.connSummary,
-			})
+		if !resolved {
+			emitUnresolvedRoute(targetURL, d.connSummary, opts.OnRouteResolved)
 		}
+
+		var rebindFn func(rctx context.Context, reason string) (*http.Client, string, func(), error)
+		var upgradeCheckFn func() bool
+		if hasDualRoute {
+			var activeInvalidate = d.invalidate
+			commitRebind := func(rctx context.Context, out PeerCheckOutcome) (*http.Client, string, func(), error) {
+				newD, derr := dialDrop(rctx, opts.KeyFile, out.ActiveURL, 0)
+				if derr != nil {
+					return nil, "", nil, derr
+				}
+				routeMu.Lock()
+				activeInvalidate = newD.invalidate
+				routeMu.Unlock()
+				updateRouteState(out)
+				if opts.OnRouteResolved != nil {
+					opts.OnRouteResolved(out)
+				}
+				return newD.client, newD.baseURL, newD.cleanup, nil
+			}
+			rebindFn = func(rctx context.Context, reason string) (*http.Client, string, func(), error) {
+				routeMu.Lock()
+				r := curRoute
+				rk := curRouteKind
+				inv := activeInvalidate
+				routeMu.Unlock()
+
+				if reason == "upgrade" {
+					if rk != "tailcat" || r.LANAddr == "" || isLANDropNegCached(r.LANAddr) {
+						return nil, "", nil, nil
+					}
+					lanOut, ok := tryLANRoute(rctx, opts.KeyFile, r.LANAddr, r.PairToken, opts.Self, 700*time.Millisecond)
+					if !ok || lanOut.Status != PeerStatusOnline {
+						markLANDropNegCached(r.LANAddr)
+						return nil, "", nil, nil
+					}
+					ClearLANDropNegativeCache(r.LANAddr)
+					return commitRebind(rctx, lanOut)
+				}
+
+				// reason == "retry": transport broke mid-transfer -> mark failed route and re-resolve.
+				if rk == "lan" && r.LANAddr != "" {
+					markLANDropNegCached(r.LANAddr)
+				} else if rk == "tailcat" {
+					if inv != nil {
+						inv()
+					}
+					if r.LANAddr != "" {
+						ClearLANDropNegativeCache(r.LANAddr)
+					}
+				}
+				out := ResolveAndVerifyPeer(rctx, opts.KeyFile, r, opts.Self)
+				if out.Status != PeerStatusOnline || out.ActiveURL == "" {
+					return nil, "", nil, errors.New("rebind route unreachable")
+				}
+				return commitRebind(rctx, out)
+			}
+			upgradeCheckFn = func() bool {
+				routeMu.Lock()
+				rk := curRouteKind
+				lan := curRoute.LANAddr
+				routeMu.Unlock()
+				return rk == "tailcat" && lan != "" && !isLANDropNegCached(lan)
+			}
+		}
+
+		concurrency := 4
+		routeMu.Lock()
+		if curRouteKind == "tailcat" {
+			concurrency = 2
+		}
+		routeMu.Unlock()
+
 		var madeProgress atomic.Bool
 		err = drop.SendWithOptions(ctx, drop.SendOptions{
-			Client:     d.client,
-			BaseURL:    d.baseURL,
-			SenderName: opts.DeviceName,
-			PeerName:   opts.PeerName,
-			PairToken:  opts.PairToken,
-			Paths:      opts.Paths,
-			Sources:    opts.Sources,
-			Pause:      opts.Pause,
+			Client:      d.client,
+			BaseURL:     d.baseURL,
+			SenderName:  opts.DeviceName,
+			PeerName:    opts.PeerName,
+			PairToken:   opts.PairToken,
+			Paths:       opts.Paths,
+			Sources:     opts.Sources,
+			Concurrency: concurrency,
+			Pause:       opts.Pause,
 			OnProgress: func(p drop.TransferProgress) {
 				if p.BytesDone > 0 {
 					madeProgress.Store(true)
@@ -660,6 +1022,8 @@ func SendFiles(ctx context.Context, opts SendFilesOptions) error {
 					opts.OnProgress(p)
 				}
 			},
+			RebindTransport:           rebindFn,
+			ShouldUpgradeBetweenFiles: upgradeCheckFn,
 		})
 		if err != nil && d.reused && !madeProgress.Load() && ctx.Err() == nil && !errors.Is(err, drop.ErrUnpaired) && !strings.Contains(err.Error(), "drop rejected:") {
 			d.invalidate()

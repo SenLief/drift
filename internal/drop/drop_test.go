@@ -5,13 +5,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
 	"io"
 	"io/fs"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -515,5 +519,319 @@ func TestLANInterfaceFilteringAndRanking(t *testing.T) {
 
 	if rWifi, rOther := lanInterfaceRank("en0", net.ParseIP("192.168.1.20").To4()), lanInterfaceRank("eth1", net.ParseIP("172.16.0.5").To4()); rWifi >= rOther {
 		t.Fatalf("expected en0 192.168.1.20 rank (%d) < eth1 172.16.0.5 rank (%d)", rWifi, rOther)
+	}
+}
+
+func TestDropParallelChunkLargeFilePauseAndLegacyFallback(t *testing.T) {
+	tmp := t.TempDir()
+	recvDir := filepath.Join(tmp, "recv")
+	srcFile := filepath.Join(tmp, "big.bin")
+
+	const fileSize = 10 << 20 // 10 MiB (> 8 MiB parallelChunkMinFileSize)
+	payload := make([]byte, fileSize)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	wantSum := sha256.Sum256(payload)
+	if err := os.WriteFile(srcFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var receivedPaths []string
+	var recvMu sync.Mutex
+	var maxRecvSpeed atomic.Int64
+	rec := NewReceiver(recvDir, func(OfferRequest) bool { return true })
+	rec.OnReceived = func(p string) {
+		recvMu.Lock()
+		receivedPaths = append(receivedPaths, p)
+		recvMu.Unlock()
+	}
+	rec.OnProgress = func(p TransferProgress) {
+		if int64(p.SpeedBPS) > maxRecvSpeed.Load() {
+			maxRecvSpeed.Store(int64(p.SpeedBPS))
+		}
+	}
+
+	var parallelReqCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/upload" && r.URL.Query().Get("parallel") == "1" {
+			parallelReqCount.Add(1)
+		}
+		rec.srv.Handler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	// 1. Parallel 4-stream chunked upload with pause & resume mid-transfer.
+	pause := NewPauseController()
+	var pausedOnce atomic.Bool
+	var sawPaused atomic.Bool
+	err := SendWithOptions(context.Background(), SendOptions{
+		Client:      srv.Client(),
+		BaseURL:     srv.URL,
+		SenderName:  "sender-a",
+		PeerName:    "peer-b",
+		Paths:       []string{srcFile},
+		Concurrency: 4,
+		Pause:       pause,
+		OnProgress: func(p TransferProgress) {
+			if p.Paused {
+				sawPaused.Store(true)
+			}
+			if p.BytesDone >= 2<<20 && pausedOnce.CompareAndSwap(false, true) {
+				pause.Pause()
+				go func() {
+					time.Sleep(60 * time.Millisecond)
+					pause.Resume()
+				}()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("parallel chunk SendWithOptions failed: %v", err)
+	}
+	if parallelReqCount.Load() < 5 {
+		t.Fatalf("expected >=5 parallel chunk upload requests for 10 MiB file, got %d", parallelReqCount.Load())
+	}
+	if !sawPaused.Load() {
+		t.Log("transfer completed before pause callback fired on fast loopback")
+	}
+
+	recvMu.Lock()
+	if len(receivedPaths) != 1 {
+		recvMu.Unlock()
+		t.Fatalf("expected OnReceived once, got %d: %v", len(receivedPaths), receivedPaths)
+	}
+	savedPath := receivedPaths[0]
+	recvMu.Unlock()
+
+	gotBytes, err := os.ReadFile(savedPath)
+	if err != nil {
+		t.Fatalf("read received file: %v", err)
+	}
+	if sha256.Sum256(gotBytes) != wantSum {
+		t.Fatalf("parallel chunked file SHA-256 mismatch (len=%d want=%d)", len(gotBytes), len(payload))
+	}
+	entries, err := os.ReadDir(recvDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".drift-part") {
+			t.Fatalf("unexpected leftover partial file: %s", e.Name())
+		}
+	}
+
+	// 2. Legacy receiver compatibility: strip parallel_chunks from /v1/offer response and verify fallback.
+	legacyRecvDir := filepath.Join(tmp, "recv-legacy")
+	legacyRec := NewReceiver(legacyRecvDir, func(OfferRequest) bool { return true })
+	var legacyParallelHits atomic.Int32
+	legacySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/upload" && r.URL.Query().Get("parallel") == "1" {
+			legacyParallelHits.Add(1)
+		}
+		if r.URL.Path == "/v1/offer" {
+			rw := httptest.NewRecorder()
+			legacyRec.srv.Handler.ServeHTTP(rw, r)
+			var resp OfferResponse
+			_ = json.Unmarshal(rw.Body.Bytes(), &resp)
+			resp.ParallelChunks = false
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(rw.Code)
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+		legacyRec.srv.Handler.ServeHTTP(w, r)
+	}))
+	defer legacySrv.Close()
+
+	if err := SendWithOptions(context.Background(), SendOptions{
+		Client:      legacySrv.Client(),
+		BaseURL:     legacySrv.URL,
+		SenderName:  "sender-a",
+		PeerName:    "legacy-peer",
+		Paths:       []string{srcFile},
+		Concurrency: 4,
+	}); err != nil {
+		t.Fatalf("legacy fallback SendWithOptions failed: %v", err)
+	}
+	if legacyParallelHits.Load() != 0 {
+		t.Fatalf("expected 0 parallel chunk requests against legacy receiver, got %d", legacyParallelHits.Load())
+	}
+	gotLegacy, err := os.ReadFile(filepath.Join(legacyRecvDir, "big.bin"))
+	if err != nil {
+		t.Fatalf("read legacy received file: %v", err)
+	}
+	if sha256.Sum256(gotLegacy) != wantSum {
+		t.Fatalf("legacy fallback file SHA-256 mismatch")
+	}
+}
+
+func TestDropParallelChunkOverlapRejectionRetryAndCleanup(t *testing.T) {
+	tmp := t.TempDir()
+	recvDir := filepath.Join(tmp, "recv")
+	rec := NewReceiver(recvDir, func(OfferRequest) bool { return true })
+	srv := httptest.NewServer(rec.srv.Handler)
+	defer srv.Close()
+
+	// 1. Overlapping chunk rejected with 409; idempotent duplicate chunk returns 200 without double-counting.
+	offerBody, _ := json.Marshal(OfferRequest{
+		SenderName: "overlap-test",
+		Files:      []FileItem{{RelPath: "overlap.bin", Size: 10}},
+	})
+	resp, err := srv.Client().Post(srv.URL+"/v1/offer", "application/json", bytes.NewReader(offerBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var or OfferResponse
+	if err := json.NewDecoder(resp.Body).Decode(&or); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	postChunk := func(off, ln int, data string) int {
+		u := srv.URL + "/v1/upload?token=" + or.Token + "&path=overlap.bin&offset=" + string(rune('0'+off)) + "&length=" + string(rune('0'+ln)) + "&total=10&parallel=1"
+		r, err := srv.Client().Post(u, "application/octet-stream", strings.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		_ = r.Body.Close()
+		return r.StatusCode
+	}
+	if code := postChunk(0, 5, "01234"); code != http.StatusOK {
+		t.Fatalf("expected 200 for chunk [0,5), got %d", code)
+	}
+	if code := postChunk(0, 5, "01234"); code != http.StatusOK {
+		t.Fatalf("expected 200 for idempotent duplicate chunk [0,5), got %d", code)
+	}
+	if code := postChunk(3, 4, "3456"); code != http.StatusConflict {
+		t.Fatalf("expected 409 for overlapping chunk [3,7), got %d", code)
+	}
+
+	// Complete without finishing remaining bytes -> partial file & open handle must be cleaned up.
+	compResp, err := srv.Client().Post(srv.URL+"/v1/complete?token="+or.Token, "application/octet-stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = compResp.Body.Close()
+	if entries, err := os.ReadDir(recvDir); err != nil {
+		t.Fatal(err)
+	} else if len(entries) != 0 {
+		t.Fatalf("expected cleanupPartials to remove unfinished .drift-part, found %v", entries)
+	}
+
+	// 2. Transient HTTP 500 on one parallel chunk is retried automatically.
+	srcFile := filepath.Join(tmp, "retry-big.bin")
+	payload := make([]byte, 9<<20)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	wantSum := sha256.Sum256(payload)
+	if err := os.WriteFile(srcFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var injected500 atomic.Bool
+	flakySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/upload" && r.URL.Query().Get("parallel") == "1" && injected500.CompareAndSwap(false, true) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			http.Error(w, "simulated transient 500", http.StatusInternalServerError)
+			return
+		}
+		rec.srv.Handler.ServeHTTP(w, r)
+	}))
+	defer flakySrv.Close()
+
+	if err := SendWithOptions(context.Background(), SendOptions{
+		Client:      flakySrv.Client(),
+		BaseURL:     flakySrv.URL,
+		SenderName:  "retry-sender",
+		PeerName:    "retry-peer",
+		Paths:       []string{srcFile},
+		Concurrency: 4,
+	}); err != nil {
+		t.Fatalf("expected parallel chunk upload to recover from transient 500: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(recvDir, "retry-big.bin"))
+	if err != nil {
+		t.Fatalf("read retried file: %v", err)
+	}
+	if sha256.Sum256(got) != wantSum {
+		t.Fatalf("retried parallel file SHA-256 mismatch")
+	}
+
+	// 3. Final promotion must still succeed if all bytes commit while another concurrent
+	// writer is still in-flight and later exits early (e.g. aborted duplicate retry -> HTTP 206).
+	offerBody2, _ := json.Marshal(OfferRequest{
+		SenderName: "race-promote",
+		Files:      []FileItem{{RelPath: "promote-race.bin", Size: 10}},
+	})
+	resp2, err := srv.Client().Post(srv.URL+"/v1/offer", "application/json", bytes.NewReader(offerBody2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var or2 OfferResponse
+	if err := json.NewDecoder(resp2.Body).Decode(&or2); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+
+	// Start a slow chunk [0,5) that sends 1 byte then stalls until we release it as a short write.
+	pr, pw := io.Pipe()
+	slowStarted := make(chan struct{})
+	slowStatusCh := make(chan int, 1)
+	go func() {
+		u := srv.URL + "/v1/upload?token=" + or2.Token + "&path=promote-race.bin&offset=0&length=5&total=10&parallel=1"
+		r, err := srv.Client().Post(u, "application/octet-stream", pr)
+		if err != nil {
+			slowStatusCh <- -1
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		_ = r.Body.Close()
+		slowStatusCh <- r.StatusCode
+	}()
+	go func() {
+		_, _ = pw.Write([]byte("0"))
+		close(slowStarted)
+	}()
+	<-slowStarted
+	// Wait briefly so the server registers activeWriters == 1 inside handleParallelChunkUpload.
+	time.Sleep(30 * time.Millisecond)
+
+	// Commit both full chunks [0,5) and [5,10) while the slow writer is still active.
+	postRaceChunk := func(off, ln int, data string) int {
+		u := srv.URL + "/v1/upload?token=" + or2.Token + "&path=promote-race.bin&offset=" + string(rune('0'+off)) + "&length=" + string(rune('0'+ln)) + "&total=10&parallel=1"
+		r, err := srv.Client().Post(u, "application/octet-stream", strings.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		_ = r.Body.Close()
+		return r.StatusCode
+	}
+	if code := postRaceChunk(0, 5, "01234"); code != http.StatusOK {
+		t.Fatalf("expected 200 for chunk [0,5), got %d", code)
+	}
+	if code := postRaceChunk(5, 5, "56789"); code != http.StatusOK {
+		t.Fatalf("expected 200 for chunk [5,10), got %d", code)
+	}
+
+	// Now end the slow writer early (short write -> HTTP 206): it must promote the completed file!
+	_ = pw.Close()
+	if slowCode := <-slowStatusCh; slowCode != http.StatusPartialContent {
+		t.Fatalf("expected 206 from aborted duplicate writer, got %d", slowCode)
+	}
+	compResp2, err := srv.Client().Post(srv.URL+"/v1/complete?token="+or2.Token, "application/octet-stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = compResp2.Body.Close()
+
+	promotedData, err := os.ReadFile(filepath.Join(recvDir, "promote-race.bin"))
+	if err != nil {
+		t.Fatalf("expected promote-race.bin to be promoted when last writer exited, err=%v", err)
+	}
+	if string(promotedData) != "0123456789" {
+		t.Fatalf("unexpected promoted content %q", string(promotedData))
 	}
 }

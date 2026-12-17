@@ -17,19 +17,28 @@ import (
 )
 
 const (
-	defaultDebounce      = 2500 * time.Millisecond
-	defaultPollInterval  = 45 * time.Second
-	defaultSuppressAfter = 400 * time.Millisecond
-	minBackoff           = 2 * time.Second
-	maxBackoff           = 60 * time.Second
-	maxConsecutiveErrs   = 3
+	defaultDebounce           = 2500 * time.Millisecond
+	defaultPollInterval       = 45 * time.Second
+	defaultLANUpgradeInterval = 2 * time.Minute
+	defaultSuppressAfter      = 400 * time.Millisecond
+	minBackoff                = 2 * time.Second
+	maxBackoff                = 60 * time.Second
+	maxConsecutiveErrs        = 3
 )
 
+// ErrUpgradeToLAN is returned by DriveWatcher.Run when a non-LAN session detects
+// that the direct LAN sync server has become reachable so the supervisor can
+// immediately reopen the session over LAN without backoff.
+var ErrUpgradeToLAN = errors.New("lan sync direct path available")
+
 type Options struct {
-	SyncOpts     syncer.SyncOptions
-	Debounce     time.Duration
-	PollInterval time.Duration
-	OnEvent      func(msg string)
+	SyncOpts           syncer.SyncOptions
+	Debounce           time.Duration
+	PollInterval       time.Duration
+	LANUpgradeCheck    func(ctx context.Context) bool
+	LANUpgradeInterval time.Duration
+	LANUpgradeNotify   <-chan struct{}
+	OnEvent            func(msg string)
 }
 
 type DriveWatcher struct {
@@ -188,12 +197,36 @@ func (w *DriveWatcher) Run(ctx context.Context) error {
 	poll := time.NewTicker(w.opts.PollInterval)
 	defer poll.Stop()
 
+	var upgradeTicker *time.Ticker
+	var upgradeTickCh <-chan time.Time
+	var upgradeNotifyCh <-chan struct{}
+	if w.opts.LANUpgradeCheck != nil {
+		iv := w.opts.LANUpgradeInterval
+		if iv <= 0 {
+			iv = defaultLANUpgradeInterval
+		}
+		upgradeTicker = time.NewTicker(iv)
+		defer upgradeTicker.Stop()
+		upgradeTickCh = upgradeTicker.C
+		upgradeNotifyCh = w.opts.LANUpgradeNotify
+	}
+
 	backoff := minBackoff
 	consecutiveErrs := 0
 	for {
 		select {
 		case <-runCtx.Done():
 			return ctx.Err()
+		case <-upgradeTickCh:
+			if w.opts.LANUpgradeCheck(runCtx) {
+				w.log("检测到局域网直连可用，正在切换至局域网通道…")
+				return ErrUpgradeToLAN
+			}
+		case <-upgradeNotifyCh:
+			if w.opts.LANUpgradeCheck(runCtx) {
+				w.log("网络切换后检测到局域网直连可用，正在切换至局域网通道…")
+				return ErrUpgradeToLAN
+			}
 		case <-poll.C:
 			signalSync()
 		case <-trigger:

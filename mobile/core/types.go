@@ -131,11 +131,14 @@ type PeerDTO struct {
 
 // SendTarget specifies one recipient in a single or multi-target send operation.
 type SendTarget struct {
-	Name        string `json:"name"`
-	Addr        string `json:"addr"`
-	LANAddr     string `json:"lan_addr,omitempty"`
-	TailcatAddr string `json:"tailcat_addr,omitempty"`
-	PairToken   string `json:"pair_token,omitempty"`
+	Name        string          `json:"name"`
+	NodeKey     string          `json:"node_key,omitempty"`
+	Addr        string          `json:"addr"`
+	LANAddr     string          `json:"lan_addr,omitempty"`
+	TailcatAddr string          `json:"tailcat_addr,omitempty"`
+	PairToken   string          `json:"pair_token,omitempty"`
+	RouteKind   string          `json:"route_kind,omitempty"`
+	DERPNodes   []drop.DERPNode `json:"derp_nodes,omitempty"`
 }
 
 // SendFileItem specifies either a filesystem path/directory OR a detached POSIX
@@ -157,6 +160,7 @@ type SendFilesRequest struct {
 // TargetResult reports per-recipient send outcome.
 type TargetResult struct {
 	Name        string `json:"name"`
+	NodeKey     string `json:"node_key,omitempty"`
 	Addr        string `json:"addr"`
 	OK          bool   `json:"ok"`
 	Unpaired    bool   `json:"unpaired,omitempty"`
@@ -172,10 +176,12 @@ type TargetResult struct {
 type PairedPeerDTO struct {
 	Key         string          `json:"key"`
 	Name        string          `json:"name"`
+	NodeKey     string          `json:"node_key,omitempty"`
 	Addr        string          `json:"addr"`
 	LANAddr     string          `json:"lan_addr,omitempty"`
 	TailcatAddr string          `json:"tailcat_addr,omitempty"`
 	PairToken   string          `json:"pair_token,omitempty"`
+	RouteKind   string          `json:"route_kind,omitempty"`
 	DERPNodes   []drop.DERPNode `json:"derp_nodes,omitempty"`
 }
 
@@ -187,6 +193,7 @@ type VerifyPeerResult struct {
 	ConnSummary string          `json:"conn_summary,omitempty"`
 	LatencyMs   int64           `json:"latency_ms"`
 	Name        string          `json:"name,omitempty"`
+	NodeKey     string          `json:"node_key,omitempty"`
 	LANAddr     string          `json:"lan_addr,omitempty"`
 	TailcatAddr string          `json:"tailcat_addr,omitempty"`
 	DERPNodes   []drop.DERPNode `json:"derp_nodes,omitempty"`
