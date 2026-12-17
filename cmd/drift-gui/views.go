@@ -17,12 +17,13 @@ import (
 func (a *driftApp) view() {
 	a.uiCtx = ui.Current()
 
-	// Keyboard shortcuts: Cmd+1..5 switch pages, Cmd+N new project, Cmd+, settings.
+	// Keyboard shortcuts: Cmd+1..6 switch pages, Cmd+N new project.
 	ui.Shortcut(ui.Cmd, ui.Key1, func() { a.activePage.Set(pageOverview) })
 	ui.Shortcut(ui.Cmd, ui.Key2, func() { a.activePage.Set(pageProjects) })
 	ui.Shortcut(ui.Cmd, ui.Key3, func() { a.activePage.Set(pageDrop) })
-	ui.Shortcut(ui.Cmd, ui.Key4, func() { a.activePage.Set(pageLogs) })
-	ui.Shortcut(ui.Cmd, ui.Key5, func() { a.activePage.Set(pageSettings) })
+	ui.Shortcut(ui.Cmd, ui.Key4, func() { a.activePage.Set(pageBackups) })
+	ui.Shortcut(ui.Cmd, ui.Key5, func() { a.activePage.Set(pageLogs) })
+	ui.Shortcut(ui.Cmd, ui.Key6, func() { a.activePage.Set(pageSettings) })
 	ui.Shortcut(ui.Cmd, ui.KeyN, func() {
 		a.activePage.Set(pageProjects)
 		a.openAddProject()
@@ -82,6 +83,8 @@ func (a *driftApp) view() {
 						a.projectsPage()
 					case pageDrop:
 						a.dropPage()
+					case pageBackups:
+						a.backupsPage()
 					case pageLogs:
 						a.logsPage()
 					case pageSettings:
@@ -96,6 +99,8 @@ func (a *driftApp) view() {
 	})
 
 	a.projectModal()
+	a.backupModal()
+	a.backupVersionsModal()
 	a.savedPeerModal()
 	a.dropQRModal()
 	a.confirmDialogs()
@@ -123,6 +128,12 @@ func (a *driftApp) sidebar() {
 			dropItem := ui.SidebarItem(pageDrop, iconDrop, "极速快传")
 			dropItem.Children(func() {
 				ui.Badge(func() string { return fmt.Sprintf("%d", len(a.unifiedDropPeers())) })
+			})
+			backupItem := ui.SidebarItem(pageBackups, iconBackup, "增量备份")
+			backupItem.Children(func() {
+				ui.Badge(func() string {
+					return fmt.Sprintf("%d", len(a.backups.Get())+len(a.incomingBackups.Get()))
+				})
 			})
 			ui.SidebarItem(pageLogs, iconLogs, "活动日志")
 			ui.SidebarItem(pageSettings, iconSettings, "偏好设置")
@@ -195,35 +206,33 @@ func (a *driftApp) overviewPage() {
 		ui.Column().Style(statCard).Children(func() {
 			ui.Text("同步项目").Style(statLabel)
 			ui.Text(func() string { return fmt.Sprintf("%d", len(a.projects.Get())) }).Style(statNumber)
-			ui.Text(func() string { return fmt.Sprintf("含 %d 个自动同步盘", a.driveProjectCount()) }).Style(mutedText)
-		})
-		ui.Column().Style(statCard).Children(func() {
-			ui.Text("自动同步盘").Style(statLabel)
-			ui.Text(func() string {
-				if a.daemonRunning.Get() {
-					return "运行中"
-				}
-				if a.driveProjectCount() == 0 {
-					return "未配置"
-				}
-				return "已暂停"
-			}).Style(statNumber)
 			ui.Text(func() string {
 				total := a.driveProjectCount()
-				active := a.activeDriveCount()
 				if total == 0 {
-					return "新建同步盘后自动运行"
+					return "含 0 个自动同步盘"
 				}
-				return fmt.Sprintf("活跃 %d / 共 %d 个项目", active, total)
+				if a.daemonRunning.Get() {
+					return fmt.Sprintf("同步盘活跃 %d / %d", a.activeDriveCount(), total)
+				}
+				return fmt.Sprintf("含 %d 个同步盘（已暂停）", total)
 			}).Style(mutedText)
 		})
 		ui.Column().Style(statCard).Children(func() {
-			ui.Text("快传设备").Style(statLabel)
+			ui.Text("增量备份").Style(statLabel)
+			ui.Text(func() string {
+				return fmt.Sprintf("%d", len(a.backups.Get())+len(a.incomingBackups.Get()))
+			}).Style(statNumber)
+			ui.Text(func() string {
+				return fmt.Sprintf("我发起 %d · 收到 %d", len(a.backups.Get()), len(a.incomingBackups.Get()))
+			}).Style(mutedText)
+		})
+		ui.Column().Style(statCard).Children(func() {
+			ui.Text("在线设备").Style(statLabel)
 			ui.Text(func() string { return fmt.Sprintf("%d", len(a.unifiedDropPeers())) }).Style(statNumber)
 			ui.Text(func() string { return fmt.Sprintf("在线 %d 台 · 按需刷新", a.onlineDropPeerCount()) }).Style(mutedText)
 		})
 		ui.Column().Style(statCard).Children(func() {
-			ui.Text("快传接收").Style(statLabel)
+			ui.Text("接收服务").Style(statLabel)
 			ui.Text(func() string {
 				if a.dropServerOn.Get() || a.dropTailcatOn.Get() {
 					return "在线"
@@ -237,15 +246,23 @@ func (a *driftApp) overviewPage() {
 				if a.dropTailcatOn.Get() {
 					return "跨网 Tailcat P2P"
 				}
-				return fmt.Sprintf("端口 :%d", a.activeDropPort.Get())
+				if a.dropServerOn.Get() {
+					return fmt.Sprintf("局域网 :%d", a.activeDropPort.Get())
+				}
+				return "供快传与增量备份共用"
 			}).Style(mutedText)
 		})
 	})
 
 	ui.Box().Style(twoCol).Children(func() {
 		ui.Column().Style(cardStyle).Children(func() {
-			ui.Text("快捷操作").Style(cardTitleStyle)
-			ui.Text("一键管理后台同步服务与文件快传入口").Style(mutedText)
+			ui.Row().Style(headerRow).Children(func() {
+				ui.Column().Style(growCol).Children(func() {
+					ui.Text("快捷操作").Style(cardTitleStyle)
+					ui.Text("一键管理同步盘、快传与增量备份接收服务").Style(mutedText)
+				})
+				ui.Switch(a.dropUnifiedOn, "开启接收")
+			})
 			ui.Row().Style(hRowWrap).Children(func() {
 				ui.PrimaryButton(func() string {
 					if a.daemonRunning.Get() {
@@ -253,15 +270,11 @@ func (a *driftApp) overviewPage() {
 					}
 					return "启动自动同步盘"
 				}).OnClick(a.toggleDriveDaemon)
-				ui.Button(func() string {
-					if a.dropServerOn.Get() {
-						return "关闭快传接收"
-					}
-					return "开启快传接收"
-				}).OnClick(a.toggleDropServer)
-				ui.Button("去发送文件").OnClick(func() { a.activePage.Set(pageDrop) })
-				ui.Button("打开接收目录").OnClick(func() {
-					a.openFolder(a.activeReceiveDir.Peek(), true)
+				ui.Button("极速快传").OnClick(func() { a.activePage.Set(pageDrop) })
+				ui.Button("增量备份").OnClick(func() { a.activePage.Set(pageBackups) })
+				ui.Button("+ 新建备份").OnClick(func() {
+					a.activePage.Set(pageBackups)
+					a.openAddBackup()
 				})
 			})
 		})
@@ -1108,6 +1121,21 @@ func (a *driftApp) settingsPage() {
 	})
 
 	ui.Column().Style(cardStyle).Children(func() {
+		ui.Text("增量备份默认存储位置").Style(sectionTitle)
+		formFieldRow("默认备份目录", func() {
+			ui.TextInput(a.setBackupDir).Placeholder("留空默认存放于 <快传接收目录>/Backups").Style(growFlex)
+			ui.Button("选择…").OnClick(func() {
+				a.openFileDialog(
+					mygo.OpenDialogOptions{Title: "选择本机增量备份默认存储目录", Directory: true},
+					func(paths []string) { a.setBackupDir.Set(paths[0]) },
+					func(err error) { a.toastError("目录选择失败: " + err.Error()) },
+				)
+			})
+		})
+		ui.Text("已配对设备发来的增量备份自动接收，也可在「增量备份 → 收到的」中为单个任务单独指定存储目录。").Style(mutedText)
+	})
+
+	ui.Column().Style(cardStyle).Children(func() {
 		ui.Row().Style(headerRow).Children(func() {
 			ui.Column().Style(growCol).Children(func() {
 				ui.Text("自定义中继服务器 (DERP)").Style(sectionTitle)
@@ -1447,6 +1475,27 @@ func (a *driftApp) confirmDialogs() {
 					a.runSyncByName(name, "pull", true)
 				})
 			})
+		})
+	})
+
+	ui.AlertDialog(
+		a.backupDeleteConfirmOpen,
+		func() string { return fmt.Sprintf("移除备份任务「%s」？", a.pendingDeleteBackupName.Get()) },
+		"仅从 Drift 配置中移除该备份任务，不会删除本地源文件或远端已备份的数据。",
+		ui.AlertButton{Label: "取消"},
+		ui.AlertButton{Label: "确认移除", Destructive: true, OnClick: a.confirmDeleteBackup},
+	)
+
+	ui.Dialog(a.incomingDelOpen, func(panel ui.Element) {
+		panel.Style(modalPanel)
+		ui.Text(func() string {
+			return fmt.Sprintf("管理删除接收备份 — 「%s」", a.pendingDeleteIncBackup.Get())
+		}).Style(modalTitle)
+		ui.Text("你可以仅从列表中隐藏该接收记录（保留磁盘文件），或彻底删除该任务的本地备份目录与历史版本。").Style(bodyText)
+		ui.Row().Style(modalActions).Children(func() {
+			ui.Button("取消").OnClick(func() { a.incomingDelOpen.Set(false) })
+			ui.Button("仅移除记录（保留文件）").OnClick(func() { a.confirmDeleteIncomingBackup(false) })
+			ui.PrimaryButton("删除记录与本地文件").Style(dangerBtn).OnClick(func() { a.confirmDeleteIncomingBackup(true) })
 		})
 	})
 

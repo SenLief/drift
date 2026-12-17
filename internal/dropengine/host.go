@@ -52,15 +52,16 @@ type TailcatConfig struct {
 
 // HostCallbacks connects Host events back to desktop GUI or mobile platform layers.
 type HostCallbacks struct {
-	OnOffer        func(drop.OfferRequest) bool
-	OnProgress     func(drop.TransferProgress)
-	OnReceived     func(savedPath string)
-	OnTextReceived func(senderName, text string)
-	OnPairRequest  func(drop.PairRequest) drop.PairResponse
-	OnPairCheck    func(drop.PairCheckRequest) drop.PairCheckResponse
-	OnStateChanged func(HostState)
-	OnLog          func(level, source, msg string)
-	OnReceiverStop func()
+	OnOffer          func(drop.OfferRequest) bool
+	OnBackupReceived func(drop.BackupReceiveEvent)
+	OnProgress       func(drop.TransferProgress)
+	OnReceived       func(savedPath string)
+	OnTextReceived   func(senderName, text string)
+	OnPairRequest    func(drop.PairRequest) drop.PairResponse
+	OnPairCheck      func(drop.PairCheckRequest) drop.PairCheckResponse
+	OnStateChanged   func(HostState)
+	OnLog            func(level, source, msg string)
+	OnReceiverStop   func()
 }
 
 // Host owns the shared *drop.Receiver plus the LAN HTTP and Tailcat P2P listeners,
@@ -71,7 +72,8 @@ type Host struct {
 
 	mu sync.Mutex
 
-	receiver *drop.Receiver
+	receiver  *drop.Receiver
+	backupDir string
 
 	lanLn         net.Listener
 	lanPort       int
@@ -149,14 +151,29 @@ func (h *Host) IsTailcatRunning() bool {
 	return h.tcSrv != nil || h.tcCancel != nil || h.tcBusy
 }
 
+// SetBackupDir updates the backup storage directory on the host and its active Receiver.
+func (h *Host) SetBackupDir(backupDir string) {
+	h.mu.Lock()
+	h.backupDir = strings.TrimSpace(backupDir)
+	rec := h.receiver
+	dir := h.backupDir
+	h.mu.Unlock()
+	if rec != nil {
+		rec.SetBackupDir(dir)
+	}
+}
+
 func (h *Host) ensureReceiverLocked(recvDir string) (*drop.Receiver, error) {
 	if err := os.MkdirAll(recvDir, 0o755); err != nil {
 		return nil, err
 	}
 	if h.receiver != nil {
+		h.receiver.SetBackupDir(h.backupDir)
 		return h.receiver, nil
 	}
 	rec := drop.NewReceiver(recvDir, h.cb.OnOffer)
+	rec.SetBackupDir(h.backupDir)
+	rec.OnBackupReceived = h.cb.OnBackupReceived
 	rec.OnProgress = h.cb.OnProgress
 	rec.OnReceived = h.cb.OnReceived
 	rec.OnTextReceived = h.cb.OnTextReceived

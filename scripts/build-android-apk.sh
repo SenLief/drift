@@ -13,6 +13,9 @@ if [ -z "${JAVA_HOME:-}" ]; then
   fi
 fi
 
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+
 VERSION_TAG="$("$ROOT_DIR/scripts/version.sh" tag)"
 VERSION_PLAIN="$("$ROOT_DIR/scripts/version.sh" plain)"
 export DRIFT_VERSION="$VERSION_TAG"
@@ -23,11 +26,11 @@ fi
 
 cd "$ROOT_DIR/mobile/android"
 if [ "$BUILD_TYPE" = "debug" ]; then
-  ./gradlew assembleDebug -PdriftVersion="$VERSION_PLAIN"
+  bash ./gradlew assembleDebug -PdriftVersion="$VERSION_PLAIN"
   SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
   OUT_APK="$ROOT_DIR/dist/mobile/DriftDrop-android-arm64-debug.apk"
 else
-  ./gradlew assembleRelease -PdriftVersion="$VERSION_PLAIN"
+  bash ./gradlew assembleRelease -PdriftVersion="$VERSION_PLAIN"
   SRC_APK="app/build/outputs/apk/release/app-release.apk"
   OUT_APK="$ROOT_DIR/dist/mobile/DriftDrop-android-arm64.apk"
 fi

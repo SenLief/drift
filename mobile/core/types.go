@@ -24,6 +24,7 @@ func NormalizeAddr(raw string) string {
 type EventListener interface {
 	OnReceiverStateChanged(stateJSON string)
 	OnOfferReceived(offerID string, offerJSON string)
+	OnBackupReceived(eventJSON string)
 	OnTransferProgress(progressJSON string)
 	OnFileReceived(eventJSON string)
 	OnTextReceived(eventJSON string)
@@ -38,6 +39,7 @@ type EventListener interface {
 type EngineConfig struct {
 	DataDir            string          `json:"data_dir"`
 	ReceiveDir         string          `json:"receive_dir"`
+	BackupDir          string          `json:"backup_dir,omitempty"`
 	DeviceName         string          `json:"device_name"`
 	Port               int             `json:"port,omitempty"`
 	MulticastAddr      string          `json:"multicast_addr,omitempty"`
@@ -76,7 +78,7 @@ type OfferFileItem struct {
 	Size    int64  `json:"size"`
 }
 
-// OfferEvent is delivered to EventListener.OnOfferReceived when AutoAccept is false.
+// OfferEvent is delivered to EventListener.OnOfferReceived when interactive confirmation is needed.
 type OfferEvent struct {
 	OfferID    string          `json:"offer_id"`
 	Kind       string          `json:"kind"` // "file" or "text"
@@ -92,6 +94,7 @@ type ProgressEvent struct {
 	TaskID     string  `json:"task_id,omitempty"`
 	Direction  string  `json:"direction"` // "send" or "receive"
 	PeerName   string  `json:"peer_name"`
+	BackupTask string  `json:"backup_task,omitempty"`
 	FileName   string  `json:"file_name"`
 	FileIndex  int     `json:"file_index"`
 	FileCount  int     `json:"file_count"`
@@ -145,31 +148,40 @@ type SendTarget struct {
 // file descriptor (e.g. Android ContentResolver.openFileDescriptor().detachFd()).
 // When FD is non-nil and >= 0, Go takes ownership of FD and closes it once the send completes.
 type SendFileItem struct {
-	Path    string `json:"path,omitempty"`
-	FD      *int   `json:"fd,omitempty"`
-	RelPath string `json:"rel_path,omitempty"`
-	Size    int64  `json:"size,omitempty"`
+	Path        string `json:"path,omitempty"`
+	FD          *int   `json:"fd,omitempty"`
+	RelPath     string `json:"rel_path,omitempty"`
+	Size        int64  `json:"size,omitempty"`
+	ModTimeSec  int64  `json:"mod_time_sec,omitempty"`
+	ForceUpload bool   `json:"force_upload,omitempty"`
 }
 
 // SendFilesRequest is the JSON payload passed to Engine.StartSendFiles.
+// When BackupTask is non-empty, the transfer runs in one-way incremental backup mode.
 type SendFilesRequest struct {
-	Targets []SendTarget   `json:"targets"`
-	Items   []SendFileItem `json:"items"`
+	Targets      []SendTarget   `json:"targets"`
+	Items        []SendFileItem `json:"items"`
+	BackupTask   string         `json:"backup_task,omitempty"`
+	ConflictMode string         `json:"conflict_mode,omitempty"` // keep_versions | overwrite | skip
+	MaxVersions  int            `json:"max_versions,omitempty"`
+	SkipSameSize bool           `json:"skip_same_size,omitempty"`
 }
 
 // TargetResult reports per-recipient send outcome.
 type TargetResult struct {
-	Name        string `json:"name"`
-	NodeKey     string `json:"node_key,omitempty"`
-	Addr        string `json:"addr"`
-	OK          bool   `json:"ok"`
-	Unpaired    bool   `json:"unpaired,omitempty"`
-	RouteKind   string `json:"route_kind,omitempty"`
-	ConnSummary string `json:"conn_summary,omitempty"`
-	LatencyMs   int64  `json:"latency_ms,omitempty"`
-	LANAddr     string `json:"lan_addr,omitempty"`
-	TailcatAddr string `json:"tailcat_addr,omitempty"`
-	Error       string `json:"error,omitempty"`
+	Name          string   `json:"name"`
+	NodeKey       string   `json:"node_key,omitempty"`
+	Addr          string   `json:"addr"`
+	OK            bool     `json:"ok"`
+	Unpaired      bool     `json:"unpaired,omitempty"`
+	RouteKind     string   `json:"route_kind,omitempty"`
+	ConnSummary   string   `json:"conn_summary,omitempty"`
+	LatencyMs     int64    `json:"latency_ms,omitempty"`
+	LANAddr       string   `json:"lan_addr,omitempty"`
+	TailcatAddr   string   `json:"tailcat_addr,omitempty"`
+	UploadedPaths []string `json:"uploaded_paths,omitempty"`
+	SkippedPaths  []string `json:"skipped_paths,omitempty"`
+	Error         string   `json:"error,omitempty"`
 }
 
 // PairedPeerDTO represents one unified saved device (LAN fast-path + Tailcat primary + mutual PairToken).

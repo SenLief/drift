@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -26,6 +27,7 @@ type testListener struct {
 	mu           sync.Mutex
 	states       []ReceiverState
 	offers       chan OfferEvent
+	backups      chan drop.BackupReceiveEvent
 	files        chan FileReceivedEvent
 	texts        chan TextReceivedEvent
 	sendDone     chan SendFinishedEvent
@@ -40,6 +42,7 @@ type testListener struct {
 func newTestListener() *testListener {
 	return &testListener{
 		offers:   make(chan OfferEvent, 8),
+		backups:  make(chan drop.BackupReceiveEvent, 8),
 		files:    make(chan FileReceivedEvent, 8),
 		texts:    make(chan TextReceivedEvent, 8),
 		sendDone: make(chan SendFinishedEvent, 8),
@@ -56,6 +59,13 @@ func (l *testListener) OnReceiverStateChanged(stateJSON string) {
 		l.mu.Lock()
 		l.states = append(l.states, st)
 		l.mu.Unlock()
+	}
+}
+
+func (l *testListener) OnBackupReceived(eventJSON string) {
+	var ev drop.BackupReceiveEvent
+	if err := json.Unmarshal([]byte(eventJSON), &ev); err == nil {
+		l.backups <- ev
 	}
 }
 
@@ -702,6 +712,252 @@ func TestForegroundLANDiscoveryLifecycleAndWiFiIfIndex(t *testing.T) {
 	_ = eng.UpdateNetworkState(`{"wifi_ipv4":"192.168.50.10","interfaces":[{"name":"wlan0","index":17,"is_up":true,"multicast":true,"addrs":["192.168.50.10/24"]}]}`)
 	eng.StopLANDiscovery()
 	eng.StopLANDiscovery()
+}
+
+func TestMobileCoreIncrementalBackupSkipVersionsAndPrune(t *testing.T) {
+	tmp := t.TempDir()
+	backupDir := filepath.Join(tmp, "host-backups")
+
+	const pairTok = "mobile-backup-tok"
+	rec := drop.NewReceiver(filepath.Join(tmp, "host-recv"), nil)
+	rec.SetBackupDir(backupDir)
+	rec.OnPairCheck = func(req drop.PairCheckRequest) drop.PairCheckResponse {
+		return drop.PairCheckResponse{Valid: req.PairToken == pairTok, DeviceName: "BackupNAS"}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = rec.Serve(ln) }()
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = rec.Shutdown(shutCtx)
+		cancel()
+		_ = ln.Close()
+	}()
+	baseURL := "http://" + ln.Addr().String()
+
+	list := newTestListener()
+	eng := mustNewEngine(t, EngineConfig{
+		DataDir:    filepath.Join(tmp, "eng-data"),
+		ReceiveDir: filepath.Join(tmp, "eng-recv"),
+		DeviceName: "Pixel9",
+	}, list)
+
+	photo1 := filepath.Join(tmp, "IMG_001.jpg")
+	if err := os.WriteFile(photo1, []byte("photo-bytes-v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t1 := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC).Unix()
+	target := SendTarget{Name: "BackupNAS", Addr: baseURL, LANAddr: baseURL, PairToken: pairTok}
+
+	runBatch := func(content string, mtime int64, conflictMode string) SendFinishedEvent {
+		if err := os.WriteFile(photo1, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(photo1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dupFD, err := syscall.Dup(int(f.Fd()))
+		_ = f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := SendFilesRequest{
+			Targets:      []SendTarget{target},
+			BackupTask:   "Pixel9-Photos",
+			ConflictMode: conflictMode,
+			MaxVersions:  5,
+			SkipSameSize: conflictMode == drop.ConflictSkip,
+			Items: []SendFileItem{{
+				FD:         &dupFD,
+				RelPath:    "Camera/2026/12/IMG_001.jpg",
+				Size:       int64(len(content)),
+				ModTimeSec: mtime,
+			}},
+		}
+		b, _ := json.Marshal(req)
+		if _, err := eng.StartSendFiles(string(b)); err != nil {
+			t.Fatalf("StartSendFiles backup failed: %v", err)
+		}
+		select {
+		case ev := <-list.sendDone:
+			return ev
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for backup finish")
+			return SendFinishedEvent{}
+		}
+	}
+
+	// 1. Initial upload
+	ev1 := runBatch("photo-bytes-v1", t1, drop.ConflictSkip)
+	if len(ev1.Results) != 1 || !ev1.Results[0].OK || len(ev1.Results[0].UploadedPaths) != 1 {
+		t.Fatalf("expected 1 uploaded path, got %+v", ev1)
+	}
+
+	// 2. Same size under skip mode -> remote skips via SkipPaths
+	ev2 := runBatch("photo-bytes-v1", t1+3600, drop.ConflictSkip)
+	if len(ev2.Results) != 1 || !ev2.Results[0].OK || len(ev2.Results[0].SkippedPaths) != 1 || len(ev2.Results[0].UploadedPaths) != 0 {
+		t.Fatalf("expected remote skip on duplicate photo, got %+v", ev2)
+	}
+
+	// 3. Modified content (different size) -> archives old copy into .drift-versions
+	ev3 := runBatch("photo-bytes-v2-edited", t1+7200, drop.ConflictKeepVersions)
+	if len(ev3.Results) != 1 || !ev3.Results[0].OK || len(ev3.Results[0].UploadedPaths) != 1 {
+		t.Fatalf("expected modified photo uploaded, got %+v", ev3)
+	}
+
+	// 4. ListBackupVersions & PruneBackupVersions via Engine JSON API
+	targetJSON, _ := json.Marshal(target)
+	verJSON, err := eng.ListBackupVersions(string(targetJSON), "Pixel9-Photos")
+	if err != nil {
+		t.Fatalf("ListBackupVersions failed: %v", err)
+	}
+	var vers drop.BackupVersionsResponse
+	if err := json.Unmarshal([]byte(verJSON), &vers); err != nil || vers.Count != 1 {
+		t.Fatalf("expected 1 archived version, got %q err=%v", verJSON, err)
+	}
+
+	pruneReq, _ := json.Marshal(drop.BackupPruneRequest{Task: "Pixel9-Photos", All: true})
+	pruneJSON, err := eng.PruneBackupVersions(string(targetJSON), string(pruneReq))
+	if err != nil {
+		t.Fatalf("PruneBackupVersions failed: %v", err)
+	}
+	var pruned drop.BackupPruneResponse
+	if err := json.Unmarshal([]byte(pruneJSON), &pruned); err != nil || pruned.Deleted != 1 {
+		t.Fatalf("expected 1 pruned version, got %q err=%v", pruneJSON, err)
+	}
+}
+
+func TestEngineIncomingBackupAutoAcceptCustomDirAndLocalManagement(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("alloc free port: %v", err)
+	}
+	freePort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	tmp := t.TempDir()
+	list := newTestListener()
+	cfgJSON, _ := json.Marshal(EngineConfig{
+		DataDir:        filepath.Join(tmp, "data"),
+		ReceiveDir:     filepath.Join(tmp, "recv"),
+		BackupDir:      filepath.Join(tmp, "backups"),
+		DeviceName:     "AndroidReceiver",
+		Port:           freePort,
+		OfferTimeoutMs: 5000,
+	})
+	eng, err := NewEngine(string(cfgJSON), list)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	defer eng.Shutdown()
+
+	if err := eng.StartLANReceiver(); err != nil {
+		t.Fatalf("StartLANReceiver failed: %v", err)
+	}
+	const pairTok = "pair-token-backup-test"
+	peersJSON, _ := json.Marshal([]PairedPeerDTO{{
+		Key:       "mac-sender",
+		Name:      "MacSender",
+		Addr:      "http://127.0.0.1:9999",
+		PairToken: pairTok,
+	}})
+	if err := eng.SetTrustedPeers(string(peersJSON)); err != nil {
+		t.Fatalf("SetTrustedPeers failed: %v", err)
+	}
+	var st ReceiverState
+	_ = json.Unmarshal([]byte(eng.GetReceiverState()), &st)
+	if st.LANURL == "" {
+		t.Fatal("expected LANURL to be populated")
+	}
+	baseURL := "http://127.0.0.1:" + itoa(st.LANPort)
+
+	// 1. Authenticated backup auto-accepts immediately without prompting OnOfferReceived or Quick Drop OnFileReceived.
+	if err := drop.SendWithOptions(context.Background(), drop.SendOptions{
+		BaseURL:      baseURL,
+		SenderName:   "MacSender",
+		PairToken:    pairTok,
+		BackupTask:   "mac-docs",
+		ConflictMode: drop.ConflictKeepVersions,
+		Sources: []drop.SendSource{{
+			RelPath:    "notes/doc.txt",
+			Size:       6,
+			ModTimeSec: time.Now().Add(-time.Hour).Unix(),
+			Open: func(offset int64) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader("v1-doc"[offset:])), nil
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("first auto-accepted backup send failed: %v", err)
+	}
+	select {
+	case ev := <-list.backups:
+		if ev.Task != "mac-docs" || ev.ReceivedCount != 1 {
+			t.Fatalf("unexpected backup received event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected OnBackupReceived callback")
+	}
+	select {
+	case o := <-list.offers:
+		t.Fatalf("authenticated backup must auto-accept without prompting offer, got %+v", o)
+	default:
+	}
+	select {
+	case fe := <-list.files:
+		t.Fatalf("backup must not emit Quick Drop OnFileReceived, got %+v", fe)
+	default:
+	}
+
+	// 2. Relocate incoming backup to a custom directory and send second version directly there.
+	customDir := filepath.Join(tmp, "custom-target", "mac-docs")
+	if _, err := eng.SetLocalBackupDir("mac-docs", customDir, true); err != nil {
+		t.Fatalf("SetLocalBackupDir failed: %v", err)
+	}
+	if err := drop.SendWithOptions(context.Background(), drop.SendOptions{
+		BaseURL:      baseURL,
+		SenderName:   "MacSender",
+		PairToken:    pairTok,
+		BackupTask:   "mac-docs",
+		ConflictMode: drop.ConflictKeepVersions,
+		Sources: []drop.SendSource{{
+			RelPath:    "notes/doc.txt",
+			Size:       10,
+			ModTimeSec: time.Now().Unix(),
+			Open: func(offset int64) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader("v2-updated"[offset:])), nil
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("second backup into custom dir failed: %v", err)
+	}
+
+	// 3. Verify Engine local management JSON APIs resolve customDir and restore losslessly.
+	incJSON, err := eng.ListLocalIncomingBackups()
+	if err != nil {
+		t.Fatalf("ListLocalIncomingBackups failed: %v", err)
+	}
+	var inc []drop.LocalIncomingBackup
+	if err := json.Unmarshal([]byte(incJSON), &inc); err != nil || len(inc) != 1 || inc[0].LocalDir != customDir || !inc[0].IsCustomDir || inc[0].VersionCount != 1 {
+		t.Fatalf("unexpected incoming backups: %s err=%v", incJSON, err)
+	}
+	versJSON, err := eng.ListLocalBackupVersions("mac-docs")
+	if err != nil {
+		t.Fatalf("ListLocalBackupVersions failed: %v", err)
+	}
+	var vers drop.BackupVersionsResponse
+	if err := json.Unmarshal([]byte(versJSON), &vers); err != nil || vers.Count != 1 {
+		t.Fatalf("unexpected local versions: %s err=%v", versJSON, err)
+	}
+	if _, err := eng.RestoreLocalBackupVersion("mac-docs", vers.Versions[0].VersionPath); err != nil {
+		t.Fatalf("RestoreLocalBackupVersion failed: %v", err)
+	}
+	restored, err := os.ReadFile(filepath.Join(customDir, "notes", "doc.txt"))
+	if err != nil || string(restored) != "v1-doc" {
+		t.Fatalf("expected restored v1-doc in customDir, got %q err=%v", string(restored), err)
+	}
 }
 
 func itoa(n int) string {

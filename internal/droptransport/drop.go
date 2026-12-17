@@ -867,6 +867,12 @@ type SendFilesOptions struct {
 	Pause           *drop.PauseController
 	OnProgress      func(drop.TransferProgress)
 	OnRouteResolved func(PeerCheckOutcome)
+	BackupTask      string
+	ConflictMode    string
+	MaxVersions     int
+	SkipSameSize    bool
+	OnSkipped       func(relPaths []string)
+	OnFileDone      func(relPath string)
 }
 
 // SendFiles sends files, folders, or custom sources with live progress and pause/resume support.
@@ -1005,15 +1011,21 @@ func SendFiles(ctx context.Context, opts SendFilesOptions) error {
 
 		var madeProgress atomic.Bool
 		err = drop.SendWithOptions(ctx, drop.SendOptions{
-			Client:      d.client,
-			BaseURL:     d.baseURL,
-			SenderName:  opts.DeviceName,
-			PeerName:    opts.PeerName,
-			PairToken:   opts.PairToken,
-			Paths:       opts.Paths,
-			Sources:     opts.Sources,
-			Concurrency: concurrency,
-			Pause:       opts.Pause,
+			Client:       d.client,
+			BaseURL:      d.baseURL,
+			SenderName:   opts.DeviceName,
+			PeerName:     opts.PeerName,
+			PairToken:    opts.PairToken,
+			Paths:        opts.Paths,
+			Sources:      opts.Sources,
+			Concurrency:  concurrency,
+			Pause:        opts.Pause,
+			BackupTask:   opts.BackupTask,
+			ConflictMode: opts.ConflictMode,
+			MaxVersions:  opts.MaxVersions,
+			SkipSameSize: opts.SkipSameSize,
+			OnSkipped:    opts.OnSkipped,
+			OnFileDone:   opts.OnFileDone,
 			OnProgress: func(p drop.TransferProgress) {
 				if p.BytesDone > 0 {
 					madeProgress.Store(true)
@@ -1036,4 +1048,68 @@ func SendFiles(ctx context.Context, opts SendFilesOptions) error {
 		_, err = attempt()
 	}
 	return err
+}
+
+// BackupControlOptions configures a Strategy B request to list or prune remote backup versions.
+type BackupControlOptions struct {
+	KeyFile         string
+	TargetURL       string
+	NodeKey         string
+	LANAddr         string
+	TailcatAddr     string
+	PairToken       string
+	DERPNodes       []drop.DERPNode
+	Self            SelfAnnounce
+	OnRouteResolved func(PeerCheckOutcome)
+}
+
+func runWithDropRoute[T any](ctx context.Context, opts BackupControlOptions, fn func(client *http.Client, baseURL string) (T, error)) (T, error) {
+	var zero T
+	route := PeerRoute{
+		NodeKey:     opts.NodeKey,
+		LANAddr:     strings.TrimSpace(opts.LANAddr),
+		TailcatAddr: NormalizeAddr(opts.TailcatAddr),
+		PairToken:   strings.TrimSpace(opts.PairToken),
+		DERPNodes:   opts.DERPNodes,
+	}
+	targetURL, _, resolved, err := resolveSendTarget(ctx, opts.KeyFile, opts.TargetURL, route, opts.Self, opts.OnRouteResolved)
+	if err != nil {
+		return zero, err
+	}
+
+	attempt := func() (T, bool, error) {
+		d, derr := dialDrop(ctx, opts.KeyFile, targetURL, 30*time.Second)
+		if derr != nil {
+			return zero, false, derr
+		}
+		defer d.cleanup()
+		if !resolved {
+			emitUnresolvedRoute(targetURL, d.connSummary, opts.OnRouteResolved)
+		}
+		res, ferr := fn(d.client, d.baseURL)
+		if ferr != nil && d.reused && ctx.Err() == nil && !errors.Is(ferr, drop.ErrUnpaired) {
+			d.invalidate()
+			return zero, true, ferr
+		}
+		return res, false, ferr
+	}
+	res, retry, err := attempt()
+	if err != nil && retry {
+		res, _, err = attempt()
+	}
+	return res, err
+}
+
+// ListBackupVersions queries archived versions of a backup task on a remote peer via Strategy B.
+func ListBackupVersions(ctx context.Context, opts BackupControlOptions, task string) (drop.BackupVersionsResponse, error) {
+	return runWithDropRoute(ctx, opts, func(client *http.Client, baseURL string) (drop.BackupVersionsResponse, error) {
+		return drop.ListBackupVersions(ctx, client, baseURL, opts.PairToken, task)
+	})
+}
+
+// PruneBackupVersions removes archived versions of a backup task on a remote peer via Strategy B.
+func PruneBackupVersions(ctx context.Context, opts BackupControlOptions, req drop.BackupPruneRequest) (drop.BackupPruneResponse, error) {
+	return runWithDropRoute(ctx, opts, func(client *http.Client, baseURL string) (drop.BackupPruneResponse, error) {
+		return drop.PruneBackupVersions(ctx, client, baseURL, opts.PairToken, req)
+	})
 }

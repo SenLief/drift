@@ -25,6 +25,7 @@ const (
 	pageOverview = "overview"
 	pageProjects = "projects"
 	pageDrop     = "drop"
+	pageBackups  = "backups"
 	pageLogs     = "logs"
 	pageSettings = "settings"
 
@@ -62,6 +63,22 @@ type projectStatus struct {
 	Message     string
 	IsError     bool
 	UpdatedAt   string
+}
+
+type backupRunState struct {
+	Busy        bool
+	Paused      bool
+	ConnSummary string
+	Message     string
+	IsError     bool
+	UpdatedAt   string
+	Prog        drop.TransferProgress
+	LastSummary *remote.BackupRunSummary
+}
+
+func backupCardKey(b config.BackupTaskConfig) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%d|%t|%s",
+		b.Name, b.LocalPath, b.Target, b.ConflictMode, b.MaxVersions, b.IgnoreGit, strings.Join(b.ExtraIgnores, ","))
 }
 
 type pendingDropItem struct {
@@ -202,6 +219,7 @@ type driftApp struct {
 	// Reactive active config values displayed across pages
 	activeDropPort   *ui.Signal[int]
 	activeReceiveDir *ui.Signal[string]
+	activeBackupDir  *ui.Signal[string]
 
 	// Projects & sync state
 	projects          *ui.Signal[[]config.ProjectConfig]
@@ -223,14 +241,45 @@ type driftApp struct {
 	remoteDiscoverErr *ui.Signal[string]
 
 	// Confirmation & conflict warning dialogs
-	deleteConfirmOpen  *ui.Signal[bool]
-	pendingDeleteName  *ui.Signal[string]
-	forceConfirmOpen   *ui.Signal[bool]
-	pendingForceName   *ui.Signal[string]
-	syncConflictOpen   *ui.Signal[bool]
-	syncConflictProj   *ui.Signal[string]
-	syncConflictAction *ui.Signal[string] // "push" or "pull"
-	syncConflictMsg    *ui.Signal[string]
+	deleteConfirmOpen       *ui.Signal[bool]
+	pendingDeleteName       *ui.Signal[string]
+	backupDeleteConfirmOpen *ui.Signal[bool]
+	pendingDeleteBackupName *ui.Signal[string]
+	forceConfirmOpen        *ui.Signal[bool]
+	pendingForceName        *ui.Signal[string]
+	syncConflictOpen        *ui.Signal[bool]
+	syncConflictProj        *ui.Signal[string]
+	syncConflictAction      *ui.Signal[string] // "push" or "pull"
+	syncConflictMsg         *ui.Signal[string]
+
+	// Standalone incremental backups state
+	backups                *ui.Signal[[]config.BackupTaskConfig]
+	incomingBackups        *ui.Signal[[]drop.LocalIncomingBackup]
+	backupViewTab          *ui.Signal[int] // 0: All, 1: Outgoing, 2: Incoming
+	backupRecvProg         *ui.Signal[drop.TransferProgress]
+	backupStates           *ui.Signal[map[string]backupRunState]
+	backupModalOpen        *ui.Signal[bool]
+	backupEditingName      string
+	bfName                 *ui.Signal[string]
+	bfLocalPath            *ui.Signal[string]
+	bfTarget               *ui.Signal[string]
+	bfConflictIdx          *ui.Signal[int] // 0: keep_versions, 1: overwrite, 2: skip
+	bfMaxVersions          *ui.Signal[string]
+	bfIgnoreGit            *ui.Signal[bool]
+	bfExtraIgnores         *ui.Signal[string]
+	bfError                *ui.Signal[string]
+	backupVersionsOpen     *ui.Signal[bool]
+	bvIsLocal              *ui.Signal[bool]
+	bvTaskName             *ui.Signal[string]
+	bvTarget               *ui.Signal[string]
+	bvLoading              *ui.Signal[bool]
+	bvError                *ui.Signal[string]
+	bvVersions             *ui.Signal[[]drop.BackupVersionEntry]
+	bvTotalBytes           *ui.Signal[int64]
+	bvKeepLast             *ui.Signal[string]
+	bvPruneBusy            *ui.Signal[bool]
+	incomingDelOpen        *ui.Signal[bool]
+	pendingDeleteIncBackup *ui.Signal[string]
 
 	// Drop workbench state
 	dropUnifiedOn    *ui.Signal[bool]
@@ -294,6 +343,7 @@ type driftApp struct {
 	setEnableTailcat      *ui.Signal[bool]
 	setDropPort           *ui.Signal[string]
 	setReceiveDir         *ui.Signal[string]
+	setBackupDir          *ui.Signal[string]
 	setAutoAccept         *ui.Signal[bool]
 	setUseCustomDERP      *ui.Signal[bool]
 	setDERPFallbackPublic *ui.Signal[bool]
@@ -330,6 +380,10 @@ type driftApp struct {
 	dropSendPause  *drop.PauseController
 	dropSendCancel context.CancelFunc
 
+	backupMu      sync.Mutex
+	backupCancels map[string]context.CancelFunc
+	backupPauses  map[string]*drop.PauseController
+
 	// Platform hooks (injectable for tests)
 	asyncDialogs       bool
 	openPath           func(string) error
@@ -338,7 +392,7 @@ type driftApp struct {
 	writeClipboard     func(string)
 	readClipboard      func() string
 	applyTheme         func(int)
-	confirmOffer       func(drop.OfferRequest) bool
+	confirmOffer func(drop.OfferRequest) bool
 	saveConfig         func(string, *config.Config) error
 	sendDropFn         func(context.Context, *config.Config, string, string, []string, *drop.PauseController, func(drop.TransferProgress)) error
 	sendDropTextFn     func(context.Context, *config.Config, string, string) error
@@ -347,6 +401,9 @@ type driftApp struct {
 	probePeerFn        func(context.Context, *config.Config, string) (bool, time.Duration)
 	verifyPeerFn       func(context.Context, string, droptransport.PeerRoute, droptransport.SelfAnnounce) droptransport.PeerCheckOutcome
 	discoverRemoteFn   func(context.Context, *config.Config) ([]remote.RemoteProjectInfo, error)
+	runBackupFn        func(context.Context, *config.Config, remote.BackupRunOptions) (remote.BackupRunSummary, error)
+	listBackupVersFn   func(context.Context, *config.Config, string, string) (drop.BackupVersionsResponse, droptransport.PeerCheckOutcome, error)
+	pruneBackupVersFn  func(context.Context, *config.Config, string, drop.BackupPruneRequest) (drop.BackupPruneResponse, droptransport.PeerCheckOutcome, error)
 	runOnMain          func(func())
 }
 
@@ -389,6 +446,7 @@ func newApp(cfg *config.Config, cfgPath string) *driftApp {
 
 		activeDropPort:   ui.NewSignal(cfg.Drop.Port),
 		activeReceiveDir: ui.NewSignal(cfg.Drop.ReceiveDir),
+		activeBackupDir:  ui.NewSignal(cfg.Drop.BackupDir),
 
 		projects:          ui.NewSignalFunc(append([]config.ProjectConfig(nil), cfg.Projects...), nil),
 		projStates:        ui.NewSignalFunc(map[string]projectStatus{}, nil),
@@ -407,14 +465,43 @@ func newApp(cfg *config.Config, cfgPath string) *driftApp {
 		remoteDiscovering: ui.NewSignal(false),
 		remoteDiscoverErr: ui.NewSignal(""),
 
-		deleteConfirmOpen:  ui.NewSignal(false),
-		pendingDeleteName:  ui.NewSignal(""),
-		forceConfirmOpen:   ui.NewSignal(false),
-		pendingForceName:   ui.NewSignal(""),
-		syncConflictOpen:   ui.NewSignal(false),
-		syncConflictProj:   ui.NewSignal(""),
-		syncConflictAction: ui.NewSignal(""),
-		syncConflictMsg:    ui.NewSignal(""),
+		deleteConfirmOpen:       ui.NewSignal(false),
+		pendingDeleteName:       ui.NewSignal(""),
+		backupDeleteConfirmOpen: ui.NewSignal(false),
+		pendingDeleteBackupName: ui.NewSignal(""),
+		forceConfirmOpen:        ui.NewSignal(false),
+		pendingForceName:        ui.NewSignal(""),
+		syncConflictOpen:        ui.NewSignal(false),
+		syncConflictProj:        ui.NewSignal(""),
+		syncConflictAction:      ui.NewSignal(""),
+		syncConflictMsg:         ui.NewSignal(""),
+
+		backups:                ui.NewSignalFunc(append([]config.BackupTaskConfig(nil), cfg.Backups...), nil),
+		incomingBackups:        ui.NewSignalFunc([]drop.LocalIncomingBackup{}, nil),
+		backupViewTab:          ui.NewSignal(0),
+		backupRecvProg:         ui.NewSignal(drop.TransferProgress{}),
+		backupStates:           ui.NewSignalFunc(map[string]backupRunState{}, nil),
+		backupModalOpen:        ui.NewSignal(false),
+		bfName:                 ui.NewSignal(""),
+		bfLocalPath:            ui.NewSignal(""),
+		bfTarget:               ui.NewSignal(""),
+		bfConflictIdx:          ui.NewSignal(0),
+		bfMaxVersions:          ui.NewSignal(strconv.Itoa(drop.DefaultBackupMaxVersions)),
+		bfIgnoreGit:            ui.NewSignal(true),
+		bfExtraIgnores:         ui.NewSignal(""),
+		bfError:                ui.NewSignal(""),
+		backupVersionsOpen:     ui.NewSignal(false),
+		bvIsLocal:              ui.NewSignal(false),
+		bvTaskName:             ui.NewSignal(""),
+		bvTarget:               ui.NewSignal(""),
+		bvLoading:              ui.NewSignal(false),
+		bvError:                ui.NewSignal(""),
+		bvVersions:             ui.NewSignalFunc([]drop.BackupVersionEntry{}, nil),
+		bvTotalBytes:           ui.NewSignal(int64(0)),
+		bvKeepLast:             ui.NewSignal(strconv.Itoa(drop.DefaultBackupMaxVersions)),
+		bvPruneBusy:            ui.NewSignal(false),
+		incomingDelOpen:        ui.NewSignal(false),
+		pendingDeleteIncBackup: ui.NewSignal(""),
 
 		dropUnifiedOn:   ui.NewSignal(false),
 		dropServerOn:    ui.NewSignal(false),
@@ -472,6 +559,7 @@ func newApp(cfg *config.Config, cfgPath string) *driftApp {
 		setEnableTailcat:      ui.NewSignal(cfg.Drop.EnableTailcat),
 		setDropPort:           ui.NewSignal(strconv.Itoa(cfg.Drop.Port)),
 		setReceiveDir:         ui.NewSignal(cfg.Drop.ReceiveDir),
+		setBackupDir:          ui.NewSignal(cfg.Drop.BackupDir),
 		setAutoAccept:         ui.NewSignal(cfg.Drop.AutoAccept),
 		setUseCustomDERP:      ui.NewSignal(cfg.Server.EffectiveUseCustomDERP()),
 		setDERPFallbackPublic: ui.NewSignal(cfg.Server.DERPFallbackPublic),
@@ -492,6 +580,8 @@ func newApp(cfg *config.Config, cfgPath string) *driftApp {
 		syncCancels:   make(map[string]context.CancelFunc),
 		syncPausedReq: make(map[string]bool),
 		driveWorkers:  make(map[string]*driveWorker),
+		backupCancels: make(map[string]context.CancelFunc),
+		backupPauses:  make(map[string]*drop.PauseController),
 		dropPairs:     dropengine.NewPairRegistry(),
 
 		asyncDialogs:       true,
@@ -509,15 +599,19 @@ func newApp(cfg *config.Config, cfgPath string) *driftApp {
 		probePeerFn:        remote.ProbeDropPeer,
 		verifyPeerFn:       droptransport.ResolveAndVerifyPeer,
 		discoverRemoteFn:   remote.DiscoverRemoteProjects,
+		runBackupFn:        remote.RunBackup,
+		listBackupVersFn:   remote.ListBackupVersions,
+		pruneBackupVersFn:  remote.PruneBackupVersions,
 		runOnMain:          func(fn func()) { fn() },
 	}
 	a.dropHost = dropengine.NewHost(bgCtx, dropengine.HostCallbacks{
-		OnOffer:        a.handleIncomingDropOffer,
-		OnProgress:     a.onDropRecvProgress,
-		OnReceived:     a.onDropFileReceived,
-		OnTextReceived: a.onDropTextReceived,
-		OnPairRequest:  a.handleDropPairRequest,
-		OnPairCheck:    a.handleDropPairCheck,
+		OnOffer:          a.handleIncomingDropOffer,
+		OnBackupReceived: a.onIncomingBackupReceived,
+		OnProgress:       a.onDropRecvProgress,
+		OnReceived:       a.onDropFileReceived,
+		OnTextReceived:   a.onDropTextReceived,
+		OnPairRequest:    a.handleDropPairRequest,
+		OnPairCheck:      a.handleDropPairCheck,
 		OnStateChanged: func(dropengine.HostState) {
 			a.runOnMain(func() {
 				a.applyDropHostState(a.dropHost.State())
@@ -531,10 +625,14 @@ func newApp(cfg *config.Config, cfgPath string) *driftApp {
 		OnReceiverStop: func() {
 			a.runOnMain(func() {
 				a.dropRecvProg.Set(drop.TransferProgress{})
+				a.backupRecvProg.Set(drop.TransferProgress{})
 			})
 		},
 	})
+	a.dropHost.SetBackupDir(cfg.Drop.BackupDir)
 	a.syncTrustedPairsFromSlice(cfg.Drop.SavedPeers)
+	a.seedBackupStatesFromCache()
+	a.refreshIncomingBackupsSync()
 	a.autoAcceptAtomic.Store(cfg.Drop.AutoAccept)
 	a.confirmOffer = func(o drop.OfferRequest) bool {
 		return a.autoAcceptAtomic.Load()

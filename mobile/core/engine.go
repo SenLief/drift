@@ -98,6 +98,9 @@ func NewEngine(cfgJSON string, listener EventListener) (*Engine, error) {
 	if err := os.MkdirAll(cfg.ReceiveDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create receive dir: %w", err)
 	}
+	if err := os.MkdirAll(cfg.BackupDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create backup dir: %w", err)
+	}
 
 	initAndroidNetmonHook()
 	fsutil.TuneMemory(int64(cfg.MemLimitMB))
@@ -132,15 +135,17 @@ func NewEngine(cfgJSON string, listener EventListener) (*Engine, error) {
 		sendTextFn:     droptransport.SendTextWithRoute,
 	}
 	e.host = dropengine.NewHost(bgCtx, dropengine.HostCallbacks{
-		OnOffer:        e.approveIncomingOffer,
-		OnProgress:     e.onReceiveProgress,
-		OnReceived:     e.onFileReceived,
-		OnTextReceived: e.onTextReceived,
-		OnPairRequest:  e.handleIncomingPair,
-		OnPairCheck:    e.handleIncomingPairCheck,
-		OnStateChanged: func(dropengine.HostState) { e.emitReceiverState() },
-		OnLog:          e.emitLog,
+		OnOffer:          e.approveIncomingOffer,
+		OnBackupReceived: e.onBackupReceived,
+		OnProgress:       e.onReceiveProgress,
+		OnReceived:       e.onFileReceived,
+		OnTextReceived:   e.onTextReceived,
+		OnPairRequest:    e.handleIncomingPair,
+		OnPairCheck:      e.handleIncomingPairCheck,
+		OnStateChanged:   func(dropengine.HostState) { e.emitReceiverState() },
+		OnLog:            e.emitLog,
 	})
+	e.host.SetBackupDir(cfg.BackupDir)
 	e.autoAccept.Store(cfg.AutoAccept)
 	return e, nil
 }
@@ -153,6 +158,10 @@ func normalizeEngineConfig(cfg *EngineConfig) error {
 	cfg.ReceiveDir = strings.TrimSpace(cfg.ReceiveDir)
 	if cfg.ReceiveDir == "" {
 		cfg.ReceiveDir = filepath.Join(cfg.DataDir, "incoming")
+	}
+	cfg.BackupDir = strings.TrimSpace(cfg.BackupDir)
+	if cfg.BackupDir == "" {
+		cfg.BackupDir = filepath.Join(cfg.DataDir, "backups")
 	}
 	cfg.DeviceName = strings.TrimSpace(cfg.DeviceName)
 	if cfg.DeviceName == "" {
@@ -199,20 +208,32 @@ func (e *Engine) UpdateConfig(cfgJSON string) error {
 	if strings.TrimSpace(next.ReceiveDir) == "" {
 		next.ReceiveDir = cur.ReceiveDir
 	}
+	if strings.TrimSpace(next.BackupDir) == "" {
+		next.BackupDir = cur.BackupDir
+	}
 	if err := normalizeEngineConfig(&next); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(next.ReceiveDir, 0o755); err != nil {
 		return fmt.Errorf("create receive dir: %w", err)
 	}
+	if err := os.MkdirAll(next.BackupDir, 0o755); err != nil {
+		return fmt.Errorf("create backup dir: %w", err)
+	}
 
 	e.cfgMu.Lock()
 	e.cfg = next
 	e.cfgMu.Unlock()
 	e.autoAccept.Store(next.AutoAccept)
+	e.host.SetBackupDir(next.BackupDir)
 	droptransport.SetPoolIdleGrace(time.Duration(next.IdleGraceSec) * time.Second)
 	e.emitReceiverState()
 	return nil
+}
+
+// GetBackupDir returns the active local root directory for received incremental backups.
+func (e *Engine) GetBackupDir() string {
+	return e.getConfig().BackupDir
 }
 
 // SetAutoAccept toggles automatic acceptance of incoming Drop offers without prompting.
@@ -306,6 +327,7 @@ func (e *Engine) onReceiveProgress(p drop.TransferProgress) {
 	e.emitProgress(ProgressEvent{
 		Direction:  p.Direction,
 		PeerName:   p.PeerName,
+		BackupTask: p.BackupTask,
 		FileName:   p.FileName,
 		FileIndex:  p.FileIndex,
 		FileCount:  p.FileCount,
@@ -417,6 +439,94 @@ func (e *Engine) approveIncomingOffer(o drop.OfferRequest) bool {
 	case <-e.bgCtx.Done():
 		return false
 	}
+}
+
+func (e *Engine) onBackupReceived(ev drop.BackupReceiveEvent) {
+	e.emitLog("ok", "Backup", fmt.Sprintf("收到来自 %s 的增量备份「%s」：新增 %d 项，跳过 %d 项", ev.SenderName, ev.Task, ev.ReceivedCount, ev.SkippedCount))
+	if e.listener != nil {
+		if b, err := json.Marshal(ev); err == nil {
+			e.listener.OnBackupReceived(string(b))
+		}
+	}
+}
+
+// ListLocalIncomingBackups returns JSON []drop.LocalIncomingBackup stored on this device.
+func (e *Engine) ListLocalIncomingBackups() (string, error) {
+	list, err := drop.ListLocalIncomingBackups(e.getConfig().BackupDir)
+	if err != nil {
+		return "", err
+	}
+	if list == nil {
+		list = []drop.LocalIncomingBackup{}
+	}
+	b, err := json.Marshal(list)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// ListLocalBackupFiles returns JSON []drop.LocalBackupFileEntry inside a local received backup task.
+func (e *Engine) ListLocalBackupFiles(task string, subDir string) (string, error) {
+	entries, err := drop.ListLocalBackupFiles(e.getConfig().BackupDir, task, subDir)
+	if err != nil {
+		return "", err
+	}
+	if entries == nil {
+		entries = []drop.LocalBackupFileEntry{}
+	}
+	b, err := json.Marshal(entries)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// ListLocalBackupVersions returns JSON drop.BackupVersionsResponse for a local received backup task.
+func (e *Engine) ListLocalBackupVersions(task string) (string, error) {
+	resp, err := drop.ListLocalBackupVersions(e.getConfig().BackupDir, task)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// PruneLocalBackupVersions deletes matching local archived versions and returns JSON drop.BackupPruneResponse.
+func (e *Engine) PruneLocalBackupVersions(reqJSON string) (string, error) {
+	var pr drop.BackupPruneRequest
+	if err := json.Unmarshal([]byte(reqJSON), &pr); err != nil {
+		return "", fmt.Errorf("invalid prune request JSON: %w", err)
+	}
+	resp, err := drop.PruneLocalBackupVersions(e.getConfig().BackupDir, pr)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// RestoreLocalBackupVersion losslessly restores an archived version back to its original path,
+// returning the restored relative path.
+func (e *Engine) RestoreLocalBackupVersion(task string, versionPath string) (string, error) {
+	return drop.RestoreLocalBackupVersion(e.getConfig().BackupDir, task, versionPath)
+}
+
+// SetLocalBackupDir sets (or resets when customDir=="") a custom local storage directory
+// for an incoming backup task and optionally migrates existing files.
+func (e *Engine) SetLocalBackupDir(task string, customDir string, moveExisting bool) (string, error) {
+	return drop.SetLocalBackupDir(e.getConfig().BackupDir, task, customDir, moveExisting)
+}
+
+// DeleteLocalBackup hides a local incoming backup record or removes its entire local directory.
+func (e *Engine) DeleteLocalBackup(task string, deleteFiles bool) error {
+	return drop.DeleteLocalBackupTask(e.getConfig().BackupDir, task, deleteFiles)
 }
 
 // RespondOffer resolves a pending incoming Drop offer triggered by OnOfferReceived.
@@ -1103,7 +1213,10 @@ func (e *Engine) StartSendFiles(reqJSON string) (string, error) {
 				return "", err
 			}
 			holders = append(holders, h)
-			sources = append(sources, h.toSendSource())
+			src := h.toSendSource()
+			src.ModTimeSec = it.ModTimeSec
+			src.ForceUpload = it.ForceUpload
+			sources = append(sources, src)
 			continue
 		}
 		p := strings.TrimSpace(it.Path)
@@ -1171,21 +1284,40 @@ func (e *Engine) StartSendFiles(reqJSON string) (string, error) {
 			targets,
 			sendTargetNeedsTailcatSerialize,
 			func(t SendTarget) TargetResult {
-				var resolvedRoute droptransport.PeerCheckOutcome
+				var (
+					resolvedRoute droptransport.PeerCheckOutcome
+					cbMu          sync.Mutex
+					uploadedPaths []string
+					skippedPaths  []string
+				)
 				err := e.sendFilesFn(taskCtx, droptransport.SendFilesOptions{
-					KeyFile:     e.keyFile,
-					DeviceName:  cfg.DeviceName,
-					TargetURL:   t.Addr,
-					NodeKey:     t.NodeKey,
-					LANAddr:     t.LANAddr,
-					TailcatAddr: t.TailcatAddr,
-					PairToken:   t.PairToken,
-					DERPNodes:   t.DERPNodes,
-					Self:        self,
-					PeerName:    t.Name,
-					Paths:       paths,
-					Sources:     sources,
-					Pause:       pauseCtrl,
+					KeyFile:      e.keyFile,
+					DeviceName:   cfg.DeviceName,
+					TargetURL:    t.Addr,
+					NodeKey:      t.NodeKey,
+					LANAddr:      t.LANAddr,
+					TailcatAddr:  t.TailcatAddr,
+					PairToken:    t.PairToken,
+					DERPNodes:    t.DERPNodes,
+					Self:         self,
+					PeerName:     t.Name,
+					Paths:        paths,
+					Sources:      sources,
+					Pause:        pauseCtrl,
+					BackupTask:   strings.TrimSpace(req.BackupTask),
+					ConflictMode: strings.TrimSpace(req.ConflictMode),
+					MaxVersions:  req.MaxVersions,
+					SkipSameSize: req.SkipSameSize,
+					OnSkipped: func(rps []string) {
+						cbMu.Lock()
+						skippedPaths = append(skippedPaths, rps...)
+						cbMu.Unlock()
+					},
+					OnFileDone: func(rp string) {
+						cbMu.Lock()
+						uploadedPaths = append(uploadedPaths, rp)
+						cbMu.Unlock()
+					},
 					OnRouteResolved: func(out droptransport.PeerCheckOutcome) {
 						resolvedRoute = out
 						if out.Status == droptransport.PeerStatusOnline {
@@ -1211,17 +1343,23 @@ func (e *Engine) StartSendFiles(reqJSON string) (string, error) {
 						})
 					},
 				})
+				cbMu.Lock()
+				upCopy := append([]string(nil), uploadedPaths...)
+				skCopy := append([]string(nil), skippedPaths...)
+				cbMu.Unlock()
 				res := TargetResult{
-					Name:        t.Name,
-					NodeKey:     resolvedRoute.PeerNodeKey,
-					Addr:        t.Addr,
-					RouteKind:   resolvedRoute.RouteKind,
-					ConnSummary: resolvedRoute.ConnSummary,
-					LatencyMs:   resolvedRoute.Latency.Milliseconds(),
-					LANAddr:     resolvedRoute.PeerLANURL,
-					TailcatAddr: resolvedRoute.PeerTailcatURL,
-					OK:          err == nil,
-					Unpaired:    errors.Is(err, drop.ErrUnpaired),
+					Name:          t.Name,
+					NodeKey:       resolvedRoute.PeerNodeKey,
+					Addr:          t.Addr,
+					RouteKind:     resolvedRoute.RouteKind,
+					ConnSummary:   resolvedRoute.ConnSummary,
+					LatencyMs:     resolvedRoute.Latency.Milliseconds(),
+					LANAddr:       resolvedRoute.PeerLANURL,
+					TailcatAddr:   resolvedRoute.PeerTailcatURL,
+					UploadedPaths: upCopy,
+					SkippedPaths:  skCopy,
+					OK:            err == nil,
+					Unpaired:      errors.Is(err, drop.ErrUnpaired),
 				}
 				if err != nil {
 					if res.Unpaired {
@@ -1281,8 +1419,77 @@ func (e *Engine) CancelSend(taskID string) bool {
 	if !ok {
 		return false
 	}
+	t.pause.Resume()
 	t.cancel()
 	return true
+}
+
+func (e *Engine) backupControlOptsFromTargetJSON(targetJSON string) (droptransport.BackupControlOptions, error) {
+	var t SendTarget
+	if err := json.Unmarshal([]byte(targetJSON), &t); err != nil {
+		return droptransport.BackupControlOptions{}, fmt.Errorf("invalid target JSON: %w", err)
+	}
+	addr := NormalizeAddr(t.Addr)
+	lan, tc := droptransport.SplitRouteAddrs(addr, t.LANAddr, t.TailcatAddr)
+	targetURL := tc
+	if targetURL == "" {
+		targetURL = lan
+	}
+	if targetURL == "" {
+		return droptransport.BackupControlOptions{}, errors.New("target address is empty")
+	}
+	return droptransport.BackupControlOptions{
+		KeyFile:     e.keyFile,
+		TargetURL:   targetURL,
+		NodeKey:     strings.TrimSpace(t.NodeKey),
+		LANAddr:     lan,
+		TailcatAddr: tc,
+		PairToken:   strings.TrimSpace(t.PairToken),
+		DERPNodes:   t.DERPNodes,
+		Self:        e.selfAnnounce(),
+	}, nil
+}
+
+// ListBackupVersions queries archived historical versions of a backup task on a remote peer.
+func (e *Engine) ListBackupVersions(targetJSON, taskName string) (string, error) {
+	opts, err := e.backupControlOptsFromTargetJSON(targetJSON)
+	if err != nil {
+		return "", err
+	}
+	qctx, cancel := context.WithTimeout(e.bgCtx, 25*time.Second)
+	defer cancel()
+	res, err := droptransport.ListBackupVersions(qctx, opts, taskName)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// PruneBackupVersions removes archived historical versions of a backup task on a remote peer.
+func (e *Engine) PruneBackupVersions(targetJSON, pruneReqJSON string) (string, error) {
+	opts, err := e.backupControlOptsFromTargetJSON(targetJSON)
+	if err != nil {
+		return "", err
+	}
+	var req drop.BackupPruneRequest
+	if err := json.Unmarshal([]byte(pruneReqJSON), &req); err != nil {
+		return "", fmt.Errorf("invalid prune request JSON: %w", err)
+	}
+	pctx, cancel := context.WithTimeout(e.bgCtx, 30*time.Second)
+	defer cancel()
+	res, err := droptransport.PruneBackupVersions(pctx, opts, req)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 func resolveWiFiIfIndex(snap NetworkSnapshot) int {

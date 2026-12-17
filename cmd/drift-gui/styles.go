@@ -18,6 +18,8 @@ var (
 	pillRedFg     = s.LightDark(s.Hex("#b91c1c"), s.Hex("#f87171"))
 	pillGrayBg    = s.LightDark(s.RGBA(100, 116, 139, 0.14), s.RGBA(148, 163, 184, 0.18))
 	pillGrayFg    = s.Palette.TextMuted
+	pillAmberBg   = s.LightDark(s.RGBA(245, 158, 11, 0.16), s.RGBA(245, 158, 11, 0.24))
+	pillAmberFg   = s.LightDark(s.Hex("#b45309"), s.Hex("#fbbf24"))
 
 	// Layout shells
 	windowShell = s.Of(s.Direction(s.Horizontal), s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Stretch), s.Background(canvasBg))
@@ -81,6 +83,7 @@ var (
 	pillBlue  = s.Of(pillBase, s.Background(pillBlueBg), s.TextColor(pillBlueFg))
 	pillRed   = s.Of(pillBase, s.Background(pillRedBg), s.TextColor(pillRedFg))
 	pillGray  = s.Of(pillBase, s.Background(pillGrayBg), s.TextColor(pillGrayFg))
+	pillAmber = s.Of(pillBase, s.Background(pillAmberBg), s.TextColor(pillAmberFg))
 
 	// Drop zone, text drop & peer cards
 	textAreaStyle = s.Of(s.Width(s.Fill), s.MinHeight(92), s.MaxHeight(180))

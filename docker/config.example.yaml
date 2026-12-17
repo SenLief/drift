@@ -29,7 +29,9 @@ drop:
   enable_lan: true
   multicast_addr: 239.255.77.77:53318
   port: 7777
-  # 通过 Tailcat 虚拟端口 7777 跨网快传过来的文件保存目录
+  # 通过 Tailcat 虚拟端口 7777 / 局域网 7777 快传过来的文件保存目录
   receive_dir: /data/_drop
-  # NAS 无头部署建议开启自动接收，方便随时远程传文件到 NAS
+  # 增量备份存放根目录（留空默认使用 <data_dir>/_backups）
+  backup_dir: /data/_backups
+  # NAS 无头部署建议开启快传自动接收，增量备份默认自动接收
   auto_accept: true

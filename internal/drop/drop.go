@@ -98,21 +98,28 @@ var uploadBufPool = sync.Pool{
 }
 
 type FileItem struct {
-	RelPath string `json:"rel_path"`
-	Size    int64  `json:"size"`
+	RelPath     string `json:"rel_path"`
+	Size        int64  `json:"size"`
+	ModTimeSec  int64  `json:"mod_time_sec,omitempty"`
+	ForceUpload bool   `json:"force_upload,omitempty"`
 }
 
 type OfferRequest struct {
-	SenderName string     `json:"sender_name"`
-	Files      []FileItem `json:"files,omitempty"`
-	Text       string     `json:"text,omitempty"`
+	SenderName   string     `json:"sender_name"`
+	Files        []FileItem `json:"files,omitempty"`
+	Text         string     `json:"text,omitempty"`
+	BackupTask   string     `json:"backup_task,omitempty"`   // non-empty enables incremental backup mode
+	ConflictMode string     `json:"conflict_mode,omitempty"` // keep_versions (default) | overwrite | skip
+	MaxVersions  int        `json:"max_versions,omitempty"`  // 0=default(5), <0=unlimited, >0=keep N versions
+	SkipSameSize bool       `json:"skip_same_size,omitempty"`
 }
 
 type OfferResponse struct {
-	Accepted       bool   `json:"accepted"`
-	Token          string `json:"token,omitempty"`
-	Reason         string `json:"reason,omitempty"`
-	ParallelChunks bool   `json:"parallel_chunks,omitempty"`
+	Accepted       bool     `json:"accepted"`
+	Token          string   `json:"token,omitempty"`
+	Reason         string   `json:"reason,omitempty"`
+	ParallelChunks bool     `json:"parallel_chunks,omitempty"`
+	SkipPaths      []string `json:"skip_paths,omitempty"`
 }
 
 type TextRequest struct {
@@ -134,6 +141,7 @@ type uploadStatusResponse struct {
 type TransferProgress struct {
 	Direction  string // "send" or "receive"
 	PeerName   string
+	BackupTask string // non-empty when transfer belongs to an incremental backup
 	FileName   string
 	FileIndex  int // 1-based
 	FileCount  int
@@ -288,6 +296,12 @@ func (st *parallelFileState) chunkOverlap(offset, length int64) (exactDup bool, 
 type dropSession struct {
 	senderName    string
 	absRecv       string
+	backupRoot    string
+	backupTask    string
+	conflictMode  string
+	maxVersions   int
+	skippedCount  int
+	receivedFiles []string
 	totalBytes    int64
 	fileCount     int
 	filesDone     int
@@ -351,13 +365,15 @@ func (s *dropSession) cleanupPartials() {
 }
 
 type Receiver struct {
-	ReceiveDir     string
-	Approve        func(OfferRequest) bool
-	OnReceived     func(savedPath string)
-	OnTextReceived func(senderName, text string)
-	OnProgress     func(TransferProgress)
-	OnPairRequest  func(req PairRequest) PairResponse
-	OnPairCheck    func(req PairCheckRequest) PairCheckResponse
+	ReceiveDir       string
+	BackupDir        string // optional; defaults to filepath.Join(ReceiveDir, "Backups")
+	Approve          func(OfferRequest) bool
+	OnBackupReceived func(BackupReceiveEvent)
+	OnReceived       func(savedPath string)
+	OnTextReceived   func(senderName, text string)
+	OnProgress       func(TransferProgress)
+	OnPairRequest    func(req PairRequest) PairResponse
+	OnPairCheck      func(req PairCheckRequest) PairCheckResponse
 
 	mu       sync.Mutex
 	sessions map[string]*dropSession
@@ -383,6 +399,8 @@ func NewReceiver(receiveDir string, approve func(OfferRequest) bool) *Receiver {
 	mux.HandleFunc("/v1/status", r.handleStatus)
 	mux.HandleFunc("/v1/upload", r.handleUpload)
 	mux.HandleFunc("/v1/complete", r.handleComplete)
+	mux.HandleFunc("/v1/backup/versions", r.handleBackupVersions)
+	mux.HandleFunc("/v1/backup/prune", r.handleBackupPrune)
 	r.srv = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 15 * time.Second,
@@ -509,6 +527,30 @@ func promotePartialToCollisionSafe(partPath, dst string) (string, error) {
 	return finalPath, nil
 }
 
+func isReservedBackupPath(rel string) bool {
+	return rel == BackupVersionsDir || strings.HasPrefix(rel, BackupVersionsDir+string(filepath.Separator))
+}
+
+func promoteSessionFile(sess *dropSession, partPath, target, rel string, modTimeSec int64) (string, error) {
+	var (
+		finalPath string
+		err       error
+	)
+	if sess.backupTask != "" {
+		finalPath, err = promoteBackupFile(sess.absRecv, partPath, target, rel, sess.conflictMode, sess.maxVersions)
+	} else {
+		finalPath, err = promotePartialToCollisionSafe(partPath, target)
+	}
+	if err != nil {
+		return "", err
+	}
+	if modTimeSec > 0 {
+		mt := time.Unix(modTimeSec, 0)
+		_ = os.Chtimes(finalPath, mt, mt)
+	}
+	return finalPath, nil
+}
+
 func (r *Receiver) verifyRequestPairToken(w http.ResponseWriter, req *http.Request) bool {
 	tok := strings.TrimSpace(req.Header.Get(PairTokenHeader))
 	if tok == "" || r.OnPairCheck == nil {
@@ -574,16 +616,60 @@ func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !r.verifyRequestPairToken(w, req) {
-		return
-	}
 	var offer OfferRequest
 	if err := json.NewDecoder(io.LimitReader(req.Body, maxOfferBody)).Decode(&offer); err != nil {
 		http.Error(w, "bad offer", http.StatusBadRequest)
 		return
 	}
+	isBackup := strings.TrimSpace(offer.BackupTask) != ""
+	if isBackup {
+		if !r.verifyBackupAuth(w, req) {
+			return
+		}
+	} else {
+		if !r.verifyRequestPairToken(w, req) {
+			return
+		}
+	}
+
+	var (
+		backupRoot   string
+		backupTask   string
+		conflictMode string
+		maxVersions  int
+		absRecv      string
+		err          error
+	)
+	if isBackup {
+		backupTask, err = SanitizeBackupTask(offer.BackupTask)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		offer.BackupTask = backupTask
+		conflictMode, err = NormalizeConflictMode(offer.ConflictMode)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		offer.ConflictMode = conflictMode
+		switch {
+		case offer.MaxVersions < 0:
+			maxVersions = 0 // unlimited
+		case offer.MaxVersions == 0:
+			maxVersions = DefaultBackupMaxVersions
+		default:
+			maxVersions = offer.MaxVersions
+		}
+		backupRoot, err = r.effectiveBackupRoot()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+
 	accepted := true
-	if r.Approve != nil {
+	if !isBackup && r.Approve != nil {
 		accepted = r.Approve(offer)
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -596,20 +682,63 @@ func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "token generation failed", http.StatusInternalServerError)
 		return
 	}
-	absRecv, err := filepath.Abs(r.ReceiveDir)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+	if isBackup {
+		absRecv, _ = effectiveTaskDir(backupRoot, backupTask)
+	} else {
+		absRecv, err = filepath.Abs(r.ReceiveDir)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 	}
 	if err := os.MkdirAll(absRecv, 0o755); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	var totalBytes int64
+
+	var (
+		totalBytes int64
+		fileCount  int
+		skipPaths  []string
+	)
 	for _, fi := range offer.Files {
+		if isBackup && !fi.ForceUpload {
+			if cleanRel, rerr := sanitizeRelPath(fi.RelPath); rerr == nil && !isReservedBackupPath(cleanRel) {
+				dst := filepath.Join(absRecv, cleanRel)
+				if st, serr := os.Stat(dst); serr == nil && !st.IsDir() && st.Size() == fi.Size {
+					same := conflictMode == ConflictSkip || offer.SkipSameSize
+					if !same && fi.ModTimeSec > 0 {
+						diff := st.ModTime().Unix() - fi.ModTimeSec
+						if diff >= -2 && diff <= 2 {
+							same = true
+						}
+					}
+					if same {
+						skipPaths = append(skipPaths, fi.RelPath)
+						continue
+					}
+				}
+			}
+		}
 		totalBytes += fi.Size
+		fileCount++
 	}
 	now := time.Now()
+	if isBackup {
+		_, _ = updateIncomingBackupMeta(backupRoot, backupTask, func(m *IncomingBackupMeta) {
+			if strings.TrimSpace(offer.SenderName) != "" {
+				m.SenderName = strings.TrimSpace(offer.SenderName)
+			}
+			m.ConflictMode = conflictMode
+			m.MaxVersions = maxVersions
+			if fileCount == 0 {
+				m.LastReceivedAt = now.UnixMilli()
+				m.LastReceivedCount = 0
+				m.LastSkippedCount = len(skipPaths)
+				m.LastReceivedBytes = 0
+			}
+		})
+	}
 	r.mu.Lock()
 	r.pruneExpiredLocked(now)
 	if len(r.sessions) >= maxActiveSessions {
@@ -618,19 +747,41 @@ func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	r.sessions[tok] = &dropSession{
-		senderName:  offer.SenderName,
-		absRecv:     absRecv,
-		totalBytes:  totalBytes,
-		fileCount:   len(offer.Files),
-		expiresAt:   now.Add(tokenTTL),
-		fileLocks:   make(map[string]*sync.Mutex),
-		createdDirs: map[string]struct{}{absRecv: {}},
-		partials:    make(map[string]string),
-		chunks:      make(map[string]*parallelFileState),
-		completed:   make(map[string]bool),
+		senderName:   offer.SenderName,
+		absRecv:      absRecv,
+		backupRoot:   backupRoot,
+		backupTask:   backupTask,
+		conflictMode: conflictMode,
+		maxVersions:  maxVersions,
+		skippedCount: len(skipPaths),
+		totalBytes:   totalBytes,
+		fileCount:    fileCount,
+		expiresAt:    now.Add(tokenTTL),
+		fileLocks:    make(map[string]*sync.Mutex),
+		createdDirs:  map[string]struct{}{absRecv: {}},
+		partials:     make(map[string]string),
+		chunks:       make(map[string]*parallelFileState),
+		completed:    make(map[string]bool),
 	}
 	r.mu.Unlock()
-	_ = json.NewEncoder(w).Encode(OfferResponse{Accepted: true, Token: tok, ParallelChunks: true})
+	if isBackup && fileCount == 0 && r.OnBackupReceived != nil {
+		r.OnBackupReceived(BackupReceiveEvent{
+			Task:          backupTask,
+			SenderName:    strings.TrimSpace(offer.SenderName),
+			LocalDir:      absRecv,
+			ConflictMode:  conflictMode,
+			ReceivedCount: 0,
+			SkippedCount:  len(skipPaths),
+			ReceivedBytes: 0,
+			Timestamp:     now.UnixMilli(),
+		})
+	}
+	_ = json.NewEncoder(w).Encode(OfferResponse{
+		Accepted:       true,
+		Token:          tok,
+		ParallelChunks: true,
+		SkipPaths:      skipPaths,
+	})
 }
 
 func (r *Receiver) handleStatus(w http.ResponseWriter, req *http.Request) {
@@ -705,6 +856,16 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	if sess.backupTask != "" && isReservedBackupPath(rel) {
+		http.Error(w, "reserved backup versions path", http.StatusBadRequest)
+		return
+	}
+	var modTimeSec int64
+	if raw := q.Get("mtime"); raw != "" {
+		if v, perr := strconv.ParseInt(raw, 10, 64); perr == nil && v > 0 {
+			modTimeSec = v
+		}
 	}
 	var offset, expectedTotal int64
 	if raw := q.Get("offset"); raw != "" {
@@ -793,6 +954,7 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 		r.OnProgress(TransferProgress{
 			Direction:  "receive",
 			PeerName:   senderName,
+			BackupTask: sess.backupTask,
 			FileName:   filepath.Base(rel),
 			FileIndex:  min(filesDone+1, max(sessFileCount, 1)),
 			FileCount:  max(sessFileCount, 1),
@@ -804,7 +966,7 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if parallelChunk {
-		r.handleParallelChunkUpload(w, req, sess, rel, target, offset, chunkLen, expectedTotal, func(force bool) {
+		r.handleParallelChunkUpload(w, req, sess, rel, target, offset, chunkLen, expectedTotal, modTimeSec, func(force bool) {
 			emitProgress(force, 0)
 		})
 		return
@@ -895,7 +1057,7 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 
 	finalPath := partPath
 	if resumable {
-		finalPath, err = promotePartialToCollisionSafe(partPath, target)
+		finalPath, err = promoteSessionFile(sess, partPath, target, rel, modTimeSec)
 		if err != nil {
 			_ = os.Remove(partPath)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -906,17 +1068,23 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 		sess.completed[rel] = true
 		sess.bytesDone += expectedTotal
 		sess.filesDone++
+		if sess.backupTask != "" {
+			sess.receivedFiles = append(sess.receivedFiles, filepath.ToSlash(rel))
+		}
 		r.mu.Unlock()
 	} else {
 		r.mu.Lock()
 		sess.completed[rel] = true
 		sess.bytesDone += written
 		sess.filesDone++
+		if sess.backupTask != "" {
+			sess.receivedFiles = append(sess.receivedFiles, filepath.ToSlash(rel))
+		}
 		r.mu.Unlock()
 	}
 
 	emitProgress(true, 0)
-	if r.OnReceived != nil {
+	if sess.backupTask == "" && r.OnReceived != nil {
 		r.OnReceived(finalPath)
 	}
 	w.WriteHeader(http.StatusOK)
@@ -980,7 +1148,7 @@ func (r *Receiver) handleParallelChunkUpload(
 	req *http.Request,
 	sess *dropSession,
 	rel, target string,
-	offset, chunkLen, expectedTotal int64,
+	offset, chunkLen, expectedTotal, modTimeSec int64,
 	emitProgress func(force bool),
 ) {
 	sess.sessionMu.RLock()
@@ -1068,7 +1236,7 @@ func (r *Receiver) handleParallelChunkUpload(
 		if closeErr != nil {
 			return "", false, closeErr
 		}
-		fp, err := promotePartialToCollisionSafe(partPath, target)
+		fp, err := promoteSessionFile(sess, partPath, target, rel, modTimeSec)
 		if err != nil {
 			return "", false, err
 		}
@@ -1077,13 +1245,16 @@ func (r *Receiver) handleParallelChunkUpload(
 		delete(sess.chunks, rel)
 		sess.completed[rel] = true
 		sess.filesDone++
+		if sess.backupTask != "" {
+			sess.receivedFiles = append(sess.receivedFiles, filepath.ToSlash(rel))
+		}
 		r.mu.Unlock()
 		return fp, true, nil
 	}
 	notifyPromoted := func(fp string, ok bool) {
 		if ok {
 			emitProgress(true)
-			if r.OnReceived != nil {
+			if sess.backupTask == "" && r.OnReceived != nil {
 				r.OnReceived(fp)
 			}
 		}
@@ -1169,6 +1340,7 @@ func (r *Receiver) handleComplete(w http.ResponseWriter, req *http.Request) {
 			r.OnProgress(TransferProgress{
 				Direction:  "receive",
 				PeerName:   sess.senderName,
+				BackupTask: sess.backupTask,
 				FileIndex:  sess.filesDone,
 				FileCount:  max(sess.fileCount, 1),
 				BytesDone:  sess.bytesDone,
@@ -1176,6 +1348,35 @@ func (r *Receiver) handleComplete(w http.ResponseWriter, req *http.Request) {
 				Percent:    1,
 				Done:       true,
 			})
+		}
+		if sess.backupTask != "" {
+			nowMs := time.Now().UnixMilli()
+			if sess.backupRoot != "" {
+				_, _ = updateIncomingBackupMeta(sess.backupRoot, sess.backupTask, func(m *IncomingBackupMeta) {
+					if strings.TrimSpace(sess.senderName) != "" {
+						m.SenderName = strings.TrimSpace(sess.senderName)
+					}
+					m.ConflictMode = sess.conflictMode
+					m.MaxVersions = sess.maxVersions
+					m.LastReceivedAt = nowMs
+					m.LastReceivedCount = sess.filesDone
+					m.LastSkippedCount = sess.skippedCount
+					m.LastReceivedBytes = sess.bytesDone
+				})
+			}
+			if r.OnBackupReceived != nil {
+				r.OnBackupReceived(BackupReceiveEvent{
+					Task:          sess.backupTask,
+					SenderName:    strings.TrimSpace(sess.senderName),
+					LocalDir:      sess.absRecv,
+					ConflictMode:  sess.conflictMode,
+					ReceivedCount: sess.filesDone,
+					SkippedCount:  sess.skippedCount,
+					ReceivedBytes: sess.bytesDone,
+					ReceivedFiles: append([]string(nil), sess.receivedFiles...),
+					Timestamp:     nowMs,
+				})
+			}
 		}
 	}
 	w.WriteHeader(http.StatusOK)
@@ -1355,24 +1556,32 @@ func SendTextWithToken(ctx context.Context, client *http.Client, baseURL, sender
 // SendSource describes a single file to send from a custom stream or file descriptor
 // (e.g., Android content:// URI via detached FD) without requiring a filesystem path.
 type SendSource struct {
-	RelPath string
-	Size    int64
+	RelPath     string
+	Size        int64
+	ModTimeSec  int64
+	ForceUpload bool
 	// Open returns a reader positioned at offset (0 <= offset <= Size).
 	Open func(offset int64) (io.ReadCloser, error)
 }
 
 // SendOptions configures a resumable Drop send with optional pause control and progress callbacks.
 type SendOptions struct {
-	Client      *http.Client
-	BaseURL     string
-	SenderName  string
-	PeerName    string
-	PairToken   string
-	Paths       []string
-	Sources     []SendSource
-	Concurrency int // max parallel file uploads when sending multiple files (<=1 means sequential)
-	Pause       *PauseController
-	OnProgress  func(TransferProgress)
+	Client       *http.Client
+	BaseURL      string
+	SenderName   string
+	PeerName     string
+	PairToken    string
+	Paths        []string
+	Sources      []SendSource
+	Concurrency  int // max parallel file uploads when sending multiple files (<=1 means sequential)
+	Pause        *PauseController
+	OnProgress   func(TransferProgress)
+	BackupTask   string // non-empty enables incremental backup mode
+	ConflictMode string // keep_versions | overwrite | skip
+	MaxVersions  int    // 0=default(5), <0=unlimited, >0=keep N versions
+	SkipSameSize bool
+	OnSkipped    func(relPaths []string)
+	OnFileDone   func(relPath string)
 
 	// RebindTransport, when non-nil, is called on transient upload failures (reason="retry")
 	// or between files when ShouldUpgradeBetweenFiles returns true (reason="upgrade") so
@@ -1441,9 +1650,11 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 	}
 
 	type uploadEntry struct {
-		rel  string
-		sz   int64
-		open func(offset int64) (io.ReadCloser, error)
+		rel         string
+		sz          int64
+		modTimeSec  int64
+		forceUpload bool
+		open        func(offset int64) (io.ReadCloser, error)
 	}
 	openPath := func(abs string) func(int64) (io.ReadCloser, error) {
 		return func(offset int64) (io.ReadCloser, error) {
@@ -1495,9 +1706,11 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 			return fmt.Errorf("nil Open func for %q", s.RelPath)
 		}
 		entries = append(entries, uploadEntry{
-			rel:  filepath.ToSlash(cleanRel),
-			sz:   s.Size,
-			open: s.Open,
+			rel:         filepath.ToSlash(cleanRel),
+			sz:          s.Size,
+			modTimeSec:  s.ModTimeSec,
+			forceUpload: s.ForceUpload,
+			open:        s.Open,
 		})
 		totalBytes += s.Size
 	}
@@ -1509,9 +1722,10 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 		}
 		if !fi.IsDir() {
 			entries = append(entries, uploadEntry{
-				rel:  filepath.Base(cleanPath),
-				sz:   fi.Size(),
-				open: openPath(cleanPath),
+				rel:        filepath.Base(cleanPath),
+				sz:         fi.Size(),
+				modTimeSec: fi.ModTime().Unix(),
+				open:       openPath(cleanPath),
 			})
 			totalBytes += fi.Size()
 			continue
@@ -1549,9 +1763,10 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 				return err
 			}
 			entries = append(entries, uploadEntry{
-				rel:  filepath.ToSlash(filepath.Join(baseName, relSub)),
-				sz:   info.Size(),
-				open: openPath(wp),
+				rel:        filepath.ToSlash(filepath.Join(baseName, relSub)),
+				sz:         info.Size(),
+				modTimeSec: info.ModTime().Unix(),
+				open:       openPath(wp),
 			})
 			totalBytes += info.Size()
 			return nil
@@ -1564,9 +1779,20 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 		return errors.New("no files found to send")
 	}
 
-	offer := OfferRequest{SenderName: opts.SenderName}
+	offer := OfferRequest{
+		SenderName:   opts.SenderName,
+		BackupTask:   strings.TrimSpace(opts.BackupTask),
+		ConflictMode: strings.TrimSpace(opts.ConflictMode),
+		MaxVersions:  opts.MaxVersions,
+		SkipSameSize: opts.SkipSameSize,
+	}
 	for _, e := range entries {
-		offer.Files = append(offer.Files, FileItem{RelPath: e.rel, Size: e.sz})
+		offer.Files = append(offer.Files, FileItem{
+			RelPath:     e.rel,
+			Size:        e.sz,
+			ModTimeSec:  e.modTimeSec,
+			ForceUpload: e.forceUpload,
+		})
 	}
 	body, err := json.Marshal(offer)
 	if err != nil {
@@ -1600,6 +1826,26 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 			return ErrUnpaired
 		}
 		return fmt.Errorf("drop rejected: %s", or.Reason)
+	}
+
+	if len(or.SkipPaths) > 0 {
+		if opts.OnSkipped != nil {
+			opts.OnSkipped(or.SkipPaths)
+		}
+		skipSet := make(map[string]struct{}, len(or.SkipPaths))
+		for _, sp := range or.SkipPaths {
+			skipSet[sp] = struct{}{}
+		}
+		filtered := make([]uploadEntry, 0, len(entries))
+		totalBytes = 0
+		for _, e := range entries {
+			if _, ok := skipSet[e.rel]; ok {
+				continue
+			}
+			filtered = append(filtered, e)
+			totalBytes += e.sz
+		}
+		entries = filtered
 	}
 
 	var (
@@ -1782,6 +2028,9 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 			u = fmt.Sprintf("%s/v1/upload?token=%s&path=%s&offset=%d&total=%d",
 				curBase, url.QueryEscape(or.Token), url.QueryEscape(e.rel), offset, e.sz)
 		}
+		if e.modTimeSec > 0 {
+			u += fmt.Sprintf("&mtime=%d", e.modTimeSec)
+		}
 		upReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u, tr)
 		if err != nil {
 			return 0, 0, connGen, err
@@ -1844,6 +2093,9 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 					if st.Completed {
 						completedBytes.Add(e.sz)
 						filesCompleted.Add(1)
+						if opts.OnFileDone != nil {
+							opts.OnFileDone(e.rel)
+						}
 						emit(filepath.Base(e.rel), false, false, false)
 						return nil
 					}
@@ -1882,6 +2134,9 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 			if statusCode == http.StatusOK {
 				completedBytes.Add(e.sz)
 				filesCompleted.Add(1)
+				if opts.OnFileDone != nil {
+					opts.OnFileDone(e.rel)
+				}
 				emit(filepath.Base(e.rel), false, false, false)
 				return nil
 			}
@@ -1935,6 +2190,9 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 				completedBytes.Add(chunkLen)
 				if fileRem.Add(-1) == 0 {
 					filesCompleted.Add(1)
+					if opts.OnFileDone != nil {
+						opts.OnFileDone(e.rel)
+					}
 				}
 				emit(filepath.Base(e.rel), false, false, false)
 				return nil
@@ -1952,6 +2210,11 @@ func SendWithOptions(ctx context.Context, opts SendOptions) error {
 			}
 			return fmt.Errorf("upload chunk %s@%d failed: HTTP %d", e.rel, chunkOff, statusCode)
 		}
+	}
+
+	if len(entries) == 0 {
+		emit("", true, false, true)
+		return nil
 	}
 
 	workers := opts.Concurrency

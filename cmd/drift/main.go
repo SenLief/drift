@@ -139,19 +139,33 @@ func main() {
 			extraTCP[syncrpc.VirtualPort] = syncRPCLn.Enqueue
 
 			var dropLn *drop.ChanListener
+			var lanDropLn net.Listener
+			var lanDropAddr string
+			var lanDropDiscCancel context.CancelFunc
 			var rec *drop.Receiver
 			if !disableDrop {
 				dropLn = drop.NewChanListener()
 				rec = drop.NewReceiver(cfg.Drop.ReceiveDir, func(o drop.OfferRequest) bool {
-					if o.Text != "" {
+					if o.BackupTask != "" {
+						fmt.Printf("Incoming backup %q from %s (%d files)\n", o.BackupTask, o.SenderName, len(o.Files))
+					} else if o.Text != "" {
 						fmt.Printf("Incoming Tailcat text from %s (%d bytes)\n", o.SenderName, len(o.Text))
 					} else {
 						fmt.Printf("Incoming Tailcat drop from %s (%d files) -> %s\n", o.SenderName, len(o.Files), cfg.Drop.ReceiveDir)
 					}
 					return true
 				})
+				backupDir := strings.TrimSpace(cfg.Drop.BackupDir)
+				if backupDir == "" {
+					backupDir = filepath.Join(cfg.Server.DataDir, "_backups")
+				}
+				rec.SetBackupDir(backupDir)
 				rec.OnReceived = func(savedPath string) {
 					fmt.Println("Received drop file:", savedPath)
+				}
+				rec.OnBackupReceived = func(ev drop.BackupReceiveEvent) {
+					fmt.Printf("Received backup [%s] from %s: +%d files (%d skipped) -> %s\n",
+						ev.Task, ev.SenderName, ev.ReceivedCount, ev.SkippedCount, ev.LocalDir)
 				}
 				rec.OnTextReceived = func(senderName, text string) {
 					fmt.Printf("Received text from %s:\n%s\n", senderName, text)
@@ -194,6 +208,41 @@ func main() {
 					defer wg.Done()
 					_ = rec.Serve(dropLn)
 				}()
+				if cfg.Drop.EnableLAN {
+					port := cfg.Drop.Port
+					if port <= 0 {
+						port = config.DefaultDropPort
+					}
+					ln, lerr := net.Listen("tcp", fmt.Sprintf(":%d", port))
+					if lerr != nil {
+						fmt.Fprintf(os.Stderr, "[LAN Drop] listen :%d failed: %v\n", port, lerr)
+					} else {
+						lanDropLn = ln
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							_ = rec.Serve(ln)
+						}()
+						discCtx, discCancel := context.WithCancel(ctx)
+						lanDropDiscCancel = discCancel
+						localIP := "127.0.0.1"
+						if ips := drop.LocalLANIPs(); len(ips) > 0 {
+							localIP = ips[0]
+						}
+						lanDropAddr = fmt.Sprintf("http://%s:%d", localIP, port)
+						disc := drop.NewDiscovery(drop.PeerInfo{
+							DeviceName: cfg.DeviceName,
+							NodeKey:    srv.PubKey.String(),
+							LANAddr:    localIP,
+							Port:       port,
+						}, cfg.Drop.MulticastAddr)
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							_ = disc.Run(discCtx)
+						}()
+					}
+				}
 			}
 
 			fmt.Printf("Drift SFTP Server %s listening.\n", version.Full())
@@ -204,11 +253,21 @@ func main() {
 			} else if srv.LANWarn != "" {
 				fmt.Fprintf(os.Stderr, "[LAN Sync] disabled: %s\n", srv.LANWarn)
 			}
-			if !disableDrop {
+			if !disableDrop && rec != nil {
 				fmt.Println("Tailcat Drop Dir:", cfg.Drop.ReceiveDir)
+				fmt.Println("Backup Root Dir:", rec.BackupDir)
+				if lanDropAddr != "" {
+					fmt.Println("LAN Drop Address:", lanDropAddr)
+				}
 			}
 			<-ctx.Done()
 
+			if lanDropDiscCancel != nil {
+				lanDropDiscCancel()
+			}
+			if lanDropLn != nil {
+				_ = lanDropLn.Close()
+			}
 			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = syncRPCSrv.Shutdown(shutCtx)
 			if rec != nil {
@@ -504,6 +563,7 @@ func main() {
 	textCmd.Flags().StringVar(&textTargetURL, "to", "http://127.0.0.1:7777", "recipient peer name, base URL, or tailcat://<addr>")
 	dropCmd.AddCommand(textCmd)
 	root.AddCommand(dropCmd)
+	root.AddCommand(newBackupCommand(&cfgPath))
 
 	var mcpAPIKey string
 	mcpCmd := &cobra.Command{

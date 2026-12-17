@@ -86,4 +86,31 @@ func TestSaveLoadAndValidation(t *testing.T) {
 		loaded2.Drop.SavedPeers[1].Name != "http://10.0.0.2:7777" {
 		t.Fatalf("unexpected normalized SavedPeers: %+v", loaded2.Drop.SavedPeers)
 	}
+
+	// Backups normalization, defaults, lookup, and validation.
+	cfg.Backups = []BackupTaskConfig{
+		{Name: "work-docs", LocalPath: filepath.Join(tmp, "docs"), Target: "Office Mac"},
+	}
+	if err := Save(p, cfg); err != nil {
+		t.Fatalf("save with backups failed: %v", err)
+	}
+	loaded3, err := Load(p)
+	if err != nil {
+		t.Fatalf("reload backups failed: %v", err)
+	}
+	bTask, err := loaded3.FindBackup("work-docs")
+	if err != nil {
+		t.Fatalf("FindBackup failed: %v", err)
+	}
+	if bTask.ConflictMode != drop.ConflictKeepVersions || bTask.MaxVersions != drop.DefaultBackupMaxVersions {
+		t.Fatalf("expected default backup conflict/max_versions, got %+v", bTask)
+	}
+
+	badBackup := filepath.Join(tmp, "badbackup.yaml")
+	if err := os.WriteFile(badBackup, []byte("backups:\n  - name: ../evil\n    local_path: /tmp/a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(badBackup); err == nil {
+		t.Fatal("expected invalid backup name validation error")
+	}
 }

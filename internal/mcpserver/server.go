@@ -87,11 +87,14 @@ type Server struct {
 	AuthKey string
 
 	// Injectable hooks for deterministic testing.
-	DiscoverRemoteFn     func(context.Context, *config.Config) ([]remote.RemoteProjectInfo, error)
-	ScanLANFn            func(context.Context, drop.PeerInfo, string, time.Duration) ([]drop.PeerInfo, error)
-	VerifyPeerRouteFn    func(context.Context, *config.Config, config.SavedPeer) droptransport.PeerCheckOutcome
-	SendDropFilesRouteFn func(context.Context, *config.Config, droptransport.PeerRoute, string, []string, func(droptransport.PeerCheckOutcome)) error
-	SendDropTextRouteFn  func(context.Context, *config.Config, droptransport.PeerRoute, string, func(droptransport.PeerCheckOutcome)) error
+	DiscoverRemoteFn      func(context.Context, *config.Config) ([]remote.RemoteProjectInfo, error)
+	ScanLANFn             func(context.Context, drop.PeerInfo, string, time.Duration) ([]drop.PeerInfo, error)
+	VerifyPeerRouteFn     func(context.Context, *config.Config, config.SavedPeer) droptransport.PeerCheckOutcome
+	SendDropFilesRouteFn  func(context.Context, *config.Config, droptransport.PeerRoute, string, []string, func(droptransport.PeerCheckOutcome)) error
+	SendDropTextRouteFn   func(context.Context, *config.Config, droptransport.PeerRoute, string, func(droptransport.PeerCheckOutcome)) error
+	RunBackupFn           func(context.Context, *config.Config, remote.BackupRunOptions) (remote.BackupRunSummary, error)
+	ListBackupVersionsFn  func(context.Context, *config.Config, string, string) (drop.BackupVersionsResponse, droptransport.PeerCheckOutcome, error)
+	PruneBackupVersionsFn func(context.Context, *config.Config, string, drop.BackupPruneRequest) (drop.BackupPruneResponse, droptransport.PeerCheckOutcome, error)
 	// Legacy single-URL hooks (when explicitly overridden in tests, take precedence).
 	ProbePeerFn     func(context.Context, *config.Config, string) (bool, time.Duration)
 	SendDropFilesFn func(context.Context, *config.Config, string, []string) error
@@ -110,13 +113,16 @@ func NewWithKey(cfgPath, providedKey string) *Server {
 		cfgPath = config.DefaultConfigPath()
 	}
 	return &Server{
-		CfgPath:              cfgPath,
-		AuthKey:              strings.TrimSpace(providedKey),
-		DiscoverRemoteFn:     remote.DiscoverRemoteProjects,
-		ScanLANFn:            drop.ScanOnce,
-		VerifyPeerRouteFn:    remote.VerifyDropPeerRoute,
-		SendDropFilesRouteFn: remote.SendDropFilesRoute,
-		SendDropTextRouteFn:  remote.SendDropTextRoute,
+		CfgPath:               cfgPath,
+		AuthKey:               strings.TrimSpace(providedKey),
+		DiscoverRemoteFn:      remote.DiscoverRemoteProjects,
+		ScanLANFn:             drop.ScanOnce,
+		VerifyPeerRouteFn:     remote.VerifyDropPeerRoute,
+		SendDropFilesRouteFn:  remote.SendDropFilesRoute,
+		SendDropTextRouteFn:   remote.SendDropTextRoute,
+		RunBackupFn:           remote.RunBackup,
+		ListBackupVersionsFn:  remote.ListBackupVersions,
+		PruneBackupVersionsFn: remote.PruneBackupVersions,
 	}
 }
 
@@ -332,12 +338,14 @@ func (s *Server) buildStatusPayload(cfg *config.Config) map[string]any {
 		"drop": map[string]any{
 			"port":           cfg.Drop.Port,
 			"receive_dir":    cfg.Drop.ReceiveDir,
+			"backup_dir":     cfg.Drop.BackupDir,
 			"auto_accept":    cfg.Drop.AutoAccept,
 			"enable_lan":     cfg.Drop.EnableLAN,
 			"enable_tailcat": cfg.Drop.EnableTailcat,
 			"saved_peers":    cfg.Drop.SavedPeers,
 		},
 		"projects": projects,
+		"backups":  cfg.Backups,
 	}
 }
 
@@ -480,6 +488,84 @@ func (s *Server) tools() []toolDefinition {
 					"targets": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Target peer names (from saved_peers) or direct URLs / tailcat:// addresses"},
 				},
 				"required": []string{"text", "targets"},
+			},
+		},
+		{
+			Name:        "drift_backup_list",
+			Description: "List configured incremental backup tasks along with their last run timestamps and tracked file counts.",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			Name:        "drift_backup_save",
+			Description: "Create or update an incremental backup task (one-way append-only backup with configurable overwrite or version history).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name":          map[string]any{"type": "string", "description": "Unique backup task name (single path segment, e.g. 'work-docs')"},
+					"local_path":    map[string]any{"type": "string", "description": "Absolute path of local file or directory to back up"},
+					"target":        map[string]any{"type": "string", "description": "Target peer name (from saved_peers), URL, or tailcat:// address; empty defaults to server.remote_peer"},
+					"conflict_mode": map[string]any{"type": "string", "enum": []string{"keep_versions", "overwrite", "skip"}, "description": "Action when a source file is modified (default 'keep_versions')"},
+					"max_versions":  map[string]any{"type": "integer", "description": "Max archived versions per file (default 5; <0 for unlimited)"},
+					"ignore_git":    map[string]any{"type": "boolean", "description": "Ignore .git directory during scan (default true)"},
+					"extra_ignores": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Additional ignore patterns"},
+				},
+				"required": []string{"name", "local_path"},
+			},
+		},
+		{
+			Name:        "drift_backup_remove",
+			Description: "Remove a configured incremental backup task from drift.yaml (does not delete remote backed-up files).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{"type": "string", "description": "Backup task name to remove"},
+				},
+				"required": []string{"name"},
+			},
+		},
+		{
+			Name:        "drift_backup_run",
+			Description: "Trigger an incremental one-way backup by saved task name or ad-hoc local_path + target. Uses fast stat-only scanning and local state caching.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name":          map[string]any{"type": "string", "description": "Saved backup task name (or remote task name when using ad-hoc local_path)"},
+					"local_path":    map[string]any{"type": "string", "description": "Ad-hoc local file or directory path (omit when running a saved task by name)"},
+					"target":        map[string]any{"type": "string", "description": "Target peer name, URL, or tailcat:// address (optional override for saved tasks)"},
+					"conflict_mode": map[string]any{"type": "string", "enum": []string{"keep_versions", "overwrite", "skip"}, "description": "Optional override for conflict policy"},
+					"max_versions":  map[string]any{"type": "integer", "description": "Optional override for max archived versions per file"},
+					"ignore_git":    map[string]any{"type": "boolean", "description": "Ignore .git directory in ad-hoc mode (default true)"},
+					"extra_ignores": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Extra ignore patterns in ad-hoc mode"},
+					"full_check":    map[string]any{"type": "boolean", "description": "Ignore local state cache and reconcile against remote files (default false)"},
+				},
+			},
+		},
+		{
+			Name:        "drift_backup_versions",
+			Description: "List archived historical file versions and total space usage for a backup task on the remote peer.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name":   map[string]any{"type": "string", "description": "Saved backup task name or remote task name"},
+					"target": map[string]any{"type": "string", "description": "Optional target peer override"},
+				},
+				"required": []string{"name"},
+			},
+		},
+		{
+			Name:        "drift_backup_prune",
+			Description: "Prune archived historical file versions on the remote peer by keep_last, older_than_days, explicit paths, or all.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name":            map[string]any{"type": "string", "description": "Saved backup task name or remote task name"},
+					"target":          map[string]any{"type": "string", "description": "Optional target peer override"},
+					"paths":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Specific version_path entries to delete"},
+					"keep_last":       map[string]any{"type": "integer", "description": "Keep newest N archived versions per file"},
+					"older_than_days": map[string]any{"type": "integer", "description": "Delete archived versions older than D days"},
+					"all":             map[string]any{"type": "boolean", "description": "Delete all archived versions for this backup task"},
+				},
+				"required": []string{"name"},
 			},
 		},
 	}
@@ -898,6 +984,262 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			results = append(results, item)
 		}
 		return jsonResult(map[string]any{"ok": allOK, "results": results}, !allOK)
+
+	case "drift_backup_list":
+		cfg := s.loadCfg()
+		rows := make([]map[string]any, 0, len(cfg.Backups))
+		for _, b := range cfg.Backups {
+			row := map[string]any{
+				"name":          b.Name,
+				"local_path":    b.LocalPath,
+				"target":        b.Target,
+				"conflict_mode": b.ConflictMode,
+				"max_versions":  b.MaxVersions,
+				"ignore_git":    b.IgnoreGit,
+				"extra_ignores": b.ExtraIgnores,
+			}
+			if st := remote.LoadBackupTaskState(cfg, b, ""); st != nil {
+				row["last_updated_at"] = st.UpdatedAt
+				row["last_uploaded"] = st.LastUploaded
+				row["last_skipped"] = st.LastSkipped
+				row["last_bytes_sent"] = st.LastBytesSent
+				row["tracked_files"] = len(st.Files)
+			}
+			rows = append(rows, row)
+		}
+		return jsonResult(map[string]any{"ok": true, "backups": rows}, false)
+
+	case "drift_backup_save":
+		var in struct {
+			Name         string   `json:"name"`
+			LocalPath    string   `json:"local_path"`
+			Target       string   `json:"target"`
+			ConflictMode string   `json:"conflict_mode"`
+			MaxVersions  int      `json:"max_versions"`
+			IgnoreGit    *bool    `json:"ignore_git"`
+			ExtraIgnores []string `json:"extra_ignores"`
+		}
+		if err := json.Unmarshal(rawArgs, &in); err != nil {
+			return errResult("invalid arguments: " + err.Error())
+		}
+		cleanName, err := drop.SanitizeBackupTask(in.Name)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		localPath := strings.TrimSpace(in.LocalPath)
+		if localPath == "" {
+			return errResult("local_path is required")
+		}
+		cm, err := drop.NormalizeConflictMode(in.ConflictMode)
+		if err != nil {
+			return errResult(err.Error())
+		}
+		maxV := in.MaxVersions
+		if maxV == 0 {
+			maxV = drop.DefaultBackupMaxVersions
+		}
+		ignoreGit := true
+		if in.IgnoreGit != nil {
+			ignoreGit = *in.IgnoreGit
+		}
+		cfg := s.loadCfg()
+		task := config.BackupTaskConfig{
+			Name:         cleanName,
+			LocalPath:    localPath,
+			Target:       strings.TrimSpace(in.Target),
+			ConflictMode: cm,
+			MaxVersions:  maxV,
+			IgnoreGit:    ignoreGit,
+			ExtraIgnores: in.ExtraIgnores,
+		}
+		updated := false
+		for i := range cfg.Backups {
+			if cfg.Backups[i].Name == cleanName {
+				cfg.Backups[i] = task
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			cfg.Backups = append(cfg.Backups, task)
+		}
+		if err := config.Save(s.CfgPath, cfg); err != nil {
+			return errResult("save config failed: " + err.Error())
+		}
+		return jsonResult(map[string]any{"ok": true, "updated": updated, "backup": task}, false)
+
+	case "drift_backup_remove":
+		var in struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(rawArgs, &in); err != nil {
+			return errResult("invalid arguments: " + err.Error())
+		}
+		cfg := s.loadCfg()
+		target := strings.TrimSpace(in.Name)
+		next := make([]config.BackupTaskConfig, 0, len(cfg.Backups))
+		found := false
+		for _, b := range cfg.Backups {
+			if b.Name == target {
+				found = true
+				continue
+			}
+			next = append(next, b)
+		}
+		if !found {
+			return errResult(fmt.Sprintf("backup task %q not found", target))
+		}
+		cfg.Backups = next
+		if err := config.Save(s.CfgPath, cfg); err != nil {
+			return errResult("save config failed: " + err.Error())
+		}
+		return jsonResult(map[string]any{"ok": true, "removed": target}, false)
+
+	case "drift_backup_run":
+		var in struct {
+			Name         string   `json:"name"`
+			LocalPath    string   `json:"local_path"`
+			Target       string   `json:"target"`
+			ConflictMode string   `json:"conflict_mode"`
+			MaxVersions  int      `json:"max_versions"`
+			IgnoreGit    *bool    `json:"ignore_git"`
+			ExtraIgnores []string `json:"extra_ignores"`
+			FullCheck    bool     `json:"full_check"`
+		}
+		if err := json.Unmarshal(rawArgs, &in); err != nil {
+			return errResult("invalid arguments: " + err.Error())
+		}
+		cfg := s.loadCfg()
+		var task config.BackupTaskConfig
+		if strings.TrimSpace(in.LocalPath) == "" {
+			if strings.TrimSpace(in.Name) == "" {
+				return errResult("provide saved backup task 'name' or ad-hoc 'local_path'")
+			}
+			found, ferr := cfg.FindBackup(in.Name)
+			if ferr != nil {
+				return errResult(ferr.Error())
+			}
+			task = *found
+			if strings.TrimSpace(in.Target) != "" {
+				task.Target = strings.TrimSpace(in.Target)
+			}
+			if strings.TrimSpace(in.ConflictMode) != "" {
+				task.ConflictMode = in.ConflictMode
+			}
+			if in.MaxVersions != 0 {
+				task.MaxVersions = in.MaxVersions
+			}
+		} else {
+			taskName := strings.TrimSpace(in.Name)
+			if taskName == "" {
+				taskName = filepath.Base(filepath.Clean(in.LocalPath))
+			}
+			ignoreGit := true
+			if in.IgnoreGit != nil {
+				ignoreGit = *in.IgnoreGit
+			}
+			task = config.BackupTaskConfig{
+				Name:         taskName,
+				LocalPath:    strings.TrimSpace(in.LocalPath),
+				Target:       strings.TrimSpace(in.Target),
+				ConflictMode: in.ConflictMode,
+				MaxVersions:  in.MaxVersions,
+				IgnoreGit:    ignoreGit,
+				ExtraIgnores: in.ExtraIgnores,
+			}
+		}
+		summary, err := s.RunBackupFn(ctx, cfg, remote.BackupRunOptions{
+			Task:      task,
+			FullCheck: in.FullCheck,
+		})
+		if err != nil {
+			return jsonResult(map[string]any{"ok": false, "summary": summary, "error": err.Error()}, true)
+		}
+		return jsonResult(map[string]any{"ok": true, "summary": summary}, false)
+
+	case "drift_backup_versions":
+		var in struct {
+			Name   string `json:"name"`
+			Target string `json:"target"`
+		}
+		if err := json.Unmarshal(rawArgs, &in); err != nil {
+			return errResult("invalid arguments: " + err.Error())
+		}
+		cfg := s.loadCfg()
+		taskName := strings.TrimSpace(in.Name)
+		target := strings.TrimSpace(in.Target)
+		if b, err := cfg.FindBackup(taskName); err == nil {
+			taskName = b.Name
+			if target == "" {
+				target = b.Target
+			}
+		}
+		if taskName == "" {
+			return errResult("name is required")
+		}
+		res, out, err := s.ListBackupVersionsFn(ctx, cfg, target, taskName)
+		if err != nil {
+			return errResult("list backup versions failed: " + err.Error())
+		}
+		payload := map[string]any{
+			"ok":          true,
+			"task":        res.Task,
+			"count":       res.Count,
+			"total_bytes": res.TotalBytes,
+			"versions":    res.Versions,
+		}
+		if out.RouteKind != "" {
+			payload["route_kind"] = out.RouteKind
+		}
+		return jsonResult(payload, false)
+
+	case "drift_backup_prune":
+		var in struct {
+			Name          string   `json:"name"`
+			Target        string   `json:"target"`
+			Paths         []string `json:"paths"`
+			KeepLast      int      `json:"keep_last"`
+			OlderThanDays int      `json:"older_than_days"`
+			All           bool     `json:"all"`
+		}
+		if err := json.Unmarshal(rawArgs, &in); err != nil {
+			return errResult("invalid arguments: " + err.Error())
+		}
+		if !in.All && in.KeepLast <= 0 && in.OlderThanDays <= 0 && len(in.Paths) == 0 {
+			return errResult("specify at least one of all, keep_last, older_than_days, or paths")
+		}
+		cfg := s.loadCfg()
+		taskName := strings.TrimSpace(in.Name)
+		target := strings.TrimSpace(in.Target)
+		if b, err := cfg.FindBackup(taskName); err == nil {
+			taskName = b.Name
+			if target == "" {
+				target = b.Target
+			}
+		}
+		if taskName == "" {
+			return errResult("name is required")
+		}
+		res, out, err := s.PruneBackupVersionsFn(ctx, cfg, target, drop.BackupPruneRequest{
+			Task:          taskName,
+			Paths:         in.Paths,
+			KeepLast:      in.KeepLast,
+			OlderThanDays: in.OlderThanDays,
+			All:           in.All,
+		})
+		if err != nil {
+			return errResult("prune backup versions failed: " + err.Error())
+		}
+		payload := map[string]any{
+			"ok":          true,
+			"task":        res.Task,
+			"deleted":     res.Deleted,
+			"freed_bytes": res.FreedBytes,
+		}
+		if out.RouteKind != "" {
+			payload["route_kind"] = out.RouteKind
+		}
+		return jsonResult(payload, false)
 
 	default:
 		return errResult("unknown tool: " + name)

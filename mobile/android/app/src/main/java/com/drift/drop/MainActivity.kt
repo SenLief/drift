@@ -20,6 +20,15 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { /* optional: foreground service still operates even if user declines notifications */ }
 
+    private var pendingMediaPermCallback: ((Boolean) -> Unit)? = null
+    private val mediaPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val granted = grants.values.any { it }
+        pendingMediaPermCallback?.invoke(granted)
+        pendingMediaPermCallback = null
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -31,6 +40,7 @@ class MainActivity : ComponentActivity() {
             DriftAppRoot(
                 repo = repo,
                 onRequestNotificationPermission = { ensureNotificationPermission() },
+                onRequestMediaPermissions = { cb -> ensureMediaPermissions(cb) },
             )
         }
     }
@@ -76,5 +86,22 @@ class MainActivity : ComponentActivity() {
         if (!granted) {
             notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+
+    private fun ensureMediaPermissions(onResult: (Boolean) -> Unit) {
+        val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        val already = perms.any {
+            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+        }
+        if (already) {
+            onResult(true)
+            return
+        }
+        pendingMediaPermCallback = onResult
+        mediaPermLauncher.launch(perms)
     }
 }

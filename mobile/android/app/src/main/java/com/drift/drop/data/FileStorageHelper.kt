@@ -185,6 +185,10 @@ class FileStorageHelper(private val context: Context) {
             stagingDir.listFiles()?.forEach { runCatching { it.delete() } }
         }
         runCatching {
+            val backupStagingDir = File(context.cacheDir, "backup_staging")
+            backupStagingDir.listFiles()?.forEach { runCatching { it.delete() } }
+        }
+        runCatching {
             val cutoff = System.currentTimeMillis() - 2 * 60 * 60 * 1000L
             val incomingDir = File(context.filesDir, "incoming")
             incomingDir.walkBottomUp().forEach { f ->
@@ -304,6 +308,90 @@ class FileStorageHelper(private val context: Context) {
             context.startActivity(intent)
             true
         }.getOrDefault(false)
+    }
+
+    fun openLocalFile(absPath: String): Boolean {
+        val f = File(absPath)
+        if (!f.isFile) return false
+        val uri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
+        }.getOrNull() ?: return false
+        return openFile(uri.toString(), guessMimeType(f.name))
+    }
+
+    fun shareLocalFile(absPath: String): Boolean {
+        val f = File(absPath)
+        if (!f.isFile) return false
+        val uri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
+        }.getOrNull() ?: return false
+        return shareFile(uri.toString(), guessMimeType(f.name))
+    }
+
+    /**
+     * Copies a received backup file into a user-chosen SAF DocumentTree directory
+     * (creating intermediate subdirectories as needed and replacing any existing file of the same name).
+     */
+    fun mirrorFileToDocumentTree(
+        srcFile: File,
+        relPath: String,
+        treeUri: Uri,
+        subRoot: String? = null,
+    ): Boolean {
+        if (!srcFile.isFile) return false
+        return runCatching {
+            var curDir = DocumentFile.fromTreeUri(context, treeUri) ?: return@runCatching false
+            val segments = buildList {
+                if (!subRoot.isNullOrBlank()) add(sanitizeSegment(subRoot))
+                relPath.split('/').filter { it.isNotBlank() && it != "." && it != ".." }
+                    .forEach { add(sanitizeSegment(it)) }
+            }
+            if (segments.isEmpty()) return@runCatching false
+            for (i in 0 until segments.lastIndex) {
+                val seg = segments[i]
+                val existing = curDir.findFile(seg)
+                curDir = if (existing != null && existing.isDirectory) {
+                    existing
+                } else {
+                    curDir.createDirectory(seg) ?: return@runCatching false
+                }
+            }
+            val fileName = segments.last()
+            val mime = guessMimeType(fileName)
+            curDir.findFile(fileName)?.let { prev ->
+                if (prev.isFile) prev.delete()
+            }
+            val dst = curDir.createFile(mime, fileName) ?: return@runCatching false
+            context.contentResolver.openOutputStream(dst.uri, "wt")?.use { out ->
+                FileInputStream(srcFile).use { input ->
+                    input.copyTo(out, bufferSize = 64 * 1024)
+                }
+            } ?: return@runCatching false
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Mirrors all non-internal files from srcDir into the user-chosen SAF DocumentTree.
+     */
+    fun mirrorDirectoryToDocumentTree(
+        srcDir: File,
+        treeUri: Uri,
+        subRoot: String? = null,
+    ): Int {
+        if (!srcDir.isDirectory) return 0
+        var count = 0
+        srcDir.walkTopDown().forEach { f ->
+            if (!f.isFile) return@forEach
+            val rel = f.relativeTo(srcDir).invariantSeparatorsPath
+            if (rel == ".drift-versions" || rel.startsWith(".drift-versions/") || f.name.endsWith(".drift-part")) {
+                return@forEach
+            }
+            if (mirrorFileToDocumentTree(f, rel, treeUri, subRoot)) {
+                count++
+            }
+        }
+        return count
     }
 
     fun shareFile(uriString: String, mimeType: String): Boolean {

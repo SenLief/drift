@@ -2,5 +2,6 @@
 <paths>
     <external-files-path name="drift_received" path="." />
     <files-path name="internal_received" path="incoming/" />
+    <files-path name="internal_backups" path="backups/" />
     <cache-path name="cache_files" path="." />
 </paths>

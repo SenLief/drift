@@ -51,6 +51,10 @@ func (a *driftApp) handleIncomingDropOffer(o drop.OfferRequest) bool {
 
 func (a *driftApp) onDropRecvProgress(p drop.TransferProgress) {
 	a.runOnMain(func() {
+		if p.BackupTask != "" {
+			a.backupRecvProg.Set(p)
+			return
+		}
 		a.dropRecvProg.Set(p)
 	})
 }
@@ -346,8 +350,8 @@ func (a *driftApp) setDropServerEnabled(want bool) {
 	}
 }
 
-func (a *driftApp) toggleDropServer() {
-	a.setDropServerEnabled(!a.isDropServerRunning())
+func (a *driftApp) toggleUnifiedDrop() {
+	a.dropUnifiedOn.Set(!a.dropUnifiedOn.Peek())
 }
 
 func (a *driftApp) startDropServer() {

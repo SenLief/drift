@@ -180,8 +180,8 @@ func main() {
 				{Label: "启动 / 停止自动同步盘", Click: func(*mygo.MenuItem, *mygo.Window) {
 					win.Update(app.toggleDriveDaemon)
 				}},
-				{Label: "开启 / 关闭快传接收", Click: func(*mygo.MenuItem, *mygo.Window) {
-					win.Update(app.toggleDropServer)
+				{Label: "开启 / 关闭接收服务", Click: func(*mygo.MenuItem, *mygo.Window) {
+					win.Update(app.toggleUnifiedDrop)
 				}},
 				{Label: "打开快传接收目录", Click: func(*mygo.MenuItem, *mygo.Window) {
 					win.Update(func() {

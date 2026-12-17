@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
@@ -35,6 +36,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.drift.drop.data.DriftRepository
 import com.drift.drop.ui.components.OfferApprovalDialog
+import com.drift.drop.ui.screens.BackupScreen
 import com.drift.drop.ui.screens.ReceiveScreen
 import com.drift.drop.ui.screens.SendScreen
 import com.drift.drop.ui.screens.SettingsScreen
@@ -45,9 +47,12 @@ import kotlinx.coroutines.launch
 fun DriftAppRoot(
     repo: DriftRepository,
     onRequestNotificationPermission: () -> Unit,
+    onRequestMediaPermissions: ((Boolean) -> Unit) -> Unit = { it(true) },
 ) {
     val settings by repo.settings.collectAsState()
     val recvState by repo.receiverState.collectAsState()
+    val backupRunStatus by repo.backupRunStatus.collectAsState()
+    val backupRecvProgress by repo.backupRecvProgress.collectAsState()
     val pendingOffer by repo.pendingOffer.collectAsState()
     val pendingDerpSync by repo.pendingDerpSync.collectAsState()
 
@@ -121,6 +126,22 @@ fun DriftAppRoot(
                     NavigationBarItem(
                         selected = currentTab == 2,
                         onClick = { currentTab = 2 },
+                        icon = {
+                            BadgedBox(
+                                badge = {
+                                    if (backupRunStatus.running || backupRunStatus.verifying || backupRecvProgress != null) {
+                                        Badge()
+                                    }
+                                },
+                            ) {
+                                Icon(Icons.Outlined.CloudUpload, contentDescription = "备份")
+                            }
+                        },
+                        label = { Text("备份") },
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == 3,
+                        onClick = { currentTab = 3 },
                         icon = { Icon(Icons.Outlined.Settings, contentDescription = "设置") },
                         label = { Text("设置") },
                     )
@@ -140,6 +161,12 @@ fun DriftAppRoot(
                     1 -> ReceiveScreen(
                         repo = repo,
                         onRequestNotificationPermission = onRequestNotificationPermission,
+                        onShowToast = showToast,
+                    )
+                    2 -> BackupScreen(
+                        repo = repo,
+                        onRequestNotificationPermission = onRequestNotificationPermission,
+                        onRequestMediaPermissions = onRequestMediaPermissions,
                         onShowToast = showToast,
                     )
                     else -> SettingsScreen(

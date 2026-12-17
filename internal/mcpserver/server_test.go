@@ -13,6 +13,7 @@ import (
 	"github.com/drift/drift/internal/config"
 	"github.com/drift/drift/internal/drop"
 	"github.com/drift/drift/internal/droptransport"
+	"github.com/drift/drift/internal/remote"
 )
 
 func callStdio(t *testing.T, srv *Server, reqs ...map[string]any) []rpcResponse {
@@ -367,5 +368,104 @@ func TestMCPDropUsesDualPathLANFirstRoute(t *testing.T) {
 	first := saved[0].(map[string]any)
 	if first["route_kind"] != "lan" || first["online"] != true {
 		t.Fatalf("expected MCP probe to report route_kind=lan, got %+v", first)
+	}
+}
+
+func TestMCPBackupToolsCRUDRunVersionsAndPrune(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "drift.yaml")
+	cfg := config.DefaultConfig()
+	cfg.MCP.APIKey = "drift_mcp_backup_key"
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewWithKey(cfgPath, cfg.MCP.APIKey)
+	var gotRunOpts remote.BackupRunOptions
+	var gotPruneReq drop.BackupPruneRequest
+	srv.RunBackupFn = func(_ context.Context, _ *config.Config, opts remote.BackupRunOptions) (remote.BackupRunSummary, error) {
+		gotRunOpts = opts
+		return remote.BackupRunSummary{
+			TaskName:     opts.Task.Name,
+			LocalPath:    opts.Task.LocalPath,
+			Target:       opts.Task.Target,
+			ConflictMode: opts.Task.ConflictMode,
+			Scanned:      12,
+			Uploaded:     3,
+			SkippedLocal: 9,
+			BytesSent:    4096,
+			RouteKind:    "lan",
+			ConnSummary:  "局域网直连 (2ms)",
+		}, nil
+	}
+	srv.ListBackupVersionsFn = func(_ context.Context, _ *config.Config, target, taskName string) (drop.BackupVersionsResponse, droptransport.PeerCheckOutcome, error) {
+		return drop.BackupVersionsResponse{
+			Task:       taskName,
+			Count:      2,
+			TotalBytes: 2048,
+			Versions: []drop.BackupVersionEntry{
+				{VersionPath: "a~20261217-170000.txt", OrigRelPath: "a.txt", Timestamp: "20261217-170000", Size: 1024},
+			},
+		}, droptransport.PeerCheckOutcome{RouteKind: "lan"}, nil
+	}
+	srv.PruneBackupVersionsFn = func(_ context.Context, _ *config.Config, _ string, req drop.BackupPruneRequest) (drop.BackupPruneResponse, droptransport.PeerCheckOutcome, error) {
+		gotPruneReq = req
+		return drop.BackupPruneResponse{Task: req.Task, Deleted: 1, FreedBytes: 1024}, droptransport.PeerCheckOutcome{RouteKind: "lan"}, nil
+	}
+
+	docsDir := filepath.Join(tmp, "docs")
+	resps := callStdio(t, srv,
+		map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{
+				"name": "drift_backup_save",
+				"arguments": map[string]any{
+					"name":          "work-docs",
+					"local_path":    docsDir,
+					"target":        "NAS",
+					"conflict_mode": "keep_versions",
+					"max_versions":  5,
+				},
+			},
+		},
+		map[string]any{
+			"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+			"params": map[string]any{"name": "drift_backup_list", "arguments": map[string]any{}},
+		},
+		map[string]any{
+			"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+			"params": map[string]any{"name": "drift_backup_run", "arguments": map[string]any{"name": "work-docs", "full_check": true}},
+		},
+		map[string]any{
+			"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+			"params": map[string]any{"name": "drift_backup_versions", "arguments": map[string]any{"name": "work-docs"}},
+		},
+		map[string]any{
+			"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+			"params": map[string]any{"name": "drift_backup_prune", "arguments": map[string]any{"name": "work-docs", "keep_last": 1}},
+		},
+		map[string]any{
+			"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+			"params": map[string]any{"name": "drift_backup_remove", "arguments": map[string]any{"name": "work-docs"}},
+		},
+	)
+
+	listOut := extractToolJSON(t, resps[1])
+	if len(listOut["backups"].([]any)) != 1 {
+		t.Fatalf("expected 1 saved backup, got %+v", listOut)
+	}
+	if gotRunOpts.Task.Name != "work-docs" || gotRunOpts.Task.Target != "NAS" || !gotRunOpts.FullCheck {
+		t.Fatalf("unexpected RunBackupFn opts: %+v", gotRunOpts)
+	}
+	verOut := extractToolJSON(t, resps[3])
+	if int(verOut["count"].(float64)) != 2 {
+		t.Fatalf("unexpected versions result: %+v", verOut)
+	}
+	if gotPruneReq.Task != "work-docs" || gotPruneReq.KeepLast != 1 {
+		t.Fatalf("unexpected prune request: %+v", gotPruneReq)
+	}
+	rmOut := extractToolJSON(t, resps[5])
+	if rmOut["removed"] != "work-docs" {
+		t.Fatalf("unexpected remove result: %+v", rmOut)
 	}
 }

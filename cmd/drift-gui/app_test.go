@@ -18,6 +18,7 @@ import (
 	"github.com/drift/drift/internal/config"
 	"github.com/drift/drift/internal/drop"
 	"github.com/drift/drift/internal/droptransport"
+	"github.com/drift/drift/internal/remote"
 	"github.com/drift/drift/internal/tunnel"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -1124,5 +1125,98 @@ func TestBuildUnifiedDropPeersNodeKeyDeduplicationAndLANFanOut(t *testing.T) {
 	})
 	if maxInFlight.Load() < 2 {
 		t.Fatalf("expected confirmed LAN dual-stack targets to fan out concurrently, maxInFlight=%d", maxInFlight.Load())
+	}
+}
+
+func TestStandaloneBackupCRUDRunVersionsPruneAndSettings(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "drift.yaml")
+	cfg := config.DefaultConfig()
+	cfg.Server.KeyFile = filepath.Join(tmp, "key.json")
+	cfg.Drop.ReceiveDir = filepath.Join(tmp, "recv")
+
+	app := newApp(cfg, cfgPath)
+	defer app.shutdownAll()
+
+	// 1. Add backup task via modal form.
+	app.openAddBackup()
+	app.bfName.Set("work-docs")
+	app.bfLocalPath.Set(filepath.Join(tmp, "docs"))
+	app.bfTarget.Set("NAS")
+	app.bfConflictIdx.Set(0) // keep_versions
+	app.bfMaxVersions.Set("5")
+	app.bfIgnoreGit.Set(true)
+	app.bfExtraIgnores.Set("*.log, dist/")
+	app.saveBackupForm()
+
+	if app.backupModalOpen.Peek() {
+		t.Fatalf("expected backup modal to close, err=%q", app.bfError.Peek())
+	}
+	if len(app.backups.Peek()) != 1 || app.backups.Peek()[0].Name != "work-docs" {
+		t.Fatalf("unexpected backups slice: %+v", app.backups.Peek())
+	}
+
+	// 2. Run backup task via injected runBackupFn and verify UI state updates.
+	var gotOpts remote.BackupRunOptions
+	app.runBackupFn = func(_ context.Context, _ *config.Config, opts remote.BackupRunOptions) (remote.BackupRunSummary, error) {
+		gotOpts = opts
+		return remote.BackupRunSummary{
+			TaskName:     opts.Task.Name,
+			Scanned:      10,
+			Uploaded:     2,
+			SkippedLocal: 8,
+			BytesSent:    2048,
+			ConnSummary:  "局域网直连 (2ms)",
+			ScanMs:       12,
+		}, nil
+	}
+	app.runBackupTask("work-docs", false)
+	app.bgWG.Wait()
+	if gotOpts.Task.Name != "work-docs" || gotOpts.FullCheck {
+		t.Fatalf("unexpected runBackupFn opts: %+v", gotOpts)
+	}
+	st := app.backupStates.Peek()["work-docs"]
+	if st.Busy || st.IsError || !strings.Contains(st.Message, "已备份 2 项") {
+		t.Fatalf("unexpected backup state after run: %+v", st)
+	}
+
+	// 3. Open versions modal and prune.
+	var gotPrune drop.BackupPruneRequest
+	app.listBackupVersFn = func(_ context.Context, _ *config.Config, _, task string) (drop.BackupVersionsResponse, droptransport.PeerCheckOutcome, error) {
+		return drop.BackupVersionsResponse{
+			Task:       task,
+			Count:      1,
+			TotalBytes: 1024,
+			Versions:   []drop.BackupVersionEntry{{VersionPath: "a~20261217-170000.txt", OrigRelPath: "a.txt", Timestamp: "20261217-170000", Size: 1024}},
+		}, droptransport.PeerCheckOutcome{RouteKind: "lan"}, nil
+	}
+	app.pruneBackupVersFn = func(_ context.Context, _ *config.Config, _ string, req drop.BackupPruneRequest) (drop.BackupPruneResponse, droptransport.PeerCheckOutcome, error) {
+		gotPrune = req
+		return drop.BackupPruneResponse{Task: req.Task, Deleted: 1, FreedBytes: 1024}, droptransport.PeerCheckOutcome{RouteKind: "lan"}, nil
+	}
+	app.openBackupVersions("work-docs")
+	app.bgWG.Wait()
+	if len(app.bvVersions.Peek()) != 1 || app.bvTotalBytes.Peek() != 1024 {
+		t.Fatalf("unexpected loaded versions: %+v bytes=%d", app.bvVersions.Peek(), app.bvTotalBytes.Peek())
+	}
+	app.pruneBackupVersions(drop.BackupPruneRequest{All: true})
+	app.bgWG.Wait()
+	if !gotPrune.All || gotPrune.Task != "work-docs" {
+		t.Fatalf("unexpected prune request: %+v", gotPrune)
+	}
+
+	// 4. Settings backup dir persistence.
+	customBackupDir := filepath.Join(tmp, "custom-backups")
+	app.setBackupDir.Set(customBackupDir)
+	app.saveSettingsForm()
+	if app.cfg.Drop.BackupDir != customBackupDir {
+		t.Fatalf("expected backup dir persisted, got %+v", app.cfg.Drop)
+	}
+
+	// 5. Delete backup task.
+	app.requestDeleteBackup("work-docs")
+	app.confirmDeleteBackup()
+	if len(app.backups.Peek()) != 0 {
+		t.Fatalf("expected 0 backups after delete, got %+v", app.backups.Peek())
 	}
 }

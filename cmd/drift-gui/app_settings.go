@@ -31,6 +31,7 @@ func (a *driftApp) resetSettingsForm() {
 	a.setEnableTailcat.Set(a.cfg.Drop.EnableTailcat)
 	a.setDropPort.Set(strconv.Itoa(a.cfg.Drop.Port))
 	a.setReceiveDir.Set(a.cfg.Drop.ReceiveDir)
+	a.setBackupDir.Set(a.cfg.Drop.BackupDir)
 	a.setAutoAccept.Set(a.cfg.Drop.AutoAccept)
 	a.setUseCustomDERP.Set(a.cfg.Server.EffectiveUseCustomDERP())
 	a.setDERPFallbackPublic.Set(a.cfg.Server.DERPFallbackPublic)
@@ -257,6 +258,7 @@ func (a *driftApp) saveSettingsForm() {
 	a.cfg.Drop.EnableTailcat = a.setEnableTailcat.Peek()
 	a.cfg.Drop.Port = dropPort
 	a.cfg.Drop.ReceiveDir = strings.TrimSpace(a.setReceiveDir.Peek())
+	a.cfg.Drop.BackupDir = strings.TrimSpace(a.setBackupDir.Peek())
 	a.cfg.Drop.AutoAccept = a.setAutoAccept.Peek()
 	a.cfg.Server.UseCustomDERP = a.setUseCustomDERP.Peek()
 	a.cfg.Server.DERPFallbackPublic = a.setDERPFallbackPublic.Peek()
@@ -264,7 +266,12 @@ func (a *driftApp) saveSettingsForm() {
 
 	a.activeDropPort.Set(a.cfg.Drop.Port)
 	a.activeReceiveDir.Set(a.cfg.Drop.ReceiveDir)
+	a.activeBackupDir.Set(a.cfg.Drop.BackupDir)
 	a.autoAcceptAtomic.Store(a.cfg.Drop.AutoAccept)
+	if a.dropHost != nil {
+		a.dropHost.SetBackupDir(a.cfg.Drop.BackupDir)
+	}
+	a.refreshIncomingBackups()
 
 	if err := a.saveConfig(a.cfgPath, a.cfg); err != nil {
 		a.appendLog("err", "Settings", "保存配置失败: "+err.Error())

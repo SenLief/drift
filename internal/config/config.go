@@ -26,12 +26,13 @@ const (
 )
 
 type Config struct {
-	DeviceName string          `yaml:"device_name"`
-	Server     ServerConfig    `yaml:"server"`
-	Drive      DriveConfig     `yaml:"drive"`
-	Drop       DropConfig      `yaml:"drop"`
-	MCP        MCPConfig       `yaml:"mcp,omitempty"`
-	Projects   []ProjectConfig `yaml:"projects"`
+	DeviceName string             `yaml:"device_name"`
+	Server     ServerConfig       `yaml:"server"`
+	Drive      DriveConfig        `yaml:"drive"`
+	Drop       DropConfig         `yaml:"drop"`
+	MCP        MCPConfig          `yaml:"mcp,omitempty"`
+	Projects   []ProjectConfig    `yaml:"projects"`
+	Backups    []BackupTaskConfig `yaml:"backups,omitempty"`
 }
 
 type MCPConfig struct {
@@ -153,13 +154,26 @@ func (p SavedPeer) EffectiveTailcatAddr() string {
 }
 
 type DropConfig struct {
-	EnableLAN     bool        `yaml:"enable_lan"`
-	EnableTailcat bool        `yaml:"enable_tailcat,omitempty"`
-	MulticastAddr string      `yaml:"multicast_addr"`
-	Port          int         `yaml:"port"`
-	ReceiveDir    string      `yaml:"receive_dir"`
-	AutoAccept    bool        `yaml:"auto_accept"`
-	SavedPeers    []SavedPeer `yaml:"saved_peers,omitempty"`
+	EnableLAN       bool        `yaml:"enable_lan"`
+	EnableTailcat   bool        `yaml:"enable_tailcat,omitempty"`
+	MulticastAddr   string      `yaml:"multicast_addr"`
+	Port            int         `yaml:"port"`
+	ReceiveDir      string      `yaml:"receive_dir"`
+	BackupDir       string      `yaml:"backup_dir,omitempty"`
+	AutoAccept      bool        `yaml:"auto_accept"`
+	SavedPeers      []SavedPeer `yaml:"saved_peers,omitempty"`
+}
+
+// BackupTaskConfig defines a standalone incremental backup task (one-way append-only
+// transfer with fast stat scanning, local state index, and optional remote versioning).
+type BackupTaskConfig struct {
+	Name         string   `yaml:"name" json:"name"`
+	LocalPath    string   `yaml:"local_path" json:"local_path"`
+	Target       string   `yaml:"target,omitempty" json:"target,omitempty"`               // saved peer name, NodeKey, tc..., or http://...; empty falls back to server.remote_peer
+	ConflictMode string   `yaml:"conflict_mode,omitempty" json:"conflict_mode,omitempty"` // keep_versions (default) | overwrite | skip
+	MaxVersions  int      `yaml:"max_versions,omitempty" json:"max_versions,omitempty"`   // 0=default(5), <0=unlimited, >0=keep N
+	IgnoreGit    bool     `yaml:"ignore_git,omitempty" json:"ignore_git,omitempty"`
+	ExtraIgnores []string `yaml:"extra_ignores,omitempty" json:"extra_ignores,omitempty"`
 }
 
 // NormalizeDropAddr trims whitespace and prepends "tailcat://" when the user pastes
@@ -226,6 +240,7 @@ func DefaultConfig() *Config {
 			AutoAccept:    false,
 		},
 		Projects: []ProjectConfig{},
+		Backups:  []BackupTaskConfig{},
 	}
 }
 
@@ -356,6 +371,33 @@ func (c *Config) normalize() error {
 			return fmt.Errorf("project %q: invalid mode %q (want %q or %q)", p.Name, p.Mode, ModeManual, ModeDrive)
 		}
 	}
+
+	seenBackup := make(map[string]struct{}, len(c.Backups))
+	for i := range c.Backups {
+		b := &c.Backups[i]
+		name, err := drop.SanitizeBackupTask(b.Name)
+		if err != nil {
+			return fmt.Errorf("backup[%d]: %w", i, err)
+		}
+		b.Name = name
+		if _, dup := seenBackup[b.Name]; dup {
+			return fmt.Errorf("duplicate backup task name %q", b.Name)
+		}
+		seenBackup[b.Name] = struct{}{}
+		b.LocalPath = strings.TrimSpace(b.LocalPath)
+		if b.LocalPath == "" {
+			return fmt.Errorf("backup %q: local_path must not be empty", b.Name)
+		}
+		b.Target = strings.TrimSpace(b.Target)
+		cm, err := drop.NormalizeConflictMode(b.ConflictMode)
+		if err != nil {
+			return fmt.Errorf("backup %q: %w", b.Name, err)
+		}
+		b.ConflictMode = cm
+		if b.MaxVersions == 0 {
+			b.MaxVersions = drop.DefaultBackupMaxVersions
+		}
+	}
 	return nil
 }
 
@@ -398,4 +440,14 @@ func (c *Config) FindProject(name string) (*ProjectConfig, error) {
 		}
 	}
 	return nil, fmt.Errorf("project %q not found in config", name)
+}
+
+func (c *Config) FindBackup(name string) (*BackupTaskConfig, error) {
+	name = strings.TrimSpace(name)
+	for i := range c.Backups {
+		if c.Backups[i].Name == name {
+			return &c.Backups[i], nil
+		}
+	}
+	return nil, fmt.Errorf("backup task %q not found in config", name)
 }
