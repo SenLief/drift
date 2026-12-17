@@ -152,8 +152,16 @@ EOF
     exit 1
   fi
 
-  # Export PKCS#12 (compatible with OpenSSL 3/4, LibreSSL, macOS Keychain, rcodesign & osslsigncode)
-  if ! OUT="$(openssl pkcs12 -export \
+  # Export PKCS#12 using native LibreSSL on macOS (or OpenSSL -legacy fallback) so macOS Keychain
+  # `security import`, rcodesign, and osslsigncode all accept the container without MAC errors.
+  local pkcs12_bin="openssl"
+  local extra_flags=()
+  if [ "$(uname -s)" = "Darwin" ] && [ -x "/usr/bin/openssl" ]; then
+    pkcs12_bin="/usr/bin/openssl"
+  elif openssl pkcs12 -help 2>&1 | grep -q -- "-legacy"; then
+    extra_flags=(-legacy)
+  fi
+  if ! OUT="$("${pkcs12_bin}" pkcs12 -export "${extra_flags[@]}" \
     -inkey "${tmp_dir}/key.pem" \
     -in "${tmp_dir}/cert.pem" \
     -name "${friendly}" \
