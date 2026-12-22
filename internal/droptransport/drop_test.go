@@ -214,6 +214,62 @@ func TestResolveAndVerifyPeerUnreachableSetsNegativeCache(t *testing.T) {
 	}
 }
 
+func TestProbeFreshLANCandidatesUpgradesToReachableHotspotAndPreservesAddr(t *testing.T) {
+	ResetLANDropCache()
+	prevAllow := allowLoopbackFreshLANForTest
+	allowLoopbackFreshLANForTest = true
+	defer func() { allowLoopbackFreshLANForTest = prevAllow }()
+
+	// Allocate a closed listener to simulate an unreachable primary Wi-Fi IP.
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadURL := "http://" + deadLn.Addr().String()
+	_ = deadLn.Close()
+
+	// Live listener simulates a reachable secondary Personal Hotspot IP.
+	liveLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer liveLn.Close()
+	liveURL := "http://" + liveLn.Addr().String()
+
+	const tok = "pair-tok-hotspot"
+	rec := drop.NewReceiver(t.TempDir(), func(drop.OfferRequest) bool { return true })
+	rec.OnPairCheck = func(req drop.PairCheckRequest) drop.PairCheckResponse {
+		return drop.PairCheckResponse{
+			Valid:      req.PairToken == tok,
+			DeviceName: "Hotspot-Host",
+			NodeKey:    "nodekey:hotspot-host",
+			// Server still reports deadURL as its primary LANURL while listing liveURL in LANURLs.
+			LANURL:  deadURL,
+			LANURLs: []string{deadURL, liveURL},
+		}
+	}
+	go rec.Serve(liveLn)
+	defer rec.Shutdown(context.Background())
+
+	cands := collectFreshLANCandidates(deadURL, []string{deadURL, liveURL}, "", SelfAnnounce{
+		DeviceName: "Client",
+		NodeKey:    "nodekey:client",
+	})
+	if len(cands) != 2 {
+		t.Fatalf("expected 2 deduplicated candidates, got %v", cands)
+	}
+	out, ok := probeFreshLANCandidates(context.Background(), "", cands, tok, SelfAnnounce{
+		DeviceName: "Client",
+		NodeKey:    "nodekey:client",
+	}, 900*time.Millisecond)
+	if !ok || out.Status != PeerStatusOnline || out.RouteKind != "lan" {
+		t.Fatalf("expected parallel candidate upgrade to succeed, got ok=%v out=%+v", ok, out)
+	}
+	if out.ActiveURL != liveURL || out.PeerLANURL != liveURL {
+		t.Fatalf("expected ActiveURL & PeerLANURL preserved as reachable %q, got ActiveURL=%q PeerLANURL=%q", liveURL, out.ActiveURL, out.PeerLANURL)
+	}
+}
+
 func TestCheckPairHTTP5xxNotMisclassifiedAsUnpaired(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "temporary overload", http.StatusServiceUnavailable)

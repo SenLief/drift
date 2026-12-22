@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,9 +44,10 @@ type Engine struct {
 	dropKey string
 	nodeKey string
 
-	netMu       sync.RWMutex
-	wifiIPv4    string
-	wifiIfIndex int
+	netMu        sync.RWMutex
+	lanIPv4s     []string
+	lanIfIndices []int
+	lanIfAddrs   []string
 
 	// Foreground LAN auto-discovery (active only while app is in foreground)
 	fgDiscMu     sync.Mutex
@@ -306,17 +308,30 @@ func (e *Engine) emitProgress(ev ProgressEvent) {
 	}
 }
 
-func (e *Engine) resolveLANHost() string {
+func (e *Engine) snapshotLANBindings() (primaryIP string, primaryIfIdx int, ips []string, ifIndices []int, ifAddrs []string) {
 	e.netMu.RLock()
-	wifi := strings.TrimSpace(e.wifiIPv4)
+	ips = append([]string(nil), e.lanIPv4s...)
+	ifIndices = append([]int(nil), e.lanIfIndices...)
+	ifAddrs = append([]string(nil), e.lanIfAddrs...)
 	e.netMu.RUnlock()
-	if ip := net.ParseIP(wifi); ip != nil && ip.To4() != nil {
-		return ip.To4().String()
+	if len(ips) > 0 {
+		primaryIP = ips[0]
 	}
-	if ips := drop.LocalLANIPs(); len(ips) > 0 {
-		return ips[0]
+	if len(ifIndices) > 0 {
+		primaryIfIdx = ifIndices[0]
 	}
-	return "127.0.0.1"
+	return primaryIP, primaryIfIdx, ips, ifIndices, ifAddrs
+}
+
+func (e *Engine) resolveLANHosts() []string {
+	_, _, ips, _, _ := e.snapshotLANBindings()
+	if len(ips) > 0 {
+		return ips
+	}
+	if local := drop.LocalLANIPs(); len(local) > 0 {
+		return local
+	}
+	return []string{"127.0.0.1"}
 }
 
 func newRandomID(prefix string) string {
@@ -638,11 +653,17 @@ func (e *Engine) ProbeDERPNodes(nodesJSON string) (string, error) {
 }
 
 func (e *Engine) selfAnnounce() droptransport.SelfAnnounce {
+	hs := e.host.State()
 	st := e.snapshotReceiverState()
+	lanURLs := append([]string(nil), hs.LANURLs...)
+	if len(lanURLs) == 0 && st.LANURL != "" {
+		lanURLs = []string{st.LANURL}
+	}
 	return droptransport.SelfAnnounce{
 		DeviceName: st.DeviceName,
 		NodeKey:    e.nodeKey,
 		LANURL:     st.LANURL,
+		LANURLs:    lanURLs,
 		TailcatURL: st.TailcatURL,
 		DERPNodes:  e.activeCustomDERPNodes(),
 	}
@@ -759,6 +780,7 @@ func (e *Engine) PairByQR(rawQR string) (string, error) {
 		PeerName:       self.DeviceName,
 		PeerNodeKey:    self.NodeKey,
 		PeerLANURL:     self.LANURL,
+		PeerLANURLs:    self.LANURLs,
 		PeerTailcatURL: self.TailcatURL,
 		PairToken:      pairToken,
 		DERPNodes:      self.DERPNodes,
@@ -767,10 +789,11 @@ func (e *Engine) PairByQR(rawQR string) (string, error) {
 		return "", err
 	}
 
-	lan := strings.TrimSpace(resp.LANURL)
-	if lan == "" {
-		lan = parsed.LANURL
-	}
+	lanCands := make([]string, 0, 2+len(resp.LANURLs))
+	lanCands = append(lanCands, resp.LANURL)
+	lanCands = append(lanCands, resp.LANURLs...)
+	lanCands = append(lanCands, parsed.LANURL)
+	lan := drop.PickBestLANURLForLocal(lanCands, self.AllLANURLs())
 	tc := NormalizeAddr(resp.TailcatURL)
 	if tc == "" {
 		tc = parsed.TailcatURL
@@ -871,17 +894,19 @@ func (e *Engine) VerifyPeers(peersJSON string) (string, error) {
 }
 
 func (e *Engine) buildLANConfig(cfg EngineConfig) dropengine.LANConfig {
-	e.netMu.RLock()
-	wifiIfIdx := e.wifiIfIndex
-	e.netMu.RUnlock()
+	_, wifiIfIdx, _, lanIfIndices, lanIfAddrs := e.snapshotLANBindings()
+	hosts := e.resolveLANHosts()
 	return dropengine.LANConfig{
 		Port:           cfg.Port,
 		ReceiveDir:     cfg.ReceiveDir,
 		EnableAnnounce: true,
 		DeviceName:     cfg.DeviceName,
 		NodeKey:        e.nodeKey,
-		LANHost:        e.resolveLANHost(),
+		LANHost:        hosts[0],
+		LANHosts:       hosts,
 		LANIfIndex:     wifiIfIdx,
+		LANIfIndices:   lanIfIndices,
+		LANIfAddrs:     lanIfAddrs,
 		MulticastAddr:  cfg.MulticastAddr,
 	}
 }
@@ -951,20 +976,19 @@ func (e *Engine) StartLANDiscovery() {
 
 func (e *Engine) startLANDiscoveryLocked() {
 	cfg := e.getConfig()
-	e.netMu.RLock()
-	wifiIP := e.wifiIPv4
-	wifiIfIdx := e.wifiIfIndex
-	e.netMu.RUnlock()
+	wifiIP, wifiIfIdx, _, lanIfIndices, lanIfAddrs := e.snapshotLANBindings()
 
 	e.fgDiscGen++
 	gen := e.fgDiscGen
 	discCtx, discCancel := context.WithCancel(e.bgCtx)
 	disc := drop.NewDiscovery(drop.PeerInfo{
-		DeviceName: cfg.DeviceName,
-		NodeKey:    e.nodeKey,
-		LANAddr:    wifiIP,
-		LANIfIndex: wifiIfIdx,
-		Port:       cfg.Port,
+		DeviceName:   cfg.DeviceName,
+		NodeKey:      e.nodeKey,
+		LANAddr:      wifiIP,
+		LANAddrs:     lanIfAddrs,
+		LANIfIndex:   wifiIfIdx,
+		LANIfIndices: lanIfIndices,
+		Port:         cfg.Port,
 	}, cfg.MulticastAddr)
 	disc.ProbeOnly = true
 	disc.OnChange = func(peers []drop.PeerInfo) {
@@ -1077,17 +1101,16 @@ func (e *Engine) ScanLANPeers(timeoutMs int) (string, error) {
 		activePort = cfg.Port
 	}
 
-	e.netMu.RLock()
-	wifiIP := e.wifiIPv4
-	wifiIfIdx := e.wifiIfIndex
-	e.netMu.RUnlock()
+	wifiIP, wifiIfIdx, _, lanIfIndices, lanIfAddrs := e.snapshotLANBindings()
 
 	peers, err := drop.ScanOnce(e.bgCtx, drop.PeerInfo{
-		DeviceName: cfg.DeviceName,
-		NodeKey:    e.nodeKey,
-		LANAddr:    wifiIP,
-		LANIfIndex: wifiIfIdx,
-		Port:       activePort,
+		DeviceName:   cfg.DeviceName,
+		NodeKey:      e.nodeKey,
+		LANAddr:      wifiIP,
+		LANAddrs:     lanIfAddrs,
+		LANIfIndex:   wifiIfIdx,
+		LANIfIndices: lanIfIndices,
+		Port:         activePort,
 	}, cfg.MulticastAddr, window)
 	if err != nil {
 		return "", err
@@ -1492,35 +1515,98 @@ func (e *Engine) PruneBackupVersions(targetJSON, pruneReqJSON string) (string, e
 	return string(b), nil
 }
 
-func resolveWiFiIfIndex(snap NetworkSnapshot) int {
-	wifiIP := strings.TrimSpace(snap.WiFiIPv4)
-	if wifiIP != "" {
+func resolveLANBindings(snap NetworkSnapshot) (ips []string, ifIndices []int, ifAddrs []string) {
+	seenIP := make(map[string]struct{}, 1+len(snap.LANIPv4s)+len(snap.Interfaces))
+	seenIdx := make(map[int]struct{}, len(snap.Interfaces))
+
+	findIdxForIP := func(ipStr string) int {
 		for _, ifi := range snap.Interfaces {
 			if ifi.Index <= 0 {
 				continue
 			}
 			for _, raw := range ifi.Addrs {
 				host := strings.TrimSpace(strings.SplitN(raw, "/", 2)[0])
-				if host == wifiIP {
+				if host == ipStr {
 					return ifi.Index
 				}
 			}
 		}
+		return 0
 	}
+
+	addIP := func(raw string, knownIdx int) {
+		parsed := net.ParseIP(strings.TrimSpace(raw))
+		if parsed == nil {
+			return
+		}
+		v4 := parsed.To4()
+		if drop.IsExcludedLANIPv4(v4) {
+			return
+		}
+		s := v4.String()
+		if _, dup := seenIP[s]; dup {
+			return
+		}
+		seenIP[s] = struct{}{}
+		ips = append(ips, s)
+		idx := knownIdx
+		if idx <= 0 {
+			idx = findIdxForIP(s)
+		}
+		if idx > 0 {
+			if _, dup := seenIdx[idx]; !dup {
+				seenIdx[idx] = struct{}{}
+				ifIndices = append(ifIndices, idx)
+				ifAddrs = append(ifAddrs, s)
+			}
+		}
+	}
+
+	addIP(snap.WiFiIPv4, 0)
+	for _, ip := range snap.LANIPv4s {
+		addIP(ip, 0)
+	}
+	// Also inspect snap.Interfaces directly so hotspot/tethering interfaces (e.g. ap0,
+	// ap_br_wlan2, swlan0, softap0, rndis0, usb0) are discovered even when only
+	// WiFiIPv4 or Interfaces was populated.
 	for _, ifi := range snap.Interfaces {
-		if ifi.Index <= 0 || !ifi.IsUp || ifi.Loopback || !ifi.Multicast {
+		if !ifi.IsUp || ifi.Loopback {
 			continue
 		}
-		lower := strings.ToLower(strings.TrimSpace(ifi.Name))
-		if strings.HasPrefix(lower, "wlan") || strings.HasPrefix(lower, "wifi") || strings.HasPrefix(lower, "eth") {
-			return ifi.Index
+		if !drop.IsHotspotOrLANInterfaceName(ifi.Name) {
+			continue
 		}
+		foundIP := false
+		for _, raw := range ifi.Addrs {
+			host := strings.TrimSpace(strings.SplitN(raw, "/", 2)[0])
+			if parsed := net.ParseIP(host); parsed != nil {
+				if v4 := parsed.To4(); v4 != nil && !drop.IsExcludedLANIPv4(v4) {
+					addIP(v4.String(), ifi.Index)
+					foundIP = true
+				}
+			}
+		}
+		if !foundIP && ifi.Index > 0 && ifi.Multicast {
+			if _, dup := seenIdx[ifi.Index]; !dup {
+				seenIdx[ifi.Index] = struct{}{}
+				ifIndices = append(ifIndices, ifi.Index)
+				ifAddrs = append(ifAddrs, "")
+			}
+		}
+	}
+	return ips, ifIndices, ifAddrs
+}
+
+func resolveWiFiIfIndex(snap NetworkSnapshot) int {
+	_, indices, _ := resolveLANBindings(snap)
+	if len(indices) > 0 {
+		return indices[0]
 	}
 	return 0
 }
 
-// UpdateNetworkState pushes OS network interface / Wi-Fi IPv4 / default route changes
-// from Android ConnectivityManager (or iOS NWPathMonitor) into Go & Tailscale netmon.
+// UpdateNetworkState pushes OS network interface / Wi-Fi & hotspot IPv4 / default route
+// changes from Android ConnectivityManager (or iOS NWPathMonitor) into Go & Tailscale netmon.
 func (e *Engine) UpdateNetworkState(snapshotJSON string) error {
 	var snap NetworkSnapshot
 	if err := json.Unmarshal([]byte(snapshotJSON), &snap); err != nil {
@@ -1528,29 +1614,31 @@ func (e *Engine) UpdateNetworkState(snapshotJSON string) error {
 	}
 	applyPlatformNetworkSnapshot(snap)
 
-	wifiIP := strings.TrimSpace(snap.WiFiIPv4)
-	wifiIfIdx := resolveWiFiIfIndex(snap)
+	lanIPs, lanIfIndices, lanIfAddrs := resolveLANBindings(snap)
 	e.netMu.Lock()
-	prevIP := e.wifiIPv4
-	prevIfIdx := e.wifiIfIndex
-	e.wifiIPv4 = wifiIP
-	e.wifiIfIndex = wifiIfIdx
+	prevIPs := e.lanIPv4s
+	prevIfIndices := e.lanIfIndices
+	prevIfAddrs := e.lanIfAddrs
+	e.lanIPv4s = lanIPs
+	e.lanIfIndices = lanIfIndices
+	e.lanIfAddrs = lanIfAddrs
 	e.netMu.Unlock()
 
 	if snap.NetworkChanged {
 		droptransport.ResetLANDropCache()
 		droptransport.EvictIdle()
-		e.emitLog("info", "Net", fmt.Sprintf("网络状态变更 (if=%s wifi=%s)", snap.DefaultIfName, wifiIP))
+		e.emitLog("info", "Net", fmt.Sprintf("网络状态变更 (if=%s lan=%s)", snap.DefaultIfName, strings.Join(lanIPs, ",")))
 	}
 
-	netBindingChanged := wifiIP != prevIP || wifiIfIdx != prevIfIdx
+	netBindingChanged := !slices.Equal(lanIPs, prevIPs) || !slices.Equal(lanIfIndices, prevIfIndices) || !slices.Equal(lanIfAddrs, prevIfAddrs)
 
-	// If LAN receiver is active and Wi-Fi IP/interface changed, refresh displayed LAN URL and restart multicast announcer.
+	// If LAN receiver is active and Wi-Fi/hotspot IPs or interfaces changed, refresh displayed
+	// LAN URLs and restart multicast announcer across all active local interfaces.
 	if netBindingChanged {
 		droptransport.ResetLANDropCache()
 		e.host.RefreshLANAnnouncer(e.buildLANConfig(e.getConfig()))
 
-		// Also rebind foreground LAN auto-discovery to the new Wi-Fi interface if active.
+		// Also rebind foreground LAN auto-discovery to the new LAN/hotspot interfaces if active.
 		e.restartLANDiscoveryIfActive()
 	}
 	return nil

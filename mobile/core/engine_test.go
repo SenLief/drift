@@ -696,6 +696,34 @@ func TestForegroundLANDiscoveryLifecycleAndWiFiIfIndex(t *testing.T) {
 		t.Fatalf("expected fallback wlan0 ifIndex=22, got %d", idx2)
 	}
 
+	// Android Personal Hotspot-only (cellular rmnet_data0 + ap0 hotspot): must pick ap0 IP and index.
+	apIPs, apIndices, apAddrs := resolveLANBindings(NetworkSnapshot{
+		DefaultIfName: "rmnet_data0",
+		Interfaces: []NetworkInterfaceDTO{
+			{Name: "rmnet_data0", Index: 3, IsUp: true, Multicast: true, Addrs: []string{"10.12.0.8/32"}},
+			{Name: "ap0", Index: 19, IsUp: true, Multicast: true, Addrs: []string{"192.168.43.1/24"}},
+		},
+	})
+	if len(apIPs) != 1 || apIPs[0] != "192.168.43.1" || len(apIndices) != 1 || apIndices[0] != 19 || len(apAddrs) != 1 || apAddrs[0] != "192.168.43.1" {
+		t.Fatalf("unexpected hotspot-only bindings: ips=%v indices=%v addrs=%v", apIPs, apIndices, apAddrs)
+	}
+
+	// Android dual-homed Wi-Fi + Hotspot (wlan0 + ap_br_wlan2): must preserve both IPs and aligned indices.
+	dualIPs, dualIndices, dualAddrs := resolveLANBindings(NetworkSnapshot{
+		WiFiIPv4: "10.0.0.5",
+		LANIPv4s: []string{"10.0.0.5", "192.168.43.1"},
+		Interfaces: []NetworkInterfaceDTO{
+			{Name: "wlan0", Index: 17, IsUp: true, Multicast: true, Addrs: []string{"10.0.0.5/24"}},
+			{Name: "ap_br_wlan2", Index: 25, IsUp: true, Multicast: true, Addrs: []string{"192.168.43.1/24"}},
+			{Name: "rmnet_data0", Index: 3, IsUp: true, Multicast: true, Addrs: []string{"10.99.0.1/32"}},
+		},
+	})
+	if len(dualIPs) != 2 || dualIPs[0] != "10.0.0.5" || dualIPs[1] != "192.168.43.1" ||
+		len(dualIndices) != 2 || dualIndices[0] != 17 || dualIndices[1] != 25 ||
+		len(dualAddrs) != 2 || dualAddrs[0] != "10.0.0.5" || dualAddrs[1] != "192.168.43.1" {
+		t.Fatalf("unexpected dual-homed bindings: ips=%v indices=%v addrs=%v", dualIPs, dualIndices, dualAddrs)
+	}
+
 	tmp := t.TempDir()
 	eng := mustNewEngine(t, EngineConfig{
 		DataDir:    filepath.Join(tmp, "data"),
@@ -709,7 +737,20 @@ func TestForegroundLANDiscoveryLifecycleAndWiFiIfIndex(t *testing.T) {
 	if peersJSON, err := eng.ScanLANPeers(80); err != nil || !strings.HasPrefix(peersJSON, "[") {
 		t.Fatalf("ScanLANPeers while foreground discovery active failed: %q err=%v", peersJSON, err)
 	}
-	_ = eng.UpdateNetworkState(`{"wifi_ipv4":"192.168.50.10","interfaces":[{"name":"wlan0","index":17,"is_up":true,"multicast":true,"addrs":["192.168.50.10/24"]}]}`)
+	if err := eng.StartLANReceiver(); err != nil {
+		t.Fatalf("StartLANReceiver failed: %v", err)
+	}
+	_ = eng.UpdateNetworkState(`{"wifi_ipv4":"10.0.0.5","lan_ipv4s":["10.0.0.5","192.168.43.1"],"interfaces":[{"name":"wlan0","index":17,"is_up":true,"multicast":true,"addrs":["10.0.0.5/24"]},{"name":"ap0","index":19,"is_up":true,"multicast":true,"addrs":["192.168.43.1/24"]}]}`)
+	self := eng.selfAnnounce()
+	if len(self.LANURLs) != 2 || !strings.Contains(self.LANURLs[0], "10.0.0.5:") || !strings.Contains(self.LANURLs[1], "192.168.43.1:") {
+		t.Fatalf("expected selfAnnounce.LANURLs to contain both Wi-Fi and hotspot URLs, got %+v", self.LANURLs)
+	}
+	// Excluded fake-ip in wifi_ipv4 must never override valid ap0 hotspot IP.
+	_ = eng.UpdateNetworkState(`{"wifi_ipv4":"198.18.0.1","interfaces":[{"name":"tun0","index":8,"is_up":true,"multicast":true,"addrs":["198.18.0.1/16"]},{"name":"ap0","index":19,"is_up":true,"multicast":true,"addrs":["192.168.43.1/24"]}]}`)
+	self = eng.selfAnnounce()
+	if len(self.LANURLs) != 1 || !strings.Contains(self.LANURLs[0], "192.168.43.1:") {
+		t.Fatalf("expected excluded fake-ip ignored in favor of ap0 hotspot IP, got %+v", self.LANURLs)
+	}
 	eng.StopLANDiscovery()
 	eng.StopLANDiscovery()
 }

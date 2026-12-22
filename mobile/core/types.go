@@ -241,6 +241,7 @@ type NetworkInterfaceDTO struct {
 // NetworkSnapshot is pushed by the mobile host when connectivity changes.
 type NetworkSnapshot struct {
 	WiFiIPv4       string                `json:"wifi_ipv4,omitempty"`
+	LANIPv4s       []string              `json:"lan_ipv4s,omitempty"`
 	DefaultIfName  string                `json:"default_if_name,omitempty"`
 	DefaultGateway string                `json:"default_gateway,omitempty"`
 	Interfaces     []NetworkInterfaceDTO `json:"interfaces,omitempty"`

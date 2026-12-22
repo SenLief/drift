@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -22,12 +23,14 @@ const (
 )
 
 type PeerInfo struct {
-	DeviceName string    `json:"device_name"`
-	NodeKey    string    `json:"node_key"`
-	LANAddr    string    `json:"lan_addr,omitempty"`
-	LANIfIndex int       `json:"-"`
-	Port       int       `json:"port"`
-	LastSeen   time.Time `json:"last_seen"`
+	DeviceName   string    `json:"device_name"`
+	NodeKey      string    `json:"node_key"`
+	LANAddr      string    `json:"lan_addr,omitempty"`
+	LANAddrs     []string  `json:"-"`
+	LANIfIndex   int       `json:"-"`
+	LANIfIndices []int     `json:"-"`
+	Port         int       `json:"port"`
+	LastSeen     time.Time `json:"last_seen"`
 }
 
 // HTTPURL returns the peer's reachable LAN HTTP base URL ("http://<ip>:<port>"),
@@ -50,7 +53,8 @@ type beacon struct {
 var excludedIfacePrefixes = []string{
 	"utun", "tun", "tap", "ppp", "tailscale", "wg",
 	"docker", "br-", "veth", "virbr", "vmnet", "vboxnet",
-	"bridge", "awdl", "llw", "anpi", "ap",
+	"awdl", "llw", "anpi",
+	"rmnet", "ccmni", "v4-rmnet", "pdp", "wwan", "dummy",
 	"clash", "meta", "mihomo", "sing", "wintun", "zerotier", "zt", "hamachi",
 }
 
@@ -58,18 +62,59 @@ func isVirtualOrTunnelInterface(ifi net.Interface) bool {
 	if ifi.Flags&net.FlagPointToPoint != 0 {
 		return true
 	}
-	name := strings.ToLower(strings.TrimSpace(ifi.Name))
+	return isExcludedInterfaceName(ifi.Name)
+}
+
+func isExcludedInterfaceName(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return true
+	}
 	for _, prefix := range excludedIfacePrefixes {
-		if strings.HasPrefix(name, prefix) {
+		if strings.HasPrefix(n, prefix) {
 			return true
 		}
 	}
-	if strings.Contains(name, "vethernet (wsl") || strings.Contains(name, "vethernet (default switch") ||
-		strings.Contains(name, "clash") || strings.Contains(name, "mihomo") || strings.Contains(name, "tailscale") ||
-		strings.Contains(name, "wintun") || strings.Contains(name, "virtualbox") || strings.Contains(name, "vmware") {
+	if strings.Contains(n, "vethernet (wsl") || strings.Contains(n, "vethernet (default switch") ||
+		strings.Contains(n, "clash") || strings.Contains(n, "mihomo") || strings.Contains(n, "tailscale") ||
+		strings.Contains(n, "wintun") || strings.Contains(n, "virtualbox") || strings.Contains(n, "vmware") {
 		return true
 	}
 	return false
+}
+
+// IsHotspotOrLANInterfaceName reports whether an OS interface name represents a
+// physical LAN, Wi-Fi, Personal Hotspot AP, or USB tethering adapter (e.g. wlan0,
+// eth0, en0, ap0, ap_br_wlan2, swlan0, softap0, rndis0, bridge100) rather than a
+// VPN, TUN, cellular, Docker, or VM virtual interface.
+func IsHotspotOrLANInterfaceName(name string) bool {
+	if isExcludedInterfaceName(name) {
+		return false
+	}
+	n := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasPrefix(n, "wlan") ||
+		strings.HasPrefix(n, "wifi") ||
+		strings.HasPrefix(n, "wl") ||
+		strings.HasPrefix(n, "eth") ||
+		strings.HasPrefix(n, "en") ||
+		strings.HasPrefix(n, "ap") ||
+		strings.HasPrefix(n, "softap") ||
+		strings.HasPrefix(n, "swlan") ||
+		strings.HasPrefix(n, "rndis") ||
+		strings.HasPrefix(n, "usb") ||
+		strings.HasPrefix(n, "ncm") ||
+		strings.HasPrefix(n, "bridge") ||
+		strings.Contains(n, "wi-fi") ||
+		strings.Contains(n, "wifi") ||
+		strings.Contains(n, "ethernet") ||
+		strings.Contains(n, "以太网") ||
+		strings.Contains(n, "local area connection")
+}
+
+// IsExcludedLANIPv4 reports whether v4 should never be advertised or dialed as a LAN address
+// (loopback, link-local, multicast, CGNAT/Tailscale 100.64.0.0/10, Clash/mihomo fake-ip 198.18.0.0/15).
+func IsExcludedLANIPv4(v4 net.IP) bool {
+	return isExcludedLANIPv4(v4)
 }
 
 func isExcludedLANIPv4(v4 net.IP) bool {
@@ -93,8 +138,12 @@ func lanInterfaceRank(name string, v4 net.IP) int {
 	switch {
 	case n == "en0" || strings.HasPrefix(n, "wlan") || strings.HasPrefix(n, "wl") || strings.Contains(n, "wi-fi") || strings.Contains(n, "wifi"):
 		ifaceBonus = 0
-	case strings.HasPrefix(n, "en") || strings.HasPrefix(n, "eth") || strings.Contains(n, "ethernet") || strings.Contains(n, "以太网"):
+	case strings.HasPrefix(n, "en") || strings.HasPrefix(n, "eth") || strings.Contains(n, "ethernet") || strings.Contains(n, "以太网") ||
+		strings.HasPrefix(n, "rndis") || strings.HasPrefix(n, "usb") || strings.HasPrefix(n, "ncm"):
 		ifaceBonus = 5
+	case strings.HasPrefix(n, "ap") || strings.HasPrefix(n, "softap") || strings.HasPrefix(n, "swlan") ||
+		strings.HasPrefix(n, "bridge") || strings.Contains(n, "local area connection"):
+		ifaceBonus = 10
 	}
 	ipRank := 50
 	switch {
@@ -103,7 +152,7 @@ func lanInterfaceRank(name string, v4 net.IP) int {
 	case v4[0] == 10:
 		ipRank = 10
 	case v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31:
-		ipRank = 20
+		ipRank = 15
 	}
 	return ipRank + ifaceBonus
 }
@@ -170,30 +219,178 @@ func LocalLANIPs() []string {
 	return slices.Compact(fallback)
 }
 
-// PrimaryMulticastInterface returns the best physical multicast-capable LAN interface.
-func PrimaryMulticastInterface() *net.Interface {
-	return primaryMulticastInterface()
-}
-
-func primaryMulticastInterface() *net.Interface {
+// LocalLANSubnets returns all active non-virtual IPv4 subnets (LAN, Wi-Fi, Personal
+// Hotspot, USB tethering) on this host.
+func LocalLANSubnets() []*net.IPNet {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil
 	}
-	var best *net.Interface
-	bestRank := 1 << 30
-	for i := range ifaces {
-		ifi := &ifaces[i]
-		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagMulticast == 0 || ifi.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		if isVirtualOrTunnelInterface(*ifi) {
+	var out []*net.IPNet
+	for _, ifi := range ifaces {
+		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 || isVirtualOrTunnelInterface(ifi) {
 			continue
 		}
 		addrs, err := ifi.Addrs()
 		if err != nil {
 			continue
 		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP == nil {
+				continue
+			}
+			v4 := ipNet.IP.To4()
+			if isExcludedLANIPv4(v4) {
+				continue
+			}
+			mask := ipNet.Mask
+			if len(mask) == net.IPv6len {
+				mask = mask[12:]
+			}
+			if len(mask) != net.IPv4len {
+				mask = net.CIDRMask(24, 32)
+			}
+			out = append(out, &net.IPNet{IP: v4.Mask(mask), Mask: mask})
+		}
+	}
+	return out
+}
+
+func extractURLIPv4(raw string) net.IP {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if !strings.Contains(s, "://") {
+		if ip := net.ParseIP(s); ip != nil {
+			return ip.To4()
+		}
+		if host, _, err := net.SplitHostPort(s); err == nil {
+			if ip := net.ParseIP(host); ip != nil {
+				return ip.To4()
+			}
+		}
+		return nil
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return nil
+	}
+	if ip := net.ParseIP(strings.TrimSpace(u.Hostname())); ip != nil {
+		return ip.To4()
+	}
+	return nil
+}
+
+// SortLANURLsByLocalAffinity deduplicates candidate LAN URLs and orders any URL whose
+// IPv4 shares a subnet with this host's active LAN/hotspot interfaces (or selfLANURLs)
+// ahead of unrelated subnets, preserving relative order within each affinity tier.
+func SortLANURLsByLocalAffinity(candidates []string, selfLANURLs []string) []string {
+	return sortLANURLsWithSubnets(candidates, LocalLANSubnets(), selfLANURLs)
+}
+
+func sortLANURLsWithSubnets(candidates []string, localSubnets []*net.IPNet, selfLANURLs []string) []string {
+	seen := make(map[string]struct{}, len(candidates))
+	dedup := make([]string, 0, len(candidates))
+	for _, raw := range candidates {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u == "" {
+			continue
+		}
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+		dedup = append(dedup, u)
+	}
+	if len(dedup) <= 1 {
+		return dedup
+	}
+
+	var selfV4s []net.IP
+	for _, raw := range selfLANURLs {
+		if v4 := extractURLIPv4(raw); v4 != nil && !isExcludedLANIPv4(v4) {
+			selfV4s = append(selfV4s, v4)
+		}
+	}
+
+	affinityScore := func(raw string) int {
+		v4 := extractURLIPv4(raw)
+		if v4 == nil {
+			return 3
+		}
+		for _, sn := range localSubnets {
+			if sn != nil && sn.Contains(v4) {
+				return 0
+			}
+		}
+		for _, selfIP := range selfV4s {
+			if selfIP[0] == v4[0] && selfIP[1] == v4[1] && selfIP[2] == v4[2] {
+				return 1
+			}
+		}
+		return 2
+	}
+
+	type scored struct {
+		url   string
+		score int
+		idx   int
+	}
+	items := make([]scored, len(dedup))
+	for i, u := range dedup {
+		items[i] = scored{url: u, score: affinityScore(u), idx: i}
+	}
+	slices.SortFunc(items, func(a, b scored) int {
+		if c := cmp.Compare(a.score, b.score); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.idx, b.idx)
+	})
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.url
+	}
+	return out
+}
+
+// PickBestLANURLForLocal selects the candidate LAN URL most likely reachable on a
+// shared local or Personal Hotspot subnet, falling back to the first non-empty candidate.
+func PickBestLANURLForLocal(candidates []string, selfLANURLs []string) string {
+	sorted := SortLANURLsByLocalAffinity(candidates, selfLANURLs)
+	if len(sorted) == 0 {
+		return ""
+	}
+	return sorted[0]
+}
+
+type multicastTarget struct {
+	ifi  *net.Interface
+	ip   net.IP
+	rank int
+}
+
+func multicastTargetsFromOS() []multicastTarget {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	targets := make([]multicastTarget, 0, len(ifaces))
+	for i := range ifaces {
+		ifi := ifaces[i]
+		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagMulticast == 0 || ifi.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if isVirtualOrTunnelInterface(ifi) {
+			continue
+		}
+		addrs, err := ifi.Addrs()
+		if err != nil {
+			continue
+		}
+		var bestIP net.IP
+		bestRank := 1 << 30
 		for _, a := range addrs {
 			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil {
 				v4 := ipNet.IP.To4()
@@ -203,12 +400,85 @@ func primaryMulticastInterface() *net.Interface {
 				r := lanInterfaceRank(ifi.Name, v4)
 				if r < bestRank {
 					bestRank = r
-					best = ifi
+					bestIP = v4
 				}
 			}
 		}
+		if bestIP != nil {
+			cp := ifi
+			targets = append(targets, multicastTarget{
+				ifi:  &cp,
+				ip:   bestIP,
+				rank: bestRank,
+			})
+		}
 	}
-	return best
+	slices.SortFunc(targets, func(a, b multicastTarget) int {
+		if c := cmp.Compare(a.rank, b.rank); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ifi.Index, b.ifi.Index)
+	})
+	return targets
+}
+
+// MulticastInterfaces returns all active multicast-capable physical LAN, Wi-Fi,
+// Personal Hotspot, and USB tethering interfaces prioritized by rank.
+func MulticastInterfaces() []*net.Interface {
+	targets := multicastTargetsFromOS()
+	if len(targets) == 0 {
+		return nil
+	}
+	out := make([]*net.Interface, 0, len(targets))
+	for _, t := range targets {
+		out = append(out, t.ifi)
+	}
+	return out
+}
+
+// OpenMulticastUDP listens on gaddr across the first bindable interface in ifaces
+// (falling back to the OS default interface) and joins gaddr on all remaining ifaces.
+func OpenMulticastUDP(gaddr *net.UDPAddr, ifaces []*net.Interface) (*net.UDPConn, *ipv4.PacketConn, map[int]struct{}, error) {
+	var (
+		conn *net.UDPConn
+		err  error
+	)
+	joined := make(map[int]struct{}, len(ifaces))
+	for _, ifi := range ifaces {
+		c, lerr := net.ListenMulticastUDP("udp4", ifi, gaddr)
+		if lerr == nil {
+			conn = c
+			if ifi != nil && ifi.Index > 0 {
+				joined[ifi.Index] = struct{}{}
+			}
+			break
+		}
+		err = lerr
+	}
+	if conn == nil {
+		conn, err = net.ListenMulticastUDP("udp4", nil, gaddr)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	pc := ipv4.NewPacketConn(conn)
+	JoinMulticastInterfaces(pc, gaddr, joined, ifaces)
+	return conn, pc, joined, nil
+}
+
+// JoinMulticastInterfaces joins gaddr on any interface in ifaces not yet present in joined.
+func JoinMulticastInterfaces(pc *ipv4.PacketConn, gaddr *net.UDPAddr, joined map[int]struct{}, ifaces []*net.Interface) {
+	for _, ifi := range ifaces {
+		if ifi == nil || ifi.Index <= 0 {
+			continue
+		}
+		if _, ok := joined[ifi.Index]; ok {
+			continue
+		}
+		if err := pc.JoinGroup(ifi, gaddr); err == nil {
+			joined[ifi.Index] = struct{}{}
+		}
+	}
 }
 
 type Discovery struct {
@@ -327,16 +597,59 @@ func (d *Discovery) recordPeer(p PeerInfo) ([]PeerInfo, bool) {
 	return snap, changed
 }
 
-func (d *Discovery) resolveMulticastInterface() *net.Interface {
-	if d.self.LANIfIndex > 0 {
-		if ifi, err := net.InterfaceByIndex(d.self.LANIfIndex); err == nil && ifi != nil {
-			return ifi
+func (d *Discovery) hasExplicitMulticastTargets() bool {
+	return len(d.self.LANIfIndices) > 0 || d.self.LANIfIndex > 0
+}
+
+func (d *Discovery) resolveMulticastTargets() []multicastTarget {
+	if d.hasExplicitMulticastTargets() {
+		var indices []int
+		var addrs []string
+		if len(d.self.LANIfIndices) > 0 {
+			indices = d.self.LANIfIndices
+			addrs = d.self.LANAddrs
+		} else {
+			indices = []int{d.self.LANIfIndex}
+			if d.self.LANAddr != "" {
+				addrs = []string{d.self.LANAddr}
+			}
 		}
-		// Android 11+ blocks netlink RTM_GETLINK, so net.InterfaceByIndex fails;
-		// Linux IP_ADD_MEMBERSHIP / IP_MULTICAST_IF still accepts a synthetic index.
-		return &net.Interface{Index: d.self.LANIfIndex}
+		seen := make(map[int]struct{}, len(indices))
+		out := make([]multicastTarget, 0, len(indices))
+		for i, idx := range indices {
+			if idx <= 0 {
+				continue
+			}
+			if _, dup := seen[idx]; dup {
+				continue
+			}
+			seen[idx] = struct{}{}
+			var ifi *net.Interface
+			if resolved, err := net.InterfaceByIndex(idx); err == nil && resolved != nil {
+				ifi = resolved
+			} else {
+				// Android 11+ blocks netlink RTM_GETLINK, so net.InterfaceByIndex fails;
+				// Linux IP_ADD_MEMBERSHIP / IP_MULTICAST_IF still accepts a synthetic index.
+				ifi = &net.Interface{Index: idx}
+			}
+			var ip net.IP
+			if i < len(addrs) {
+				if parsed := net.ParseIP(strings.TrimSpace(addrs[i])); parsed != nil {
+					ip = parsed.To4()
+				}
+			}
+			if ip == nil && i == 0 && d.self.LANAddr != "" {
+				if parsed := net.ParseIP(strings.TrimSpace(d.self.LANAddr)); parsed != nil {
+					ip = parsed.To4()
+				}
+			}
+			out = append(out, multicastTarget{ifi: ifi, ip: ip})
+		}
+		if len(out) > 0 {
+			return out
+		}
 	}
-	return primaryMulticastInterface()
+	return multicastTargetsFromOS()
 }
 
 func (d *Discovery) Run(ctx context.Context) error {
@@ -344,25 +657,26 @@ func (d *Discovery) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ifi := d.resolveMulticastInterface()
-	conn, err := net.ListenMulticastUDP("udp4", ifi, addr)
-	if err != nil && ifi != nil {
-		fallbackIfi := primaryMulticastInterface()
-		if fallbackIfi != nil && fallbackIfi.Index != ifi.Index {
-			conn, err = net.ListenMulticastUDP("udp4", fallbackIfi, addr)
-			if err == nil {
-				ifi = fallbackIfi
+	targets := d.resolveMulticastTargets()
+	targetIfaces := func(list []multicastTarget) []*net.Interface {
+		out := make([]*net.Interface, 0, len(list))
+		for _, t := range list {
+			if t.ifi != nil {
+				out = append(out, t.ifi)
 			}
 		}
-		if err != nil {
-			conn, err = net.ListenMulticastUDP("udp4", nil, addr)
-			ifi = nil
-		}
+		return out
 	}
+
+	conn, pc, joined, err := OpenMulticastUDP(addr, targetIfaces(targets))
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+
+	joinTargets := func(list []multicastTarget) {
+		JoinMulticastInterfaces(pc, addr, joined, targetIfaces(list))
+	}
 
 	// Immediately unblock ReadFromUDP when ctx is cancelled.
 	stopWatch := context.AfterFunc(ctx, func() {
@@ -370,18 +684,14 @@ func (d *Discovery) Run(ctx context.Context) error {
 	})
 	defer stopWatch()
 
-	// Reuse a single UDP send socket for all beacons to avoid repeated fd churn.
-	// When self.LANAddr / self.LANIfIndex is set (e.g., Wi-Fi IPv4 + ifIndex injected
-	// by Android ConnectivityManager where netlink interface enumeration is blocked),
-	// bind outbound multicast beacons and IP_MULTICAST_IF to Wi-Fi so they do not exit
-	// over cellular or VPN TUN interfaces.
-	var localSendAddr *net.UDPAddr
-	if ip := net.ParseIP(strings.TrimSpace(d.self.LANAddr)); ip != nil {
-		if v4 := ip.To4(); v4 != nil {
-			localSendAddr = &net.UDPAddr{IP: v4, Port: 0}
+	// Maintain per-interface UDP send sockets so multi-homed hosts (e.g. Wi-Fi +
+	// Personal Hotspot or Ethernet + USB tethering) emit beacons out EVERY active
+	// LAN/hotspot interface with the matching source IP for that subnet.
+	dialTargetSendConn := func(t multicastTarget) *net.UDPConn {
+		var localSendAddr *net.UDPAddr
+		if t.ip != nil {
+			localSendAddr = &net.UDPAddr{IP: t.ip, Port: 0}
 		}
-	}
-	dialSendConn := func() *net.UDPConn {
 		sc, derr := net.DialUDP("udp4", localSendAddr, addr)
 		if derr != nil && localSendAddr != nil {
 			sc, derr = net.DialUDP("udp4", nil, addr)
@@ -389,16 +699,31 @@ func (d *Discovery) Run(ctx context.Context) error {
 		if derr != nil || sc == nil {
 			return nil
 		}
-		if ifi != nil {
-			_ = ipv4.NewPacketConn(sc).SetMulticastInterface(ifi)
+		if t.ifi != nil {
+			_ = ipv4.NewPacketConn(sc).SetMulticastInterface(t.ifi)
 		}
 		return sc
 	}
-	sendConn := dialSendConn()
-	if sendConn != nil {
-		defer sendConn.Close()
-	}
+
 	var sendMu sync.Mutex
+	sendConns := make(map[int]*net.UDPConn, len(targets))
+	var fallbackSendConn *net.UDPConn
+	defer func() {
+		sendMu.Lock()
+		for _, sc := range sendConns {
+			_ = sc.Close()
+		}
+		clear(sendConns)
+		if fallbackSendConn != nil {
+			_ = fallbackSendConn.Close()
+			fallbackSendConn = nil
+		}
+		sendMu.Unlock()
+	}()
+
+	explicitTargets := d.hasExplicitMulticastTargets()
+	lastRefresh := time.Now()
+
 	sendBeacon := func(kind string) {
 		port := d.self.Port
 		if port <= 0 {
@@ -417,14 +742,77 @@ func (d *Discovery) Run(ctx context.Context) error {
 		}
 		sendMu.Lock()
 		defer sendMu.Unlock()
-		if sendConn != nil {
-			if _, err := sendConn.Write(b); err == nil {
-				return
+
+		// Periodically re-check OS interfaces on desktop/CLI so hotspots enabled
+		// after Discovery started are joined and announced automatically.
+		if !explicitTargets && time.Since(lastRefresh) >= beaconInterval {
+			lastRefresh = time.Now()
+			fresh := multicastTargetsFromOS()
+			if len(fresh) > 0 {
+				targets = fresh
+				joinTargets(targets)
+				activeIdx := make(map[int]struct{}, len(targets))
+				for _, t := range targets {
+					if t.ifi != nil && t.ifi.Index > 0 {
+						activeIdx[t.ifi.Index] = struct{}{}
+					}
+				}
+				for idx, sc := range sendConns {
+					if _, ok := activeIdx[idx]; !ok {
+						_ = sc.Close()
+						delete(sendConns, idx)
+					}
+				}
 			}
 		}
-		if sc := dialSendConn(); sc != nil {
-			_, _ = sc.Write(b)
-			_ = sc.Close()
+
+		if len(targets) == 0 {
+			if fallbackSendConn == nil {
+				var localAddr *net.UDPAddr
+				if ip := net.ParseIP(strings.TrimSpace(d.self.LANAddr)); ip != nil {
+					if v4 := ip.To4(); v4 != nil {
+						localAddr = &net.UDPAddr{IP: v4, Port: 0}
+					}
+				}
+				sc, derr := net.DialUDP("udp4", localAddr, addr)
+				if derr != nil && localAddr != nil {
+					sc, derr = net.DialUDP("udp4", nil, addr)
+				}
+				if derr == nil {
+					fallbackSendConn = sc
+				}
+			}
+			if fallbackSendConn != nil {
+				if _, werr := fallbackSendConn.Write(b); werr != nil {
+					_ = fallbackSendConn.Close()
+					fallbackSendConn = nil
+				}
+			}
+			return
+		}
+
+		for _, t := range targets {
+			key := 0
+			if t.ifi != nil {
+				key = t.ifi.Index
+			}
+			sc := sendConns[key]
+			if sc == nil {
+				sc = dialTargetSendConn(t)
+				if sc != nil {
+					sendConns[key] = sc
+				}
+			}
+			if sc != nil {
+				if _, werr := sc.Write(b); werr != nil {
+					_ = sc.Close()
+					delete(sendConns, key)
+					if retrySC := dialTargetSendConn(t); retrySC != nil {
+						_, _ = retrySC.Write(b)
+						sendConns[key] = retrySC
+					}
+				}
+			}
 		}
 	}
 	sleepCtx := func(wait time.Duration) bool {

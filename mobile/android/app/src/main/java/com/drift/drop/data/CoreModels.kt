@@ -316,6 +316,7 @@ data class NetworkInterfaceDto(
 @Serializable
 data class NetworkSnapshotDto(
     @SerialName("wifi_ipv4") val wifiIpv4: String = "",
+    @SerialName("lan_ipv4s") val lanIpv4s: List<String> = emptyList(),
     @SerialName("default_if_name") val defaultIfName: String = "",
     @SerialName("default_gateway") val defaultGateway: String = "",
     val interfaces: List<NetworkInterfaceDto> = emptyList(),

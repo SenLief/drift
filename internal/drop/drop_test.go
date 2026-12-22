@@ -503,6 +503,22 @@ func TestLANInterfaceFilteringAndRanking(t *testing.T) {
 	if isVirtualOrTunnelInterface(net.Interface{Name: "en0", Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast}) {
 		t.Fatal("expected physical en0 NOT to be excluded")
 	}
+	for _, hotspot := range []string{"ap0", "ap_br_wlan2", "swlan0", "softap0", "rndis0", "usb0", "bridge100", "Local Area Connection* 10"} {
+		if isVirtualOrTunnelInterface(net.Interface{Name: hotspot, Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast}) {
+			t.Fatalf("expected hotspot/tethering interface %q NOT to be excluded", hotspot)
+		}
+		if !IsHotspotOrLANInterfaceName(hotspot) {
+			t.Fatalf("expected IsHotspotOrLANInterfaceName(%q) == true", hotspot)
+		}
+	}
+	for _, excluded := range []string{"rmnet_data0", "ccmni0", "v4-rmnet0", "br-deadbeef", "awdl0", "llw0", "dummy0"} {
+		if !isVirtualOrTunnelInterface(net.Interface{Name: excluded, Flags: net.FlagUp | net.FlagMulticast}) {
+			t.Fatalf("expected interface %q to be excluded", excluded)
+		}
+		if IsHotspotOrLANInterfaceName(excluded) {
+			t.Fatalf("expected IsHotspotOrLANInterfaceName(%q) == false", excluded)
+		}
+	}
 
 	if !isExcludedLANIPv4(net.ParseIP("198.18.0.1").To4()) {
 		t.Fatal("expected mihomo fake-ip 198.18.0.1 to be excluded")
@@ -516,9 +532,47 @@ func TestLANInterfaceFilteringAndRanking(t *testing.T) {
 	if isExcludedLANIPv4(net.ParseIP("10.255.21.184").To4()) {
 		t.Fatal("expected 10.255.21.184 NOT to be excluded")
 	}
+	if isExcludedLANIPv4(net.ParseIP("172.20.10.2").To4()) {
+		t.Fatal("expected iPhone hotspot 172.20.10.2 NOT to be excluded")
+	}
 
 	if rWifi, rOther := lanInterfaceRank("en0", net.ParseIP("192.168.1.20").To4()), lanInterfaceRank("eth1", net.ParseIP("172.16.0.5").To4()); rWifi >= rOther {
 		t.Fatalf("expected en0 192.168.1.20 rank (%d) < eth1 172.16.0.5 rank (%d)", rWifi, rOther)
+	}
+
+	// Subnet affinity puts shared hotspot subnet ahead of unrelated primary subnet.
+	_, hotspotNet, _ := net.ParseCIDR("192.168.43.0/24")
+	got := sortLANURLsWithSubnets(
+		[]string{"http://192.168.1.50:7777", "http://192.168.43.1:7777", "http://192.168.43.1:7777/"},
+		[]*net.IPNet{hotspotNet},
+		nil,
+	)
+	if len(got) != 2 || got[0] != "http://192.168.43.1:7777" || got[1] != "http://192.168.1.50:7777" {
+		t.Fatalf("unexpected subnet-affinity order: %v", got)
+	}
+	// Android fallback (no OS subnets): matches /24 from selfLANURLs (e.g. iPhone hotspot 172.20.10.x).
+	gotSelf := sortLANURLsWithSubnets(
+		[]string{"http://10.0.0.5:7777", "http://172.20.10.2:7777"},
+		nil,
+		[]string{"http://172.20.10.3:7777"},
+	)
+	if len(gotSelf) != 2 || gotSelf[0] != "http://172.20.10.2:7777" {
+		t.Fatalf("expected iPhone hotspot URL first via selfLANURLs affinity, got %v", gotSelf)
+	}
+
+	// Explicit multi-interface multicast targets (Android Wi-Fi + Hotspot) deduplicate indices and keep 1:1 IP alignment.
+	disc := NewDiscovery(PeerInfo{
+		DeviceName:   "Android",
+		NodeKey:      "nk-android",
+		LANAddr:      "10.0.0.5",
+		LANAddrs:     []string{"10.0.0.5", "192.168.43.1", "10.0.0.5"},
+		LANIfIndices: []int{9991, 9992, 9991},
+		Port:         7777,
+	}, "")
+	targets := disc.resolveMulticastTargets()
+	if len(targets) != 2 || targets[0].ifi.Index != 9991 || targets[0].ip.String() != "10.0.0.5" ||
+		targets[1].ifi.Index != 9992 || targets[1].ip.String() != "192.168.43.1" {
+		t.Fatalf("unexpected explicit multicast targets: %+v", targets)
 	}
 }
 

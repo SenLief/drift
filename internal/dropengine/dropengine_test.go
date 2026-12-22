@@ -74,6 +74,46 @@ func TestPairRegistryIssuePairCheckAndRevocation(t *testing.T) {
 	}
 }
 
+func TestPairRegistryHotspotMultiLANAffinity(t *testing.T) {
+	reg := NewPairRegistry()
+	code := reg.IssueCode(5 * time.Minute)
+
+	self := droptransport.SelfAnnounce{
+		DeviceName: "Android-Hotspot",
+		NodeKey:    "nodekey:android-ap",
+		LANURL:     "http://10.0.0.5:7777",
+		LANURLs:    []string{"http://10.0.0.5:7777", "http://192.168.43.1:7777"},
+		TailcatURL: "tailcat://tcAndroidAP",
+	}
+
+	var paired TrustedPeer
+	resp := reg.HandlePairRequest(drop.PairRequest{
+		PairCode:       code,
+		PairToken:      "tok-ap",
+		PeerName:       "MacBook",
+		PeerNodeKey:    "nodekey:macbook",
+		PeerLANURL:     "http://192.168.1.50:7777",
+		PeerLANURLs:    []string{"http://192.168.1.50:7777", "http://192.168.43.20:7777"},
+		PeerTailcatURL: "tcMacBook",
+	}, self, func(p TrustedPeer) { paired = p })
+	if !resp.Accepted || len(resp.LANURLs) != 2 {
+		t.Fatalf("expected PairResponse with both LANURLs, got %+v", resp)
+	}
+	if paired.LANAddr != "http://192.168.43.20:7777" {
+		t.Fatalf("expected paired peer LANAddr selected on shared hotspot subnet 192.168.43.20, got %q", paired.LANAddr)
+	}
+
+	var updated TrustedPeer
+	chk := reg.HandlePairCheck(drop.PairCheckRequest{
+		PairToken:   "tok-ap",
+		PeerLANURL:  "http://192.168.1.50:7777",
+		PeerLANURLs: []string{"http://192.168.1.50:7777", "http://192.168.43.21:7777"},
+	}, self, func(p TrustedPeer) { updated = p })
+	if !chk.Valid || len(chk.LANURLs) != 2 || updated.LANAddr != "http://192.168.43.21:7777" {
+		t.Fatalf("expected PairCheck to propagate LANURLs and update hotspot IP, chk=%+v updated=%+v", chk, updated)
+	}
+}
+
 func TestFanOutByTransportPreservesOrderAndSerializesTailcat(t *testing.T) {
 	type item struct {
 		id string

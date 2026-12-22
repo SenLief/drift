@@ -103,6 +103,13 @@ func (r *PairRegistry) ClearActiveQRCode() {
 	r.mu.Unlock()
 }
 
+func pickPeerLANURL(primary string, extras []string, self droptransport.SelfAnnounce) string {
+	cands := make([]string, 0, 1+len(extras))
+	cands = append(cands, primary)
+	cands = append(cands, extras...)
+	return drop.PickBestLANURLForLocal(cands, self.AllLANURLs())
+}
+
 // HandlePairRequest validates a one-time pairing code, records the remote peer as trusted,
 // invokes onPaired if non-nil, and builds the mutual PairResponse using self.
 func (r *PairRegistry) HandlePairRequest(req drop.PairRequest, self droptransport.SelfAnnounce, onPaired func(TrustedPeer)) drop.PairResponse {
@@ -125,7 +132,7 @@ func (r *PairRegistry) HandlePairRequest(req drop.PairRequest, self droptranspor
 		return drop.PairResponse{Accepted: false, Reason: "配对二维码已过期，请刷新二维码重试"}
 	}
 
-	lan := strings.TrimSpace(req.PeerLANURL)
+	lan := pickPeerLANURL(req.PeerLANURL, req.PeerLANURLs, self)
 	tc := drop.NormalizeAddr(req.PeerTailcatURL)
 	primary := tc
 	if primary == "" {
@@ -161,6 +168,7 @@ func (r *PairRegistry) HandlePairRequest(req drop.PairRequest, self droptranspor
 		DeviceName: self.DeviceName,
 		NodeKey:    self.NodeKey,
 		LANURL:     self.LANURL,
+		LANURLs:    append([]string(nil), self.LANURLs...),
 		TailcatURL: self.TailcatURL,
 		PairToken:  tok,
 		DERPNodes:  self.DERPNodes,
@@ -183,7 +191,7 @@ func (r *PairRegistry) HandlePairCheck(req drop.PairCheckRequest, self droptrans
 			peer.NodeKey = nk
 			changed = true
 		}
-		if lan := strings.TrimSpace(req.PeerLANURL); lan != "" && lan != peer.LANAddr {
+		if lan := pickPeerLANURL(req.PeerLANURL, req.PeerLANURLs, self); lan != "" && lan != peer.LANAddr {
 			peer.LANAddr = lan
 			changed = true
 		}
@@ -213,6 +221,7 @@ func (r *PairRegistry) HandlePairCheck(req drop.PairCheckRequest, self droptrans
 		DeviceName: self.DeviceName,
 		NodeKey:    self.NodeKey,
 		LANURL:     self.LANURL,
+		LANURLs:    append([]string(nil), self.LANURLs...),
 		TailcatURL: self.TailcatURL,
 		DERPNodes:  self.DERPNodes,
 	}

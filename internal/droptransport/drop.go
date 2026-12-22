@@ -131,13 +131,27 @@ type PeerRoute struct {
 }
 
 // SelfAnnounce carries our own current endpoints when checking pairing status so the peer
-// can refresh our latest NodeKey, LAN IP, Tailcat address, and backup DERP list seamlessly.
+// can refresh our latest NodeKey, LAN/hotspot IPs, Tailcat address, and backup DERP list seamlessly.
 type SelfAnnounce struct {
 	DeviceName string
 	NodeKey    string
 	LANURL     string
+	LANURLs    []string
 	TailcatURL string
 	DERPNodes  []drop.DERPNode
+}
+
+// AllLANURLs returns our primary LANURL combined with any additional LANURLs.
+func (s SelfAnnounce) AllLANURLs() []string {
+	if len(s.LANURLs) == 0 && strings.TrimSpace(s.LANURL) == "" {
+		return nil
+	}
+	out := make([]string, 0, 1+len(s.LANURLs))
+	if u := strings.TrimSpace(s.LANURL); u != "" {
+		out = append(out, u)
+	}
+	out = append(out, s.LANURLs...)
+	return out
 }
 
 // PeerCheckOutcome reports reachability, mutual pairing validity, optimal active route
@@ -151,6 +165,7 @@ type PeerCheckOutcome struct {
 	PeerName       string
 	PeerNodeKey    string
 	PeerLANURL     string
+	PeerLANURLs    []string
 	PeerTailcatURL string
 	PeerDERPNodes  []drop.DERPNode
 }
@@ -362,6 +377,7 @@ func tryLANPairCheck(ctx context.Context, keyFile, lanAddr, token string, self S
 		PeerName:       self.DeviceName,
 		PeerNodeKey:    self.NodeKey,
 		PeerLANURL:     self.LANURL,
+		PeerLANURLs:    self.LANURLs,
 		PeerTailcatURL: self.TailcatURL,
 		DERPNodes:      self.DERPNodes,
 	})
@@ -372,6 +388,12 @@ func tryLANPairCheck(ctx context.Context, keyFile, lanAddr, token string, self S
 		return PeerCheckOutcome{}, false
 	}
 	lat := time.Since(start)
+	// Preserve the verified reachable lanAddr (e.g. a Personal Hotspot IP) as
+	// PeerLANURL so multi-homed peers do not overwrite it with an unreachable primary IP.
+	verifiedLAN := strings.TrimSpace(lanAddr)
+	if verifiedLAN == "" {
+		verifiedLAN = strings.TrimSpace(res.LANURL)
+	}
 	return PeerCheckOutcome{
 		Status:         PeerStatusOnline,
 		ActiveURL:      lanAddr,
@@ -380,7 +402,8 @@ func tryLANPairCheck(ctx context.Context, keyFile, lanAddr, token string, self S
 		Latency:        lat,
 		PeerName:       res.DeviceName,
 		PeerNodeKey:    res.NodeKey,
-		PeerLANURL:     res.LANURL,
+		PeerLANURL:     verifiedLAN,
+		PeerLANURLs:    res.LANURLs,
 		PeerTailcatURL: res.TailcatURL,
 		PeerDERPNodes:  res.DERPNodes,
 	}, true
@@ -404,13 +427,84 @@ func tryLANRoute(ctx context.Context, keyFile, lanAddr, token string, self SelfA
 }
 
 func isUsableFreshLAN(freshLAN, triedLAN string) bool {
-	if freshLAN == "" || freshLAN == triedLAN {
+	norm := strings.TrimRight(strings.TrimSpace(freshLAN), "/")
+	tried := strings.TrimRight(strings.TrimSpace(triedLAN), "/")
+	if norm == "" || norm == tried {
 		return false
 	}
-	if !allowLoopbackFreshLANForTest && isLoopbackHTTPURL(freshLAN) {
+	if !allowLoopbackFreshLANForTest && isLoopbackHTTPURL(norm) {
 		return false
 	}
 	return true
+}
+
+func collectFreshLANCandidates(primary string, extras []string, triedLAN string, self SelfAnnounce) []string {
+	raw := make([]string, 0, 1+len(extras))
+	raw = append(raw, primary)
+	raw = append(raw, extras...)
+	sorted := drop.SortLANURLsByLocalAffinity(raw, self.AllLANURLs())
+	out := make([]string, 0, len(sorted))
+	for _, cand := range sorted {
+		if !isUsableFreshLAN(cand, triedLAN) {
+			continue
+		}
+		out = append(out, cand)
+		if len(out) >= 4 {
+			break
+		}
+	}
+	return out
+}
+
+func probeFreshLANCandidates(ctx context.Context, keyFile string, candidates []string, token string, self SelfAnnounce, timeout time.Duration) (PeerCheckOutcome, bool) {
+	if len(candidates) == 0 {
+		return PeerCheckOutcome{}, false
+	}
+	if len(candidates) == 1 {
+		cand := candidates[0]
+		if lanOut, ok := tryLANPairCheck(ctx, keyFile, cand, token, self, timeout); ok && lanOut.Status == PeerStatusOnline {
+			ClearLANDropNegativeCache(cand)
+			return lanOut, true
+		}
+		markLANDropNegCached(cand)
+		return PeerCheckOutcome{}, false
+	}
+
+	probeCtx, cancelProbe := context.WithTimeout(ctx, timeout)
+	defer cancelProbe()
+
+	type probeRes struct {
+		cand string
+		out  PeerCheckOutcome
+		ok   bool
+	}
+	ch := make(chan probeRes, len(candidates))
+	for _, cand := range candidates {
+		go func(addr string) {
+			out, ok := tryLANPairCheck(probeCtx, keyFile, addr, token, self, timeout)
+			ch <- probeRes{cand: addr, out: out, ok: ok && out.Status == PeerStatusOnline}
+		}(cand)
+	}
+
+	failed := make([]string, 0, len(candidates))
+	for range candidates {
+		select {
+		case r := <-ch:
+			if r.ok {
+				cancelProbe()
+				ClearLANDropNegativeCache(r.cand)
+				return r.out, true
+			}
+			failed = append(failed, r.cand)
+		case <-ctx.Done():
+			cancelProbe()
+			return PeerCheckOutcome{}, false
+		}
+	}
+	for _, cand := range failed {
+		markLANDropNegCached(cand)
+	}
+	return PeerCheckOutcome{}, false
 }
 
 func tryTailcatRoute(ctx context.Context, keyFile, tcAddr, triedLAN, token string, self SelfAnnounce, routeDERPs []drop.DERPNode) PeerCheckOutcome {
@@ -439,6 +533,7 @@ func tryTailcatRoute(ctx context.Context, keyFile, tcAddr, triedLAN, token strin
 					PeerName:       self.DeviceName,
 					PeerNodeKey:    self.NodeKey,
 					PeerLANURL:     self.LANURL,
+					PeerLANURLs:    self.LANURLs,
 					PeerTailcatURL: self.TailcatURL,
 					DERPNodes:      self.DERPNodes,
 				})
@@ -461,25 +556,23 @@ func tryTailcatRoute(ctx context.Context, keyFile, tcAddr, triedLAN, token strin
 					peerTC = candTC
 				}
 				freshLAN := strings.TrimSpace(res.LANURL)
-				if isUsableFreshLAN(freshLAN, triedLAN) {
-					if lanOut, ok := tryLANPairCheck(ctx, keyFile, freshLAN, token, self, 900*time.Millisecond); ok && lanOut.Status == PeerStatusOnline {
-						ClearLANDropNegativeCache(freshLAN)
-						if lanOut.PeerLANURL == "" {
-							lanOut.PeerLANURL = freshLAN
-						}
-						if lanOut.PeerTailcatURL == "" {
-							lanOut.PeerTailcatURL = peerTC
-						}
-						if lanOut.PeerNodeKey == "" {
-							lanOut.PeerNodeKey = res.NodeKey
-						}
-						if len(lanOut.PeerDERPNodes) == 0 {
-							lanOut.PeerDERPNodes = res.DERPNodes
-						}
-						return lanOut, false
+				freshCandidates := collectFreshLANCandidates(freshLAN, res.LANURLs, triedLAN, self)
+				if lanOut, ok := probeFreshLANCandidates(ctx, keyFile, freshCandidates, token, self, 900*time.Millisecond); ok {
+					if lanOut.PeerTailcatURL == "" {
+						lanOut.PeerTailcatURL = peerTC
 					}
-					markLANDropNegCached(freshLAN)
+					if lanOut.PeerNodeKey == "" {
+						lanOut.PeerNodeKey = res.NodeKey
+					}
+					if len(lanOut.PeerDERPNodes) == 0 {
+						lanOut.PeerDERPNodes = res.DERPNodes
+					}
+					if len(lanOut.PeerLANURLs) == 0 {
+						lanOut.PeerLANURLs = res.LANURLs
+					}
+					return lanOut, false
 				}
+				bestLAN := drop.PickBestLANURLForLocal(append([]string{freshLAN}, res.LANURLs...), self.AllLANURLs())
 				return PeerCheckOutcome{
 					Status:         PeerStatusOnline,
 					ActiveURL:      candTC,
@@ -488,7 +581,8 @@ func tryTailcatRoute(ctx context.Context, keyFile, tcAddr, triedLAN, token strin
 					Latency:        time.Since(start),
 					PeerName:       res.DeviceName,
 					PeerNodeKey:    res.NodeKey,
-					PeerLANURL:     freshLAN,
+					PeerLANURL:     bestLAN,
+					PeerLANURLs:    res.LANURLs,
 					PeerTailcatURL: peerTC,
 					PeerDERPNodes:  res.DERPNodes,
 				}, false

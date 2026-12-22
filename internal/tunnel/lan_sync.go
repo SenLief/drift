@@ -514,35 +514,72 @@ type lanSyncBeacon struct {
 	Port    int    `json:"port"`
 }
 
-func openLANSyncMulticast(multicastAddr string) (*net.UDPConn, *net.UDPAddr, error) {
+type lanSyncMulticast struct {
+	conn   *net.UDPConn
+	pc     *ipv4.PacketConn
+	gaddr  *net.UDPAddr
+	mu     sync.Mutex
+	joined map[int]struct{}
+	ifaces []*net.Interface
+}
+
+func openLANSyncMulticast(multicastAddr string) (*lanSyncMulticast, error) {
 	if strings.TrimSpace(multicastAddr) == "" {
 		multicastAddr = drop.DefaultMulticastAddr
 	}
 	gaddr, err := net.ResolveUDPAddr("udp4", multicastAddr)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	ifi := drop.PrimaryMulticastInterface()
-	conn, err := net.ListenMulticastUDP("udp4", ifi, gaddr)
+	ifaces := drop.MulticastInterfaces()
+	conn, pc, joined, err := drop.OpenMulticastUDP(gaddr, ifaces)
 	if err != nil {
-		conn, err = net.ListenMulticastUDP("udp4", nil, gaddr)
-		if err != nil {
-			return nil, nil, err
+		return nil, err
+	}
+	_ = pc.SetMulticastLoopback(true)
+	return &lanSyncMulticast{
+		conn:   conn,
+		pc:     pc,
+		gaddr:  gaddr,
+		joined: joined,
+		ifaces: ifaces,
+	}, nil
+}
+
+func (m *lanSyncMulticast) sendAll(payload []byte, refreshIfaces bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if refreshIfaces {
+		if fresh := drop.MulticastInterfaces(); len(fresh) > 0 {
+			m.ifaces = fresh
+			drop.JoinMulticastInterfaces(m.pc, m.gaddr, m.joined, fresh)
 		}
 	}
-	_ = ipv4.NewPacketConn(conn).SetMulticastLoopback(true)
-	return conn, gaddr, nil
+	if len(m.ifaces) == 0 {
+		_, _ = m.conn.WriteToUDP(payload, m.gaddr)
+		return
+	}
+	for _, ifi := range m.ifaces {
+		if ifi != nil {
+			_ = m.pc.SetMulticastInterface(ifi)
+		}
+		_, _ = m.conn.WriteToUDP(payload, m.gaddr)
+	}
+}
+
+func (m *lanSyncMulticast) close() {
+	_ = m.conn.Close()
 }
 
 func runLANSyncAnnouncer(ctx context.Context, serverPub key.NodePublic, port int, multicastAddr string) error {
-	conn, gaddr, err := openLANSyncMulticast(multicastAddr)
+	mc, err := openLANSyncMulticast(multicastAddr)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer mc.close()
 
 	selfKey := serverPub.String()
-	sendAnnounce := func() {
+	sendAnnounce := func(refresh bool) {
 		payload, err := json.Marshal(lanSyncBeacon{
 			Proto:   lanSyncProtoTag,
 			Kind:    "announce",
@@ -552,16 +589,16 @@ func runLANSyncAnnouncer(ctx context.Context, serverPub key.NodePublic, port int
 		if err != nil {
 			return
 		}
-		_, _ = conn.WriteToUDP(payload, gaddr)
+		mc.sendAll(payload, refresh)
 	}
 
 	go func() {
 		<-ctx.Done()
-		_ = conn.Close()
+		mc.close()
 	}()
 
 	go func() {
-		sendAnnounce()
+		sendAnnounce(false)
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -569,14 +606,14 @@ func runLANSyncAnnouncer(ctx context.Context, serverPub key.NodePublic, port int
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				sendAnnounce()
+				sendAnnounce(true)
 			}
 		}
 	}()
 
 	buf := make([]byte, 2048)
 	for {
-		n, _, err := conn.ReadFromUDP(buf)
+		n, _, err := mc.conn.ReadFromUDP(buf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -588,28 +625,29 @@ func runLANSyncAnnouncer(ctx context.Context, serverPub key.NodePublic, port int
 			continue
 		}
 		if msg.Kind == "probe" && (msg.NodeKey == "" || msg.NodeKey == selfKey) {
-			sendAnnounce()
+			sendAnnounce(false)
 		}
 	}
 }
 
-// DiscoverLANSyncServer sends a short UDP multicast probe on the local network to
-// locate the Drift NAS matching serverPub, returning "<ip>:<port>" when found.
+// DiscoverLANSyncServer sends a short UDP multicast probe on all active LAN and
+// Personal Hotspot interfaces to locate the Drift NAS matching serverPub, returning
+// "<ip>:<port>" when found.
 func DiscoverLANSyncServer(ctx context.Context, serverPub key.NodePublic, multicastAddr string, timeout time.Duration) (string, error) {
 	if timeout <= 0 {
 		timeout = 350 * time.Millisecond
 	}
-	conn, gaddr, err := openLANSyncMulticast(multicastAddr)
+	mc, err := openLANSyncMulticast(multicastAddr)
 	if err != nil {
 		return "", err
 	}
-	defer conn.Close()
+	defer mc.close()
 
 	deadline := time.Now().Add(timeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-	_ = conn.SetReadDeadline(deadline)
+	_ = mc.conn.SetReadDeadline(deadline)
 
 	wantKey := serverPub.String()
 	probePayload, err := json.Marshal(lanSyncBeacon{
@@ -620,11 +658,11 @@ func DiscoverLANSyncServer(ctx context.Context, serverPub key.NodePublic, multic
 	if err != nil {
 		return "", err
 	}
-	_, _ = conn.WriteToUDP(probePayload, gaddr)
+	mc.sendAll(probePayload, false)
 
 	buf := make([]byte, 2048)
 	for {
-		n, src, err := conn.ReadFromUDP(buf)
+		n, src, err := mc.conn.ReadFromUDP(buf)
 		if err != nil {
 			return "", err
 		}

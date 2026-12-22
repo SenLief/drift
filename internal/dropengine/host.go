@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ type HostState struct {
 	LANRunning     bool
 	LANPort        int
 	LANURL         string
+	LANURLs        []string
 	LANError       string
 	TailcatRunning bool
 	TailcatBusy    bool
@@ -35,8 +37,11 @@ type LANConfig struct {
 	EnableAnnounce bool
 	DeviceName     string
 	NodeKey        string
-	LANHost        string // optional; defaults to first drop.LocalLANIPs() or 127.0.0.1
+	LANHost        string   // optional; defaults to first drop.LocalLANIPs() or 127.0.0.1
+	LANHosts       []string // optional; all active local LAN/hotspot IPv4s (e.g. from Android NetworkMonitor)
 	LANIfIndex     int
+	LANIfIndices   []int
+	LANIfAddrs     []string // optional; 1:1 aligned IPv4 for each entry in LANIfIndices
 	MulticastAddr  string
 }
 
@@ -78,6 +83,7 @@ type Host struct {
 	lanLn         net.Listener
 	lanPort       int
 	lanURL        string
+	lanURLs       []string
 	lanHostFixed  bool
 	lanRefreshAt  time.Time
 	lanErr        string
@@ -128,6 +134,7 @@ func (h *Host) State() HostState {
 		LANRunning:     h.lanLn != nil,
 		LANPort:        h.lanPort,
 		LANURL:         h.lanURL,
+		LANURLs:        append([]string(nil), h.lanURLs...),
 		LANError:       h.lanErr,
 		TailcatRunning: h.tcSrv != nil,
 		TailcatBusy:    h.tcBusy,
@@ -201,24 +208,62 @@ func (h *Host) maybeShutdownReceiver() {
 	}
 }
 
-func resolveLANHost(override string) string {
-	if host := strings.TrimSpace(override); host != "" {
-		return host
+func resolveLANHosts(override string, overrides []string) []string {
+	seen := make(map[string]struct{}, 1+len(overrides))
+	out := make([]string, 0, 1+len(overrides))
+	add := func(h string) {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			return
+		}
+		if _, dup := seen[h]; dup {
+			return
+		}
+		seen[h] = struct{}{}
+		out = append(out, h)
+	}
+	add(override)
+	for _, h := range overrides {
+		add(h)
+	}
+	if len(out) > 0 {
+		return out
 	}
 	if ips := drop.LocalLANIPs(); len(ips) > 0 {
-		return ips[0]
+		return ips
 	}
-	return "127.0.0.1"
+	return []string{"127.0.0.1"}
+}
+
+func buildLANURLs(hosts []string, port int) []string {
+	if port <= 0 {
+		return nil
+	}
+	out := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			continue
+		}
+		out = append(out, fmt.Sprintf("http://%s:%d", h, port))
+	}
+	return out
 }
 
 func (h *Host) runLANAnnouncer(ctx context.Context, port int, localIP string, cfg LANConfig) {
 	defer h.lanWG.Done()
+	lanAddrs := cfg.LANIfAddrs
+	if len(lanAddrs) == 0 {
+		lanAddrs = cfg.LANHosts
+	}
 	disc := drop.NewDiscovery(drop.PeerInfo{
-		DeviceName: cfg.DeviceName,
-		NodeKey:    cfg.NodeKey,
-		LANAddr:    localIP,
-		LANIfIndex: cfg.LANIfIndex,
-		Port:       port,
+		DeviceName:   cfg.DeviceName,
+		NodeKey:      cfg.NodeKey,
+		LANAddr:      localIP,
+		LANAddrs:     append([]string(nil), lanAddrs...),
+		LANIfIndex:   cfg.LANIfIndex,
+		LANIfIndices: append([]int(nil), cfg.LANIfIndices...),
+		Port:         port,
 	}, cfg.MulticastAddr)
 	if err := disc.Run(ctx); err != nil && ctx.Err() == nil {
 		h.log("err", "LAN", "局域网广播异常: "+err.Error())
@@ -233,6 +278,7 @@ func (h *Host) StartLAN(cfg LANConfig) (HostState, error) {
 			LANRunning:     true,
 			LANPort:        h.lanPort,
 			LANURL:         h.lanURL,
+			LANURLs:        append([]string(nil), h.lanURLs...),
 			TailcatRunning: h.tcSrv != nil,
 			TailcatBusy:    h.tcBusy,
 			TailcatURL:     h.tcURL,
@@ -261,8 +307,10 @@ func (h *Host) StartLAN(cfg LANConfig) (HostState, error) {
 	if ta, ok := ln.Addr().(*net.TCPAddr); ok && ta.Port > 0 {
 		boundPort = ta.Port
 	}
-	host := resolveLANHost(cfg.LANHost)
-	listenURL := fmt.Sprintf("http://%s:%d", host, boundPort)
+	hosts := resolveLANHosts(cfg.LANHost, cfg.LANHosts)
+	host := hosts[0]
+	listenURLs := buildLANURLs(hosts, boundPort)
+	listenURL := listenURLs[0]
 
 	h.mu.Lock()
 	if h.lanLn != nil {
@@ -283,7 +331,8 @@ func (h *Host) StartLAN(cfg LANConfig) (HostState, error) {
 	h.lanLn = ln
 	h.lanPort = boundPort
 	h.lanURL = listenURL
-	h.lanHostFixed = strings.TrimSpace(cfg.LANHost) != ""
+	h.lanURLs = listenURLs
+	h.lanHostFixed = strings.TrimSpace(cfg.LANHost) != "" || len(cfg.LANHosts) > 0
 	h.lanRefreshAt = time.Now()
 	h.lanErr = ""
 	h.lanWG.Add(1)
@@ -307,6 +356,7 @@ func (h *Host) StartLAN(cfg LANConfig) (HostState, error) {
 			if h.lanLn == ln {
 				h.lanLn = nil
 				h.lanURL = ""
+				h.lanURLs = nil
 				h.lanErr = "局域网接收服务异常退出: " + err.Error()
 			}
 			h.mu.Unlock()
@@ -350,19 +400,23 @@ func (h *Host) refreshLANURL(force bool) (string, bool) {
 	}
 	port := h.lanPort
 	prev := h.lanURL
+	prevURLs := append([]string(nil), h.lanURLs...)
 	h.lanRefreshAt = now
 	h.mu.Unlock()
 
-	next := fmt.Sprintf("http://%s:%d", resolveLANHost(""), port)
+	hosts := resolveLANHosts("", nil)
+	nextURLs := buildLANURLs(hosts, port)
+	next := nextURLs[0]
 	h.mu.Lock()
 	if h.lanLn == nil || h.lanPort != port {
 		url := h.lanURL
 		h.mu.Unlock()
 		return url, false
 	}
-	changed := next != prev
+	changed := next != prev || !slices.Equal(nextURLs, prevURLs)
 	if changed {
 		h.lanURL = next
+		h.lanURLs = nextURLs
 	}
 	h.mu.Unlock()
 	if changed {
@@ -371,8 +425,8 @@ func (h *Host) refreshLANURL(force bool) (string, bool) {
 	return next, changed
 }
 
-// RefreshLANAnnouncer updates LANURL and restarts the LAN multicast announcer when
-// the host IP or Wi-Fi interface changes without dropping active HTTP connections.
+// RefreshLANAnnouncer updates LANURL/LANURLs and restarts the LAN multicast announcer when
+// the host IP or Wi-Fi/hotspot interface changes without dropping active HTTP connections.
 func (h *Host) RefreshLANAnnouncer(cfg LANConfig) bool {
 	h.mu.Lock()
 	if h.lanLn == nil {
@@ -381,8 +435,10 @@ func (h *Host) RefreshLANAnnouncer(cfg LANConfig) bool {
 	}
 	port := h.lanPort
 	oldCancel := h.lanDiscCancel
-	host := resolveLANHost(cfg.LANHost)
-	h.lanURL = fmt.Sprintf("http://%s:%d", host, port)
+	hosts := resolveLANHosts(cfg.LANHost, cfg.LANHosts)
+	host := hosts[0]
+	h.lanURLs = buildLANURLs(hosts, port)
+	h.lanURL = h.lanURLs[0]
 	var discCtx context.Context
 	if cfg.EnableAnnounce {
 		var discCancel context.CancelFunc
@@ -413,6 +469,7 @@ func (h *Host) StopLAN() bool {
 	discCancel := h.lanDiscCancel
 	h.lanDiscCancel = nil
 	h.lanURL = ""
+	h.lanURLs = nil
 	h.lanErr = ""
 	h.mu.Unlock()
 

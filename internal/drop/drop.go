@@ -55,6 +55,7 @@ type PairRequest struct {
 	PeerName       string     `json:"peer_name"`
 	PeerNodeKey    string     `json:"peer_node_key,omitempty"`
 	PeerLANURL     string     `json:"peer_lan_url,omitempty"`
+	PeerLANURLs    []string   `json:"peer_lan_urls,omitempty"`
 	PeerTailcatURL string     `json:"peer_tailcat_url,omitempty"`
 	PairToken      string     `json:"pair_token"`
 	DERPNodes      []DERPNode `json:"derp_nodes,omitempty"`
@@ -66,6 +67,7 @@ type PairResponse struct {
 	DeviceName string     `json:"device_name,omitempty"`
 	NodeKey    string     `json:"node_key,omitempty"`
 	LANURL     string     `json:"lan_url,omitempty"`
+	LANURLs    []string   `json:"lan_urls,omitempty"`
 	TailcatURL string     `json:"tailcat_url,omitempty"`
 	PairToken  string     `json:"pair_token,omitempty"`
 	DERPNodes  []DERPNode `json:"derp_nodes,omitempty"`
@@ -76,6 +78,7 @@ type PairCheckRequest struct {
 	PeerName       string     `json:"peer_name,omitempty"`
 	PeerNodeKey    string     `json:"peer_node_key,omitempty"`
 	PeerLANURL     string     `json:"peer_lan_url,omitempty"`
+	PeerLANURLs    []string   `json:"peer_lan_urls,omitempty"`
 	PeerTailcatURL string     `json:"peer_tailcat_url,omitempty"`
 	DERPNodes      []DERPNode `json:"derp_nodes,omitempty"`
 }
@@ -86,6 +89,7 @@ type PairCheckResponse struct {
 	DeviceName string     `json:"device_name,omitempty"`
 	NodeKey    string     `json:"node_key,omitempty"`
 	LANURL     string     `json:"lan_url,omitempty"`
+	LANURLs    []string   `json:"lan_urls,omitempty"`
 	TailcatURL string     `json:"tailcat_url,omitempty"`
 	DERPNodes  []DERPNode `json:"derp_nodes,omitempty"`
 }

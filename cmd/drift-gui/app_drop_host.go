@@ -149,10 +149,16 @@ func (a *driftApp) currentSelfLANURL(forceRefresh bool) string {
 }
 
 func (a *driftApp) selfDropAnnounce() droptransport.SelfAnnounce {
+	lanURL := a.currentSelfLANURL(false)
+	lanURLs := a.dropHost.State().LANURLs
+	if len(lanURLs) == 0 && lanURL != "" {
+		lanURLs = []string{lanURL}
+	}
 	return droptransport.SelfAnnounce{
 		DeviceName: a.cfg.DeviceName,
 		NodeKey:    a.nodeKey,
-		LANURL:     a.currentSelfLANURL(false),
+		LANURL:     lanURL,
+		LANURLs:    lanURLs,
 		TailcatURL: strings.TrimSpace(a.dropTailcatURL.Peek()),
 		DERPNodes:  a.activeCustomDERPNodes(),
 	}
